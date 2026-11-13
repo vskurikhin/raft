@@ -21,6 +21,7 @@ import (
 // failingSnapshotStore — тестовый двойник SnapshotStore, чей Create
 // всегда возвращает ошибку и подсчитывает вызовы.
 type failingSnapshotStore struct {
+	*store.InmemSnapshot
 	mu      sync.Mutex
 	creates int
 }
@@ -59,8 +60,8 @@ func TestRunSnapshots_TakeSnapshotErrorDoesNotCrash(t *testing.T) {
 	close(ready)
 	storage := store.NewMapStorage()
 	transport := transp.NewInmemTransport("single")
-	stor := &failingSnapshotStore{}
-	cm := NewConsensusModule(0, []int{}, transport, storage, fsm, ready, stor)
+	stor := &failingSnapshotStore{InmemSnapshot: store.NewInmemSnapshot()}
+	cm := newAtomicTestCM(t, 0, []int{}, transport, storage, fsm, ready, stor)
 	defer cm.Stop()
 
 	// Состояние, при котором shouldSnapshot вернёт true, а FSM-снимок
@@ -140,7 +141,7 @@ func newInstallSnapshotCM() (*ConsensusModule, *countingSnapshotStore) {
 		fsm:           newSnapshotTestFSM(),
 	}
 	cm.cmState.state = Follower
-	cm.cmState.currentTerm = 1
+	cm.cmState.currentTerm = 2
 	cm.cmState.votedFor = -1
 	cm.cmState.lastSnapshotIndex = 10
 	cm.cmState.lastSnapshotTerm = 2
@@ -150,6 +151,10 @@ func newInstallSnapshotCM() (*ConsensusModule, *countingSnapshotStore) {
 	cm.cmState.fsmAppliedIndex = 10
 	cm.cmState.commitIndex = 10
 	cm.cmState.termIndexMap = make(map[int]int)
+	cm.fsmRestoreCh = make(chan *fsmRestoreRequest)
+	cm.fsmMutateCh = make(chan []*commitTuple, 1)
+	cm.shutdownCh = make(chan struct{})
+	cm.setInitialConfiguration()
 	return cm, countingStore
 }
 
@@ -166,10 +171,10 @@ func installSnapshotRequestData(t *testing.T, state map[string]string) []byte {
 // installSnapshotRequest формирует InstallSnapshotRequest с валидной
 // конфигурацией и размером тела.
 func installSnapshotRequest(leaderID, lastLogIndex, lastLogTerm int, data []byte) *InstallSnapshotRequest {
-	cfgData, _ := EncodeConfiguration(Configuration{})
+	cfgData, _ := EncodeConfiguration(Configuration{ConfigServers: []ConfigServer{{ID: 0, Address: "0", Suffrage: Voter}}})
 	return &InstallSnapshotRequest{
 		RPCHeader:     RPCHeader{ProtocolVersion: ProtocolVersion, ServerID: leaderID},
-		Term:          1,
+		Term:          max(2, lastLogTerm),
 		LeaderID:      leaderID,
 		LastLogIndex:  lastLogIndex,
 		LastLogTerm:   lastLogTerm,
@@ -183,6 +188,10 @@ func installSnapshotRequest(leaderID, lastLogIndex, lastLogTerm int, data []byte
 // и возвращает ответ.
 func driveInstallSnapshotRPC(t *testing.T, cm *ConsensusModule, req *InstallSnapshotRequest, data []byte) InstallSnapshotResponse {
 	t.Helper()
+	cm.shutdownCh = make(chan struct{})
+	done := make(chan struct{})
+	go func() { defer close(done); cm.runFSM() }()
+	defer func() { close(cm.shutdownCh); <-done }()
 	respCh := make(chan RPCResponse, 1)
 	cm.handleInstallSnapshot(RPC{Command: req, Reader: bytes.NewReader(data), RespChan: respCh}, req)
 	resp := <-respCh
@@ -297,42 +306,28 @@ func TestInstallSnapshot_NoOpDrainsBody(t *testing.T) {
 	}
 }
 
-// TestInstallSnapshot_NoOpKeepsTCPConnectionUsable — тест 3
-// (часть 2, TCP-уровень): после no-op InstallSnapshot то же соединение
-// обязано обслужить следующий RPC (AppendEntries) — интегральная проверка
-// drain'а на реальном TCP-транспорте.
-func TestInstallSnapshot_NoOpKeepsTCPConnectionUsable(t *testing.T) {
+// TestInstallSnapshot_NoOpKeepsTransportUsable — тест 3
+// (TCP): после no-op новый обычный RPC корректно кадрируется.
+// Соединение снимка закрыто, транспорт остаётся работоспособным.
+func TestInstallSnapshot_NoOpKeepsTransportUsable(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	client, server, cleanup := newTCPTransportPair(t)
 	defer cleanup()
 
+	backend := store.NewMapStorage()
+	snapshots := store.NewInmemSnapshot()
+	seedSnapshotSet(t, backend, snapshots, 10, installSnapshotRequestData(t, map[string]string{}))
 	ready := make(chan any)
-	close(ready)
-	cm := NewConsensusModule(1, []int{}, server, store.NewMapStorage(), newSnapshotTestFSM(), ready, store.NewInmemSnapshot())
+	cm := newAtomicTestCM(t, 1, []int{}, server, backend, newSnapshotTestFSM(), ready, snapshots)
 	defer cm.Stop()
-
-	// Узел уже владеет снимком на индексе 10.
-	cm.mu.Lock()
-	cm.cmState.lastSnapshotIndex = 10
-	cm.cmState.lastSnapshotTerm = 2
-	cm.cmState.lastLogIndex = 10
-	cm.cmState.lastLogTerm = 2
-	cm.cmState.lastApplied = 10
-	cm.cmState.fsmAppliedIndex = 10
-	cm.cmState.commitIndex = 10
-	cm.mu.Unlock()
-
-	// Ждём, пока runRPCReader начнёт обслуживать входящие RPC.
-	// keep: timing — окно является предметом проверки в этом месте;
-	// наблюдаемого признака состояния здесь нет.
-	sleepMs(50)
-
+	defer close(ready)
+	// runRPCReader работает до ready; выборы не отвлекают проверку ответа.
 	data := []byte("snapshot-body-bytes")
-	cfgData, _ := EncodeConfiguration(Configuration{})
+	cfgData, _ := EncodeConfiguration(Configuration{ConfigServers: []ConfigServer{{ID: 1, Address: "1", Suffrage: Voter}}})
 	req := InstallSnapshotRequest{
 		RPCHeader:     RPCHeader{ProtocolVersion: ProtocolVersion, ServerID: 0},
-		Term:          1,
+		Term:          2,
 		LeaderID:      0,
 		LastLogIndex:  5, // старее 10 — no-op
 		LastLogTerm:   2,
@@ -350,7 +345,7 @@ func TestInstallSnapshot_NoOpKeepsTCPConnectionUsable(t *testing.T) {
 	// Следующий RPC на том же транспорте/соединении.
 	aeReply, err := client.AppendEntries(1, AppendEntriesArgs{
 		RPCHeader:    RPCHeader{ProtocolVersion: ProtocolVersion, ServerID: 0},
-		Term:         1,
+		Term:         2,
 		LeaderID:     0,
 		PrevLogIndex: 10,
 		PrevLogTerm:  2,
@@ -463,7 +458,7 @@ func TestSnapshotContent_MatchesMetaIndex(t *testing.T) {
 	close(ready)
 	transport := transp.NewInmemTransport("snapshot-content")
 
-	cm := NewConsensusModule(0, []int{}, transport, storage, fsm, ready, stor)
+	cm := newAtomicTestCM(t, 0, []int{}, transport, storage, fsm, ready, stor)
 	defer cm.Stop()
 	waitForLeader(t, cm, 5*time.Second)
 	cm.SetSnapshotConfig(4, 2, 50*time.Millisecond)
@@ -502,7 +497,7 @@ func TestSnapshotIndexProperty_BothSelectBranches(t *testing.T) {
 	ready := make(chan any)
 	close(ready)
 
-	cm := NewConsensusModule(
+	cm := newAtomicTestCM(t,
 		0, []int{}, transp.NewInmemTransport("snapshot-property"),
 		store.NewMapStorage(), fsm, ready, snapStore,
 	)
@@ -620,7 +615,7 @@ func TestSnapshot_RestartFromSnapshotProducesNewSnapshot(t *testing.T) {
 	ready := make(chan any)
 	close(ready)
 	transport := transp.NewInmemTransport("restart-snapshot")
-	cm := NewConsensusModule(0, []int{}, transport, storage, newSnapshotTestFSM(), ready, snapStore)
+	cm := newAtomicTestCM(t, 0, []int{}, transport, storage, newSnapshotTestFSM(), ready, snapStore)
 	waitForLeader(t, cm, 5*time.Second)
 	cm.SetSnapshotConfig(4, 2, 50*time.Millisecond)
 
@@ -644,7 +639,7 @@ func TestSnapshot_RestartFromSnapshotProducesNewSnapshot(t *testing.T) {
 	ready2 := make(chan any)
 	close(ready2)
 	transport2 := transp.NewInmemTransport("restart-snapshot-2")
-	cm2 := NewConsensusModule(0, []int{}, transport2, storage2, newSnapshotTestFSM(), ready2, store2)
+	cm2 := newAtomicTestCM(t, 0, []int{}, transport2, storage2, newSnapshotTestFSM(), ready2, store2)
 	defer cm2.Stop()
 
 	cm2.mu.Lock()
@@ -699,6 +694,11 @@ func TestSnapshot_InstallSyncsFollowerWatermark(t *testing.T) {
 	}
 
 	snapIdx := h.getLastSnapshotIndex(followerID)
+	// Постоянная ссылка на снимок публикуется до Restore. Отдельно
+	// ждём завершения восстановления машины состояний.
+	waitForCondition(t, 10*time.Second, "follower restores selected snapshot", func() bool {
+		return h.getFsmAppliedIndex(followerID) >= snapIdx
+	})
 	if applied := h.getFsmAppliedIndex(followerID); applied < snapIdx {
 		t.Fatalf("follower %d: fsmAppliedIndex=%d < lastSnapshotIndex=%d", followerID, applied, snapIdx)
 	}
@@ -729,7 +729,7 @@ func TestSnapshot_UnappliedBatchesReplayedAfterRestart(t *testing.T) {
 	ready := make(chan any)
 	close(ready)
 	transport := transp.NewInmemTransport("stop-with-pending")
-	cm := NewConsensusModule(0, []int{}, transport, storage, fsm, ready, snapStore)
+	cm := newAtomicTestCM(t, 0, []int{}, transport, storage, fsm, ready, snapStore)
 	waitForLeader(t, cm, 5*time.Second)
 	cm.SetSnapshotConfig(2, 2, 50*time.Millisecond)
 
@@ -803,7 +803,7 @@ func TestSnapshot_UnappliedBatchesReplayedAfterRestart(t *testing.T) {
 	ready2 := make(chan any)
 	close(ready2)
 	transport2 := transp.NewInmemTransport("stop-with-pending-2")
-	cm2 := NewConsensusModule(0, []int{}, transport2, storage2, fsm2, ready2, store2)
+	cm2 := newAtomicTestCM(t, 0, []int{}, transport2, storage2, fsm2, ready2, store2)
 	defer cm2.Stop()
 	waitForLeader(t, cm2, 5*time.Second)
 
@@ -966,7 +966,7 @@ func TestSnapshotIndexNotAheadOfFSM_Deterministic(t *testing.T) {
 
 			ready := make(chan any)
 			close(ready)
-			cm := NewConsensusModule(
+			cm := newAtomicTestCM(t,
 				0, []int{}, transp.NewInmemTransport(ServerAddress("watermark-"+tc.name)),
 				store.NewMapStorage(), tc.fsm, ready, store.NewInmemSnapshot(),
 			)
@@ -1071,7 +1071,7 @@ func TestFsmAppliedIndex_FreshStartAdvancesOnFirstBatch(t *testing.T) {
 	// ready не закрыт: до close ни выборы, ни запись noop не начинаются,
 	// поэтому проверка «отметка равна -1» детерминирована.
 	ready := make(chan any)
-	cm := NewConsensusModule(
+	cm := newAtomicTestCM(t,
 		0, []int{}, transp.NewInmemTransport("fresh-start"),
 		store.NewMapStorage(), fsm, ready, store.NewInmemSnapshot(),
 	)
@@ -1090,6 +1090,11 @@ func TestFsmAppliedIndex_FreshStartAdvancesOnFirstBatch(t *testing.T) {
 	if err := future.Error(); err != nil {
 		t.Fatalf("Apply k0: %v", err)
 	}
+	// Future завершается перед публикацией отметки в runFSM.
+	waitForCondition(t, 5*time.Second, "FSM applied watermark reaches the first command", func() bool {
+		_, applied := readWatermarks(cm)
+		return applied == future.Index()
+	})
 	if _, applied := readWatermarks(cm); applied != future.Index() {
 		t.Fatalf("fsmAppliedIndex = %d after first batch, want %d", applied, future.Index())
 	}

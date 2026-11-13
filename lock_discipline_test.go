@@ -57,8 +57,8 @@ func TestLockOwnershipDiscipline(t *testing.T) {
 }
 
 // countMutexCalls считает захваты и снятия мьютекса в теле функции. Обход
-// дерева учитывает вызовы внутри defer, внутри литералов функций и внутри
-// вложенных блоков.
+// дерева учитывает вызовы внутри defer, функций и вложенных блоков.
+// TryLock считается возможным захватом; проверку результата анализ не заменяет.
 func countMutexCalls(body *ast.BlockStmt) (locks, unlocks int) {
 	ast.Inspect(body, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
@@ -70,7 +70,8 @@ func countMutexCalls(body *ast.BlockStmt) (locks, unlocks int) {
 			return true
 		}
 		switch {
-		case strings.HasSuffix(name, ".mu.Lock"), strings.HasSuffix(name, ".mu.RLock"):
+		case strings.HasSuffix(name, ".mu.Lock"), strings.HasSuffix(name, ".mu.RLock"),
+			strings.HasSuffix(name, ".mu.TryLock"), strings.HasSuffix(name, ".mu.TryRLock"):
 			locks++
 		case strings.HasSuffix(name, ".mu.Unlock"), strings.HasSuffix(name, ".mu.RUnlock"):
 			unlocks++
@@ -78,6 +79,28 @@ func countMutexCalls(body *ast.BlockStmt) (locks, unlocks int) {
 		return true
 	})
 	return locks, unlocks
+}
+
+func TestCountMutexCallsTryLock(t *testing.T) {
+	for _, tc := range []struct {
+		body           string
+		locks, unlocks int
+	}{
+		{"for !cm.mu.TryLock() {} ; defer cm.mu.Unlock()", 1, 1},
+		{"if cm.mu.TryRLock() { cm.mu.RUnlock() }", 1, 1},
+		{"cm.mu.TryLock()", 1, 0},
+		{"cm.mu.Unlock()", 0, 1},
+	} {
+		parsed, err := parser.ParseFile(token.NewFileSet(), "case.go", "package test;func check(){"+tc.body+"}", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fn := parsed.Decls[0].(*ast.FuncDecl)
+		locks, unlocks := countMutexCalls(fn.Body)
+		if locks != tc.locks || unlocks != tc.unlocks {
+			t.Fatalf("body=%q locks=%d unlocks=%d", tc.body, locks, unlocks)
+		}
+	}
 }
 
 // identifierChain восстанавливает текстовый вид вызываемого (cm.mu.Lock).

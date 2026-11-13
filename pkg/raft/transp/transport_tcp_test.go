@@ -327,10 +327,10 @@ func TestTCPAppendEntriesTimeout(t *testing.T) {
 // (на умолчаниях TCPTimeouts{} — max(200, 310) × 1 = 310 мс). Медленный
 // потребитель (чтение по 16 КиБ с паузой 20 мс: 300 КиБ / 16 КиБ × 20 мс
 // ≈ 380 мс) не успевает дочитать данные снимка за окно; сервер кодирует
-// маркер ErrEnqueueTimeout, выполняет Flush и закрывает соединение —
+// закрывает соединение без синтетического ответа —
 // продолжение декодирования из того же bufio.Reader исключено, гонки нет.
 //
-// Клиенту задаётся uniformTCPTimeouts(time.Second): дедлайн клиента (1 с)
+// Клиенту задаётся uniformTCPTimeouts(time.Second): предельное время клиента (1 с)
 // взводится позже серверного окна (310 мс), поэтому истекает именно окно
 // СЕРВЕРА, а не собственный i/o timeout клиента. Проверка elapsed ≥ 300 мс
 // доказывает, что путь истечения серверного окна пройден.
@@ -383,7 +383,7 @@ func TestTCPInstallSnapshotSlowConsumer(t *testing.T) {
 		select {
 		case <-consumerDone:
 		case <-time.After(3 * time.Second):
-			t.Error("медленный потребитель не завершился после закрытия соединения")
+			t.Error("slow consumer did not exit after connection close")
 		}
 	})
 
@@ -400,8 +400,8 @@ func TestTCPInstallSnapshotSlowConsumer(t *testing.T) {
 	_, err = client.InstallSnapshot(1, args, bytes.NewReader(data))
 	elapsed := time.Since(start)
 
-	if err != contract.ErrEnqueueTimeout {
-		t.Fatalf("want ErrEnqueueTimeout, got %v", err)
+	if err == nil {
+		t.Fatal("expected transport error after snapshot deadline")
 	}
 	// Путь истечения серверного окна: elapsed ≥ 300 мс (окно 310 мс
 	// с допуском на планирование).

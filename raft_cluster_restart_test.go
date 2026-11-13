@@ -54,7 +54,7 @@ func (n *clusterNode) start(t *testing.T) {
 	n.fsm = newSnapshotTestFSM()
 	n.transport = transp.NewInmemTransport(ServerAddress(fmt.Sprintf("raft-cluster-%d", n.id)))
 	ready := make(chan any)
-	n.cm = NewConsensusModule(n.id, n.peerIds, n.transport, n.storage, n.fsm, ready, stor)
+	n.cm = newAtomicTestCM(t, n.id, n.peerIds, n.transport, n.storage, n.fsm, ready, stor)
 	close(ready)
 }
 

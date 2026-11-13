@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -101,7 +102,7 @@ func defaultWriteSeam() writeSeam {
 		syncFile:     syncFileHandle,
 		closeFile:    closeFileHandle,
 		rename:       renameFile,
-		syncDir:      syncDir,
+		syncDir:      syncStorageDir,
 		openLog:      openLogFile,
 		writeLog:     writeLogAt,
 	}
@@ -294,4 +295,32 @@ func readWholeAt(f readFile, size int64) ([]byte, error) {
 		return nil, fmt.Errorf("short log read: %d of %d bytes: %w", n, size, err)
 	}
 	return buf, nil
+}
+
+// storageParents включает существующие имена: после сбоя они могли остаться
+// в кэше ОС без закрепления. Цепочка синхронизируется один раз при входе
+// в атомарный режим, от каталога данных до корня файловой системы.
+func storageParents(dir string) ([]string, error) {
+	path, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	var parents []string
+	for {
+		parents = append(parents, path)
+		parent := filepath.Dir(path)
+		if parent == path {
+			return parents, nil
+		}
+		path = parent
+	}
+}
+
+// syncStorageDir проверяет и синхронизацию, и закрытие каталога.
+func syncStorageDir(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
 }

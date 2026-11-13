@@ -1,5 +1,18 @@
 # Byte Data contract: KVC1 command, log v3, and AppendEntries
 
+> Синхронизация статусов 2026-11-17: senior-architect объявил **APPROVED**
+> для точной редакции `manifest-TASK-1025-round8-final.json` (раунд8,2026-11-16).
+> SA-1213/1215 CLOSED; SA-1216/1217/1218 LOW OPEN. TASK-1025-1 разрешена;
+> остальные задачи — по DAG, TASK-1024 — после -3 и независимого review.
+> Перед данными: corpus.csv/hash и независимое ревью CSV/методики; пилот
+> стоимости всех строк/STOP; уведомления>1h. SA-1218: источник bytes и тип
+> sink Persist фиксируются в CSV до данных и совпадают в -1/-3.
+> Исполнение NOT RUN, исходы UNKNOWN,409.60h ASSUMPTION/cap410h.
+> SA-1183 ACCEPTED_WITH_CONDITION; M36/M37 и ревью обязательны.
+> Это документальная дельта статусов после APPROVED, не повторное одобрение
+> новых hashes. Ниже упоминания ожидания ревью прежних раундов исторические;
+> текущий допуск определяется вердиктом раунда8 и этим блоком.
+
 ## Purpose
 
 This document describes how log entry data (`LogEntry.Data`) travels from
@@ -121,6 +134,78 @@ before narrowing: a value outside `CommandGet…CommandDelete` (for example,
 than truncated to a supported kind.
 
 ## 4. On-disk log
+
+<a id="durability"></a>
+
+Acceptance, persistence, commitment and application boundaries are described
+in the [primary Durability section](API-ConsensusModule-en.md#durability),
+and application replies in the [HTTP API](API-HTTP-en.md#durability).
+In the legacy profile the four persistent scalars in section 7 reside in
+separate `<key>.dat` files; v3 does not provide joint atomicity with them.
+Atomic v4 is integrated into CM with managed snapshots; the production cmd
+uses true+FileStorage+FileSnapshot. The temporary atomic+SnapshotStore rejection
+was removed by TASK-1023-1. This describes current code, not completed qualification
+or authorization to migrate production data.
+
+v4 preserves Data1/KVC1/RPC. Its 24-byte file header contains RAFTPST\0,
+version=4, headerSize=24, eight zero reserved bytes and CRC32C. Each packet has
+a 32-byte RLB4 header (kind=1 Base, 2 Append, 3 State; body length and entry
+count), complete S/R, entries in the existing representation, and a 12-byte
+CRC32C/RLCMIT4\0 footer. All numbers are big-endian. S is four int64 values;
+R contains a uint32 ID length, ID, int64 ConfigIndex, uint64 gob(Configuration)
+length and configuration bytes. Without a snapshot, ID/config are empty,
+ConfigIndex=-1 and the boundary is (-1,-1). Packet size is
+96 + len(ID) + len(config) + sum(encoded entry sizes); Base also writes the
+24-byte file header. Base contains full L and creates the file; Append adds
+a non-empty suffix; State has zero entries. A conflict replaces the file with
+Base. A complete invalid packet is rejected; a short tail after complete Base
+is normalized with the last accepted S/R/L. LoadState stabilizes the result;
+the four archived scalar files never replace v4 fields. Compatibility with v3
+uses explicit profiles, with no implicit migration or fallback.
+
+### Explicit v3 → v4 conversion
+
+`raftkv -upgrade-storage -data-dir=<directory>` validates and converts file
+storage, then exits without starting transport, HTTP or CM. The library entry
+point is `store.UpgradeFileStorageV3(dir, snapshots)`; `nil` selects file
+snapshots under `<dir>/snapshots` without creating the directory. Normal startup
+does not migrate data. After conversion, atomic startup validates the exact snapshot selected by the WAL
+and supports ManagedSnapshotStore; an invalid set is rejected before Restore.
+
+Before an operational transition, stop the entire cluster and client writes,
+record the build and make an independent full copy of all directories. A single
+writer is a required assumption. Convert nodes separately; a mixed running
+cluster is not qualified. Real migration requires a separate owner decision
+after review and qualification.
+
+The active snapshot is selected by the exact legacy Index/Term pair, never by
+time or maximum index. All final directory metadata, CRC, Size, configuration
+and log suffix are checked. Duplicates require identical state bytes and equal
+configurations; the smallest ID wins. Ambiguous or corrupt sources are rejected.
+Other snapshots and unfinished snapshot directories are preserved.
+
+Before publishing v4, state.bin, meta.dat, the selected ID directory and
+snapshots/ are synchronized. Next, `d3-v3-backup/` stores the original log,
+present scalar files and `manifest.json` with hashes and the selected basis.
+Intent is synchronized first in `d3-v3-backup.tmp/`. A retry compares the source
+with the manifest; an unrecognized temporary directory is never removed.
+The new v4 Base is published using file Sync, rename and directory Sync.
+Old scalar files are retained.
+
+A repeated command on v4 only validates and stabilizes v4; corruption never
+triggers fallback to the backup. The backup records provenance and does not
+replace an independent full copy: it does not contain snapshot files.
+On failure, preserve the source and diagnostic message, keep the cluster
+stopped and inspect the mismatch. Cleanup or an invented configuration is
+not a repair procedure.
+
+Restoring the old full copy is allowed only before any new node begins any
+protocol work: new terms and votes already prohibit rollback, even without
+client writes. After activation, use a build supporting v4; reverse conversion
+is not provided. Import does not prove that legacy state was never mixed in
+the past, nor does it prove physical media durability.
+
+The legacy v3 format is described below.
 
 The log file `log.dat` lives in the node's data directory
 (`pkg/raft/store/file_storage.go`); the version 3 format is described at
@@ -251,14 +336,31 @@ The change removed gob only from command fields in `Data`. Unchanged:
 
 | Data | Format | File |
 |---|---|---|
+| SnapshotConfiguration in each WAL packet with nonempty R | gob Configuration; the remaining v4 WAL is binary | `pkg/raft/store/atomic_format.go` |
 | TCP RPC envelope (`tcpRPCRequest`, replies, other requests) | gob | `pkg/raft/transp/transport_tcp.go` |
 | KV snapshot (`map[string]string`) | gob | `pkg/kvservice/datastore.go` |
 | Snapshot metadata, `Version = contract.ProtocolVersion` (3) | gob | `pkg/raft/store/file_snapshot_store.go` |
-| Persistent scalars (`currentTerm`, `votedFor`, `lastSnapshotIndex`, `lastSnapshotTerm`) | gob(int) inside a `FileStorage` frame | `raft_cm_scalar_cache.go`, `pkg/raft/store/file_storage.go` |
+| Persistent scalars (`currentTerm`, `votedFor`, `lastSnapshotIndex`, `lastSnapshotTerm`) | legacy: gob(int) in separate `<key>.dat`; atomic: binary S in v4; compatible Get returns gob(int) | `raft_cm_scalar_cache.go`, `pkg/raft/store/file_storage.go` |
 | Cluster configuration | gob `EncodeConfiguration`; in the log — tag 2 of ready-made bytes without re-serialization | `configuration.go` |
 
 These formats have no new version numbers because their bytes did not
 change. The change does not eliminate gob from the node entirely.
+
+### TASK-1025 proposal — all areas, not implemented
+
+The current format above remains v4/gob. The [2026-11-16 proposal](TASK-1025-codec-contract.md)
+requires independent outcomes for W (R), T (TCP), C (LogConfiguration and
+Install Configuration), M (metadata), K (KV body), S (scalars/compatibility).
+GO mandates replacement in that area; NO_GO requires measured regression;
+UNKNOWN blocks final qualification. New measurements are all NOT RUN.
+
+Candidates: W→CFC1 within final v4; T→RRPC1 for all five RPCs/replies/errors with a streamed body;
+C→CFC1; M→SMD1; K→KVS1; S→GSI1, a custom codec retaining existing gob-int bytes.
+Versions are independent; KVC1/Data1 remain unchanged. New C/M/K writers retain
+readers for old data; committed entries and immutable snapshots are not rewritten.
+The only import is v3→final v4; W selects one R reader/writer representation. [Exact schemas](TASK-1025-codec-contract.md)
+and [transition/recovery](TASK-1025-codec-contract.md) are proposals,
+by extending the existing -upgrade-storage path without another converter. No production migration is performed here.
 
 ## 8. Compatibility
 
@@ -276,3 +378,5 @@ change. The change does not eliminate gob from the node entirely.
 The Russian version is the primary one. The English version is updated in
 the same task as any change of facts in the Russian version
 [API-Data-v3.md](API-Data-v3.md).
+
+TASK-1025 proposal (PROPOSED): WAL v4, one direct v3→final-v4 import. W=GO selects only CFC1-R reader/writer; W=NO_GO selects only gob-R; UNKNOWN blocks release. Empty R does not identify a profile: stopped-cluster build inventory is mandatory. The owner accepted a1.05 time bound, reports of every degradation and a total410h cap with notifications before work exceeding1h. This does not prove zero regression. The128/256-pair methodology requires independent review. Outcomes remain UNKNOWN. See the [public contract](TASK-1025-codec-contract.md).

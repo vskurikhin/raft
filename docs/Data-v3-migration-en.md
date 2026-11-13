@@ -1,5 +1,26 @@
 # Moving to the byte Data contract: clean cluster, backup, and rollback
 
+> Синхронизация статусов 2026-11-17: senior-architect объявил **APPROVED**
+> для точной редакции `manifest-TASK-1025-round8-final.json` (раунд8,2026-11-16).
+> SA-1213/1215 CLOSED; SA-1216/1217/1218 LOW OPEN. TASK-1025-1 разрешена;
+> остальные задачи — по DAG, TASK-1024 — после -3 и независимого review.
+> Перед данными: corpus.csv/hash и независимое ревью CSV/методики; пилот
+> стоимости всех строк/STOP; уведомления>1h. SA-1218: источник bytes и тип
+> sink Persist фиксируются в CSV до данных и совпадают в -1/-3.
+> Исполнение NOT RUN, исходы UNKNOWN,409.60h ASSUMPTION/cap410h.
+> SA-1183 ACCEPTED_WITH_CONDITION; M36/M37 и ревью обязательны.
+> Это документальная дельта статусов после APPROVED, не повторное одобрение
+> новых hashes. Ниже упоминания ожидания ревью прежних раундов исторические;
+> текущий допуск определяется вердиктом раунда8 и этим блоком.
+
+> Scope: this is the historical P-PERF-3 transition from pre-byte Data to Data1,
+> not the current v3→v4 converter or proposed TASK-1025 upgrade. For the current
+> atomic import see [API-Data-v3](API-Data-v3-en.md#explicit-v3--v4-conversion).
+> TASK-1025 proposes [independent codec transitions](TASK-1025-codec-contract.md)
+> without clearing current data; the only direct import is v3→final v4. The procedure
+> below must not be used to discard current data for that upgrade.
+
+
 ## Purpose
 
 This document describes moving a `raftkv` cluster to the build with the
@@ -108,3 +129,5 @@ snapshot is different.
 The Russian version is the primary one. The English version is updated in
 the same task as any change of facts in the Russian version
 [Data-v3-migration.md](Data-v3-migration.md).
+
+TASK-1025 proposal (PROPOSED): WAL v4, one direct v3→final-v4 import. W=GO selects only CFC1-R reader/writer; W=NO_GO selects only gob-R; UNKNOWN blocks release. Empty R does not identify a profile: stopped-cluster build inventory is mandatory. The owner accepted a1.05 time bound, reports of every degradation and a total410h cap with notifications before work exceeding1h. This does not prove zero regression. The128/256-pair methodology requires independent review. Outcomes remain UNKNOWN. See the [public contract](TASK-1025-codec-contract.md).

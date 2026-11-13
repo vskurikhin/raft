@@ -2,82 +2,137 @@ package store
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"sync"
 
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// InmemSnapshot — in-memory реализация SnapshotStore. Test-only:
-// не переживает рестарт процесса; для production использовать
-// FileSnapshot.
-//
-// Хранит только последний снимок: незавершённый sink живёт в pending
-// и становится видимым (latest) только после успешного Close; Cancel
-// очищает pending, не затрагивая latest. Поддерживает один одновременный
-// Create — второй Create затирает pending первого, и первый Close не
-// продвигает свои данные в latest (защита от гонки двух Create).
+type memorySnapshot struct {
+	meta contract.SnapshotMeta
+	data []byte
+}
+
+// InmemSnapshot — тестовое хранилище; не переживает рестарт процесса.
+// В обычном режиме хранит последний снимок, в управляемом — все
+// опубликованные объекты до явной очистки с retain=1.
 type InmemSnapshot struct {
-	mu      sync.Mutex
-	pending *InmemSnapshotSink
-	latest  *InmemSnapshotSink
+	mu        sync.Mutex
+	managed   bool
+	sequence  uint64
+	pending   map[string]*InmemSnapshotSink
+	published map[string]memorySnapshot
 }
 
-var _ contract.SnapshotStore = (*InmemSnapshot)(nil)
+var _ contract.ManagedSnapshotStore = (*InmemSnapshot)(nil)
 
-// NewInmemSnapshot создаёт новый InmemSnapshot.
 func NewInmemSnapshot() *InmemSnapshot {
-	return &InmemSnapshot{}
+	return &InmemSnapshot{pending: make(map[string]*InmemSnapshotSink), published: make(map[string]memorySnapshot)}
 }
 
-// Create создаёт новый снимок. Снимок не виден в List/Open до Close.
+// EnableManagedRetention вызывается до первого Create и необратим.
+func (s *InmemSnapshot) EnableManagedRetention() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.managed {
+		return nil
+	}
+	if s.sequence != 0 {
+		return errors.New("raft: managed retention must be enabled before Create")
+	}
+	s.managed = true
+	return nil
+}
+
 func (s *InmemSnapshot) Create(
 	index, term, configIndex int, configuration contract.Configuration,
 ) (contract.SnapshotSink, error) {
-	id := fmt.Sprintf("snapshot-%d-%d", term, index)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sink := &InmemSnapshotSink{
-		store: s,
-		meta: contract.SnapshotMeta{
-			Version:       contract.ProtocolVersion,
-			ID:            id,
-			Index:         index,
-			Term:          term,
-			Configuration: configuration,
-			ConfigIndex:   configIndex,
-		},
+	if s.pending == nil {
+		s.pending = make(map[string]*InmemSnapshotSink)
+		s.published = make(map[string]memorySnapshot)
 	}
-	s.pending = sink
+	s.sequence++
+	id := fmt.Sprintf("snapshot-%d-%d-%020d", term, index, s.sequence)
+	meta := cloneMeta(&contract.SnapshotMeta{
+		Version: contract.ProtocolVersion, ID: id, Index: index, Term: term,
+		ConfigIndex: configIndex, Configuration: configuration,
+	})
+	sink := &InmemSnapshotSink{store: s, meta: *meta}
+	if !s.managed {
+		clear(s.pending)
+	}
+	s.pending[id] = sink
 	return sink, nil
 }
 
-// List возвращает срез с одним *SnapshotMeta или пустой срез, если
-// завершённого снимка нет.
 func (s *InmemSnapshot) List() ([]*contract.SnapshotMeta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.latest == nil {
-		return nil, nil
+	metas := make([]*contract.SnapshotMeta, 0, len(s.published))
+	for _, snapshot := range s.published {
+		metas = append(metas, cloneMeta(&snapshot.meta))
 	}
-	return []*contract.SnapshotMeta{cloneMeta(&s.latest.meta)}, nil
+	sort.Slice(metas, func(i, j int) bool { return newerSnapshot(metas[i], metas[j]) })
+	return metas, nil
 }
 
-// Open ищет завершённый снимок по ID. Возвращает копию данных.
+func newerSnapshot(a, b *contract.SnapshotMeta) bool {
+	if a.Term != b.Term {
+		return a.Term > b.Term
+	}
+	if a.Index != b.Index {
+		return a.Index > b.Index
+	}
+	return a.ID > b.ID
+}
+
 func (s *InmemSnapshot) Open(id string) (*contract.SnapshotMeta, io.ReadCloser, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.latest == nil || s.latest.meta.ID != id {
+	snapshot, ok := s.published[id]
+	if !ok {
 		return nil, nil, fmt.Errorf("raft: snapshot not found: %s", id)
 	}
-	meta := cloneMeta(&s.latest.meta)
-	data := make([]byte, s.latest.buf.Len())
-	copy(data, s.latest.buf.Bytes())
-	return meta, io.NopCloser(bytes.NewReader(data)), nil
+	return cloneMeta(&snapshot.meta), io.NopCloser(bytes.NewReader(bytes.Clone(snapshot.data))), nil
 }
 
-// InmemSnapshotSink — реализация SnapshotSink в памяти.
+// ReapSnapshots сохраняет активный объект, а без ссылки — самый новый.
+func (s *InmemSnapshot) ReapSnapshots(activeID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.managed {
+		return errors.New("raft: managed retention is not enabled")
+	}
+	if activeID != "" {
+		if _, ok := s.published[activeID]; !ok {
+			return fmt.Errorf("raft: active snapshot not found: %s", activeID)
+		}
+	} else {
+		var newest *contract.SnapshotMeta
+		for _, snapshot := range s.published {
+			if newest == nil || newerSnapshot(&snapshot.meta, newest) {
+				newest = cloneMeta(&snapshot.meta)
+			}
+		}
+		if newest != nil {
+			activeID = newest.ID
+		}
+	}
+	for id := range s.published {
+		if id != activeID {
+			delete(s.published, id)
+		}
+	}
+	return nil
+}
+
+// InmemSnapshotSink передаёт хранилищу независимые копии данных.
+// Порядок блокировок: s.mu → s.store.mu.
 type InmemSnapshotSink struct {
 	store  *InmemSnapshot
 	meta   contract.SnapshotMeta
@@ -88,17 +143,17 @@ type InmemSnapshotSink struct {
 
 var _ contract.SnapshotSink = (*InmemSnapshotSink)(nil)
 
-// Write пишет данные в буфер снимка, обновляя Size.
 func (s *InmemSnapshotSink) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return 0, errors.New("raft: snapshot sink is closed")
+	}
 	n, err := s.buf.Write(p)
 	s.meta.Size = int64(s.buf.Len())
 	return n, err
 }
 
-// Close завершает запись снимка и делает его видимым в List/Open.
-// Идемпотентен: повторный Close — no-op.
 func (s *InmemSnapshotSink) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -108,22 +163,19 @@ func (s *InmemSnapshotSink) Close() error {
 	s.closed = true
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	// Продвигаем pending → latest только если этот sink всё ещё pending:
-	// защита от «второй Create затёр pending первого».
-	if s.store.pending == s {
-		s.store.pending = nil
-		s.store.latest = s
+	if s.store.pending[s.meta.ID] != s {
+		return nil
 	}
+	delete(s.store.pending, s.meta.ID)
+	if !s.store.managed {
+		clear(s.store.published)
+	}
+	s.store.published[s.meta.ID] = memorySnapshot{meta: *cloneMeta(&s.meta), data: bytes.Clone(s.buf.Bytes())}
 	return nil
 }
 
-// ID возвращает идентификатор снимка.
-func (s *InmemSnapshotSink) ID() string {
-	return s.meta.ID
-}
+func (s *InmemSnapshotSink) ID() string { return s.meta.ID }
 
-// Cancel отменяет запись снимка: очищает pending, не затрагивая
-// последний завершённый снимок. Идемпотентен.
 func (s *InmemSnapshotSink) Cancel() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -133,24 +185,12 @@ func (s *InmemSnapshotSink) Cancel() error {
 	s.closed = true
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
-	if s.store.pending == s {
-		s.store.pending = nil
-	}
+	delete(s.store.pending, s.meta.ID)
 	return nil
 }
 
-// cloneMeta создаёт копию SnapshotMeta.
 func cloneMeta(m *contract.SnapshotMeta) *contract.SnapshotMeta {
-	cfg := m.Configuration
-	servers := make([]contract.ConfigServer, len(cfg.ConfigServers))
-	copy(servers, cfg.ConfigServers)
-	return &contract.SnapshotMeta{
-		Version:       m.Version,
-		ID:            m.ID,
-		Index:         m.Index,
-		Term:          m.Term,
-		Configuration: contract.Configuration{ConfigServers: servers},
-		ConfigIndex:   m.ConfigIndex,
-		Size:          m.Size,
-	}
+	result := *m
+	result.Configuration.ConfigServers = append([]contract.ConfigServer(nil), m.Configuration.ConfigServers...)
+	return &result
 }

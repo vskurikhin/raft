@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/vskurikhin/raft/internal/tracelog"
+	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
 // ConsensusModule (CM) реализует единый узел консенсуса Raft.
@@ -33,8 +34,15 @@ type ConsensusModule struct {
 	fsm         FSM
 	fsmMutateCh chan []*commitTuple
 
+	// snapshotMu сериализует публикацию/очистку и выбор снимка, без сетевого ввода-вывода.
+	snapshotMu       sync.Mutex
+	managedSnapshots contract.ManagedSnapshotStore
+
 	// fsmSnapshotCh — небуферизированный канал для запроса снимка у runFSM.
 	fsmSnapshotCh chan *reqSnapshotFuture
+
+	// fsmRestoreCh передаёт владение reader единственному исполнителю FSM.
+	fsmRestoreCh chan *fsmRestoreRequest
 
 	// id — идентификатор сервера этого экземпляра CM (ConsensusModule).
 	id int
@@ -42,6 +50,8 @@ type ConsensusModule struct {
 	peerIds []int
 	// storage — постоянное хранилище состояния узла с операциями журнала.
 	storage LogStorage
+	// atomicStorage выбирается до запуска горутин; nil означает прежний режим.
+	atomicStorage AtomicStorage
 
 	// counters — счётчики ключевых событий репликации и снимков.
 	// Нулевое значение готово к использованию;
@@ -198,6 +208,10 @@ type cmState struct {
 	// configurations — текущие конфигурации кластера (committed/latest).
 	configurations configurations
 
+	// snapshotMeta — неизменяемая копия выбранной основы для расчёта конфигурации.
+	snapshotMeta         *SnapshotMeta
+	initialConfiguration Configuration
+
 	// Постоянное состояние Raft на всех серверах
 	currentTerm int
 	votedFor    int
@@ -221,7 +235,7 @@ type cmState struct {
 	// Поле защищено блокировкой cm.mu.
 	// Писатели:
 	//   - runFSM — обновляет монотонно после возврата из applyBatch/applySingle;
-	//   - restoreFromSnapshotStore и handleInstallSnapshot — устанавливают значение
+	//   - restoreFromSnapshotStore и runFSM — устанавливают значение
 	//     безусловно после fsm.Restore, который полностью замещает состояние FSM.
 	//
 	// Значение не сохраняется отдельно: между перезапусками состояние восстанавливается

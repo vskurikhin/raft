@@ -253,37 +253,7 @@ func (t *TCPTransport) TimeoutNow(
 func (t *TCPTransport) InstallSnapshot(
 	peerID contract.ServerID, args contract.InstallSnapshotRequest, data io.Reader,
 ) (contract.InstallSnapshotResponse, error) {
-	var reply contract.InstallSnapshotResponse
-	target, err := t.lookupPeer(peerID)
-	if err != nil {
-		return reply, err
-	}
-	conn, err := t.getConn(target)
-	if err != nil {
-		return reply, err
-	}
-	defer func() { _ = conn.Release() }()
-
-	timeout := t.installSnapshotTimeout * time.Duration(args.DataSize/int64(_connSendBufferSize))
-	if timeout < t.installSnapshotTimeout {
-		timeout = t.installSnapshotTimeout
-	}
-	_ = conn.conn.SetDeadline(time.Now().Add(timeout))
-
-	if err := t.sendRPC(conn, _rpcInstallSnapshot, &args); err != nil {
-		return reply, err
-	}
-
-	if _, err := io.Copy(conn.w, data); err != nil {
-		return reply, err
-	}
-
-	if err := conn.w.Flush(); err != nil {
-		return reply, err
-	}
-
-	_, err = t.decodeResponse(conn, &reply)
-	return reply, err
+	return t.sendSnapshot(peerID, &args, data)
 }
 
 // AppendEntriesPipeline не реализован.
@@ -544,7 +514,11 @@ func (t *TCPTransport) untrackConn(conn net.Conn) {
 func (t *TCPTransport) handleConn(conn net.Conn) {
 	defer t.wg.Done()
 	defer t.untrackConn(conn)
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Printf("raft: close incoming connection: %v", err)
+		}
+	}()
 
 	r := bufio.NewReaderSize(conn, _connReceiveBufferSize)
 	w := bufio.NewWriter(conn)
@@ -559,15 +533,10 @@ func (t *TCPTransport) handleConn(conn net.Conn) {
 		}
 
 		if err := t.handleCommand(r, conn, dec, enc); err != nil {
-			if errors.Is(err, errSnapshotStreamStale) {
-				// Маркер ErrEnqueueTimeout уже закодирован в w; Flush
-				// доставляет его клиенту (best effort — при неудачном
-				// Flush клиент получит обрыв соединения, оба исхода без
-				// гонки). Поток соединения невыровнен: потребитель мог
-				// не дочитать данные снимка из общего bufio.Reader,
-				// единственное безопасное действие — закрытие соединения.
-				_ = w.Flush()
-				log.Printf("raft: closing connection: snapshot response window expired with unread snapshot data")
+			if errors.Is(err, errSnapshotComplete) {
+				if err := w.Flush(); err != nil {
+					log.Printf("raft: flush snapshot response: %v", err)
+				}
 				return
 			}
 			if err != io.EOF {
@@ -582,13 +551,8 @@ func (t *TCPTransport) handleConn(conn net.Conn) {
 	}
 }
 
-// errSnapshotStreamStale — внутренний маркер истечения окна ожидания ответа
-// для RPC со снимком при незакрытом rpc.Reader. После истечения окна поток
-// соединения невыровнен: потребитель мог не дочитать данные снимка из общего
-// bufio.Reader, поэтому продолжение декодирования из того же буфера недопустимо.
-// handleConn распознаёт маркер, выполняет Flush (доставка ответа-ошибки) и
-// закрывает соединение.
-var errSnapshotStreamStale = errors.New("snapshot response window expired with unread snapshot data")
+// errSnapshotComplete отделяет нормальное завершение снимка от истечения окна.
+var errSnapshotComplete = errors.New("snapshot response complete")
 
 // normalizeRPCCommand приводит декодированный аргумент RPC к публичному
 // контракту. Для AppendEntries это проверка действующего сетевого
@@ -613,13 +577,23 @@ func normalizeRPCCommand(reqType byte, cmd any) (any, error) {
 // handleCommand декодирует и отправляет один RPC-запрос из входящего потока.
 // Возвращает ошибку, если декодирование не удалось — вызывающий закрывает соединение.
 // r — bufio.Reader, из которого был создан dec.
-// conn — TCP-соединение, используется для чтения данных снимка напрямую
-// (минуя bufio), чтобы избежать повреждения внутреннего состояния bufio
-// после ошибок gob-декодирования.
-func (t *TCPTransport) handleCommand(r *bufio.Reader, _ net.Conn, dec *gob.Decoder, enc *gob.Encoder) error {
+// conn задаёт абсолютные сроки чтения тела снимка и записи ответа.
+// Общим bufio.Reader после заголовка владеет единственный потребитель RPC.
+func (t *TCPTransport) handleCommand(r *bufio.Reader, conn net.Conn, dec *gob.Decoder, enc *gob.Encoder) error {
 	var req tcpRPCRequest
 	if err := dec.Decode(&req); err != nil {
 		return err
+	}
+
+	if req.Type == _rpcInstallSnapshot {
+		args, ok := req.Args.(contract.InstallSnapshotRequest)
+		if !ok {
+			return fmt.Errorf("invalid InstallSnapshot envelope: %T", req.Args)
+		}
+		return t.handleSnapshotCommand(r, conn, enc, &args)
+	}
+	if _, ok := req.Args.(contract.InstallSnapshotRequest); ok {
+		return errors.New("InstallSnapshot has invalid RPC type")
 	}
 
 	respCh := make(chan contract.RPCResponse, 1)
@@ -640,16 +614,6 @@ func (t *TCPTransport) handleCommand(r *bufio.Reader, _ net.Conn, dec *gob.Decod
 		cmd = &v
 	}
 
-	// Данные снимка не входят в gob-команду — они идут следом в том же потоке.
-	// Поэтому для InstallSnapshot потребитель получает отдельный io.Reader
-	// поверх r, ограниченный DataSize.
-	snapReq, isSnapReq := cmd.(*contract.InstallSnapshotRequest)
-	hasSnapshotData := isSnapReq && snapReq.DataSize > 0
-	var snapReader io.ReadCloser
-	if hasSnapshotData {
-		snapReader = io.NopCloser(io.LimitReader(r, snapReq.DataSize))
-	}
-
 	// Heartbeat fast-path: если это heartbeat и установлен обработчик,
 	// вызываем его напрямую, минуя consumerCh.
 	if req.Type == _rpcAppendEntries {
@@ -667,7 +631,7 @@ func (t *TCPTransport) handleCommand(r *bufio.Reader, _ net.Conn, dec *gob.Decod
 	}
 
 	select {
-	case t.consumerCh <- contract.RPC{Command: cmd, Reader: snapReader, RespChan: respCh}:
+	case t.consumerCh <- contract.RPC{Command: cmd, RespChan: respCh}:
 	case <-t.shutdownCh:
 		return contract.ErrRaftShutdown
 	}
@@ -675,11 +639,6 @@ func (t *TCPTransport) handleCommand(r *bufio.Reader, _ net.Conn, dec *gob.Decod
 RESP:
 	var respErr string
 	var respReply any
-	respTimeout := t.responseTimeout
-	if hasSnapshotData {
-		respTimeout = t.snapshotResponseTimeout(snapReq.DataSize)
-	}
-	stale := false
 	select {
 	case resp := <-respCh:
 		if resp.Error != nil {
@@ -688,16 +647,8 @@ RESP:
 		respReply = resp.Reply
 	case <-t.shutdownCh:
 		return contract.ErrRaftShutdown
-	case <-time.After(respTimeout):
+	case <-time.After(t.responseTimeout):
 		respErr = contract.ErrEnqueueTimeout.Error()
-		if hasSnapshotData {
-			// Поток соединения невыровнен: потребитель мог не дочитать
-			// данные снимка из общего bufio.Reader. Ответ-маркер
-			// кодируется ниже, затем возвращается сентинел, по которому
-			// handleConn выполнит Flush и закроет соединение — продолжение
-			// декодирования из того же буфера исключено.
-			stale = true
-		}
 	}
 
 	if err := enc.Encode(respErr); err != nil {
@@ -709,26 +660,5 @@ RESP:
 	if err := enc.Encode(respReply); err != nil {
 		return err
 	}
-	if stale {
-		return errSnapshotStreamStale
-	}
 	return nil
-}
-
-// snapshotResponseTimeout возвращает окно ожидания ответа для RPC со снимком:
-// max(responseTimeout, installSnapshotTimeout) × ⌊DataSize/256 КиБ⌋, но не
-// меньше самой max-базы — зеркально отправителю, который клэмпит вниз до
-// своей базы installSnapshotTimeout. Малые снимки (< 256 КиБ) держат окно
-// получателя на уровне базы отправителя, поэтому флаг управляет обеими
-// сторонами передачи снимка.
-func (t *TCPTransport) snapshotResponseTimeout(dataSize int64) time.Duration {
-	base := t.responseTimeout
-	if t.installSnapshotTimeout > base {
-		base = t.installSnapshotTimeout
-	}
-	timeout := base * time.Duration(dataSize/int64(_connSendBufferSize))
-	if timeout < base {
-		timeout = base
-	}
-	return timeout
 }

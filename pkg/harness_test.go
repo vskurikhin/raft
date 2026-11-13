@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -109,7 +110,8 @@ type Harness struct {
 	// сервисы KV принимают клиентские команды.
 	kvServiceAddrs []string
 
-	storage []*store.MapStorage
+	storage   []*store.MapStorage
+	snapshots []*harnessSnapshots
 
 	t *testing.T
 
@@ -137,6 +139,7 @@ func NewHarness(t *testing.T, n int) *Harness {
 	connected := make([]bool, n)
 	alive := make([]bool, n)
 	storage := make([]*store.MapStorage, n)
+	snapshots := make([]*harnessSnapshots, n)
 
 	// Создать все экземпляры KVService, входящие в этот кластер.
 	for i := range n {
@@ -148,7 +151,8 @@ func NewHarness(t *testing.T, n int) *Harness {
 		}
 
 		storage[i] = store.NewMapStorage()
-		kvss[i] = newKVServiceWithTestProfile(t, i, peerIds, storage[i], ready)
+		snapshots[i] = &harnessSnapshots{InmemSnapshot: store.NewInmemSnapshot()}
+		kvss[i] = newKVServiceWithTestProfile(t, i, peerIds, storage[i], snapshots[i], ready)
 		alive[i] = true
 	}
 
@@ -185,6 +189,7 @@ func NewHarness(t *testing.T, n int) *Harness {
 		connected:      connected,
 		alive:          alive,
 		storage:        storage,
+		snapshots:      snapshots,
 		ctx:            ctx,
 		ctxCancel:      ctxCancel,
 	}
@@ -197,21 +202,28 @@ func NewHarness(t *testing.T, n int) *Harness {
 // создаётся тем же способом, что в прежней обёртке NewKVService
 // (transp.NewTCPTransport(":0", ...)); ошибка проверяется. Владение
 // транспортом передаётся существующему Server, закрываемому Shutdown.
-func newKVServiceWithTestProfile(t *testing.T, id int, peerIds []int, storage *store.MapStorage, ready chan any) *kvservice.KVService {
+func newKVServiceWithTestProfile(t *testing.T, id int, peerIds []int, storage *store.MapStorage, snapshots *harnessSnapshots, ready chan any) *kvservice.KVService {
 	t.Helper()
 	transport, err := transp.NewTCPTransport(":0", transp.TCPTimeouts{}, 0)
 	if err != nil {
 		t.Fatalf("newKVServiceWithTestProfile(%d): failed to create TCP transport: %v", id, err)
 	}
-	return kvservice.New(&kvservice.Config{
+	before := snapshots.enabled.Load()
+	kvs := kvservice.New(&kvservice.Config{
 		Config: raft.Config{
-			ReelectionTimeout: _testReelectionTimeout,
-			ServerID:          id,
-			PeerIds:           peerIds,
-			Storage:           storage,
-			Transport:         transport,
+			ReelectionTimeout:    _testReelectionTimeout,
+			ServerID:             id,
+			PeerIds:              peerIds,
+			Storage:              storage,
+			SnapshotStore:        snapshots,
+			RequireAtomicStorage: true,
+			Transport:            transport,
 		},
 	}, ready)
+	if snapshots.enabled.Load() != before+1 {
+		t.Fatal("constructor did not select atomic managed snapshots")
+	}
+	return kvs
 }
 
 func (h *Harness) DisconnectServiceFromPeers(id int) {
@@ -325,7 +337,7 @@ func (h *Harness) RestartService(id int) {
 		}
 	}
 	ready := make(chan any)
-	h.kvCluster[id] = newKVServiceWithTestProfile(h.t, id, peerIds, h.storage[id], ready)
+	h.kvCluster[id] = newKVServiceWithTestProfile(h.t, id, peerIds, h.storage[id], h.snapshots[id], ready)
 	// Рестарт на ":0" даёт НОВЫЙ порт: адрес сервиса обязан быть обновлён,
 	// иначе клиенты, собранные из kvServiceAddrs, обращались бы к порту
 	// прежней инкарнации.
@@ -870,4 +882,19 @@ func (h *Harness) WaitForKeyValue(c *kvclient.KVClient, key, expectedValue strin
 func tlog(format string, a ...any) {
 	format = "[TEST] " + format
 	log.Printf(format, a...)
+}
+
+// EnableManagedRetention вызывается CM только после выбора атомарного хранения.
+// Счётчик проверяется и при повторном старте с тем же хранилищем.
+type harnessSnapshots struct {
+	*store.InmemSnapshot
+	enabled atomic.Int64
+}
+
+func (s *harnessSnapshots) EnableManagedRetention() error {
+	if err := s.InmemSnapshot.EnableManagedRetention(); err != nil {
+		return err
+	}
+	s.enabled.Add(1)
+	return nil
 }

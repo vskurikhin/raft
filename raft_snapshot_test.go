@@ -113,7 +113,7 @@ func newSnapshotHarness(t *testing.T, n int) *snapshotHarness {
 		fsms[i] = newSnapshotTestFSM()
 		stores[i] = store.NewInmemSnapshot()
 
-		cluster[i] = NewConsensusModule(
+		cluster[i] = newAtomicTestCM(t,
 			i, peerIds, &snapshotCountingTransport{InmemTransport: transports[i], counters: counters},
 			storage[i], fsms[i], ready,
 			stores[i],
@@ -216,7 +216,7 @@ func (h *snapshotHarness) RestartPeer(id int) {
 	h.fsms[id] = fsm
 	stor := h.stores[id]
 
-	h.cluster[id] = NewConsensusModule(
+	h.cluster[id] = newAtomicTestCM(h.t,
 		id, peerIds, &snapshotCountingTransport{InmemTransport: h.transports[id], counters: h.isCounters},
 		h.storage[id], fsm, ready, stor,
 	)
@@ -615,7 +615,7 @@ func TestCompactLog_Basic(t *testing.T) {
 	storage := store.NewMapStorage()
 	ready := make(chan any)
 	close(ready)
-	cm := NewConsensusModule(0, []int{}, transp.NewInmemTransport("test"), storage, newSnapshotTestFSM(), ready)
+	cm := newLegacyTestCM(t, 0, []int{}, transp.NewInmemTransport("test"), storage, newSnapshotTestFSM(), ready)
 
 	cm.mu.Lock()
 	cm.cmState.log = []LogEntry{
@@ -847,7 +847,7 @@ func TestSnapshot_MultipleSnapshots(t *testing.T) {
 	close(ready)
 
 	transport := transp.NewInmemTransport("single")
-	cm := NewConsensusModule(0, []int{}, transport, storage, fsm, ready, stor)
+	cm := newAtomicTestCM(t, 0, []int{}, transport, storage, fsm, ready, stor)
 	defer cm.Stop()
 
 	// replace: ожидание лидерства — condition-wait по наблюдаемому признаку
@@ -1004,7 +1004,7 @@ func TestSnapshot_RestartRestoresFSM(t *testing.T) {
 	close(ready)
 	transport := transp.NewInmemTransport("single")
 
-	cm := NewConsensusModule(0, []int{}, transport, storage, fsm, ready, snapStore)
+	cm := newAtomicTestCM(t, 0, []int{}, transport, storage, fsm, ready, snapStore)
 	waitForLeader(t, cm, 5*time.Second)
 
 	cm.SetSnapshotConfig(8, 2, 50*time.Millisecond)
@@ -1043,7 +1043,7 @@ func TestSnapshot_RestartRestoresFSM(t *testing.T) {
 	close(ready2)
 	transport2 := transp.NewInmemTransport("single-2")
 
-	cm2 := NewConsensusModule(0, []int{}, transport2, storage2, fsm2, ready2, store2)
+	cm2 := newAtomicTestCM(t, 0, []int{}, transport2, storage2, fsm2, ready2, store2)
 	defer cm2.Stop()
 
 	// Главный регрессионный критерий P0-1: ключ до линии сжатия

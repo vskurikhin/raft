@@ -6,11 +6,10 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
-	"hash"
 	"hash/crc32"
 	"io"
+	"io/fs"
 	"log"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -21,377 +20,333 @@ import (
 )
 
 const (
-	// _snapshotsSubdir — поддиректория dataDir, в которой FileSnapshot
-	// хранит снимки. Не конфликтует с FileStorage.loadAll: тот читает
-	// только *.dat-файлы в корне каталога.
 	_snapshotsSubdir = "snapshots"
-
-	// _metaFileName — имя файла метаданных внутри директории снимка.
-	_metaFileName = "meta.dat"
-
-	// _stateFileName — имя файла данных FSM внутри директории снимка.
-	_stateFileName = "state.bin"
-
-	// _tmpSuffix — суффикс временной директории незавершённого снимка.
-	_tmpSuffix = ".tmp"
+	_metaFileName    = "meta.dat"
+	_stateFileName   = "state.bin"
+	_tmpSuffix       = ".tmp"
 )
 
-// fileSnapshotMeta — метаданные снимка на диске: SnapshotMeta
-// с контрольной суммой CRC32 данных FSM.
 type fileSnapshotMeta struct {
 	contract.SnapshotMeta
 
 	CRC []byte
 }
 
-// FileSnapshot — файловая реализация SnapshotStore с сохранением на диск.
-// Снимки хранятся в <base>/snapshots/<term>-<index>-<msec>/;
-// запись атомарна (временная директория + rename + fsync),
-// целостность данных проверяется CRC32.
-// Переживает рестарт процесса.
+// FileSnapshot хранит неизменяемые снимки в отдельных каталогах.
+// Один экземпляр владеет записью в каталог; операции публикации и очистки
+// сериализуются. Хранилище никогда не захватывает mutex приёмника.
 type FileSnapshot struct {
-	path   string
-	retain int
+	mu       sync.Mutex
+	path     string
+	retain   int
+	ops      snapshotFileOps
+	managed  bool
+	started  bool
+	nextName int64
+	reapErr  error
 }
 
-var _ contract.SnapshotStore = (*FileSnapshot)(nil)
+var _ contract.ManagedSnapshotStore = (*FileSnapshot)(nil)
 
-// NewFileSnapshot создаёт FileSnapshot в поддиректории
-// snapshots каталога base. retain >= 1 — сколько снимков сохранять;
-// при создании нового снимка более старые удаляются.
+// NewFileSnapshot создаёт хранилище. В обычном режиме Close сохраняет
+// retain последних снимков; управляемый режим требует явного ReapSnapshots.
 func NewFileSnapshot(base string, retain int) (*FileSnapshot, error) {
+	return newFileSnapshot(base, retain, defaultSnapshotFileOps())
+}
+
+//nolint:gocritic // Копия набора исключает изменение операций через указатель вызывающего.
+func newFileSnapshot(base string, retain int, ops snapshotFileOps) (*FileSnapshot, error) {
 	if retain < 1 {
 		return nil, errors.New("raft: must retain at least one snapshot")
 	}
 	path := filepath.Join(base, _snapshotsSubdir)
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		return nil, fmt.Errorf("raft: snapshot path not accessible: %v", err)
+	if err := ops.mkdirAll(path, 0o700); err != nil {
+		return nil, fmt.Errorf("raft: snapshot path not accessible: %w", err)
 	}
-	store := &FileSnapshot{
-		path:   path,
-		retain: retain,
+	// Закрепляем также существующие имена: они могли пережить предыдущий
+	// сбой без синхронизации родительских каталогов.
+	parents, err := storageParents(path)
+	if err != nil {
+		return nil, err
 	}
+	for _, parent := range parents {
+		if err := ops.syncDir(parent); err != nil {
+			return nil, fmt.Errorf("raft: sync snapshot parent: %w", err)
+		}
+	}
+	store := &FileSnapshot{path: path, retain: retain, ops: ops}
 	if err := store.testPermissions(); err != nil {
-		return nil, fmt.Errorf("raft: permissions test failed: %v", err)
+		return nil, fmt.Errorf("raft: permissions test failed: %w", err)
 	}
 	return store, nil
 }
 
-// snapshotName генерирует имя директории снимка: <term>-<index>-<msec>.
+// EnableManagedRetention включается до первого Create.
+func (f *FileSnapshot) EnableManagedRetention() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.managed {
+		return nil
+	}
+	if f.started {
+		return errors.New("raft: managed retention must be enabled before Create")
+	}
+	f.managed = true
+	return nil
+}
+
 func snapshotName(term, index int, msec int64) string {
 	return fmt.Sprintf("%d-%d-%d", term, index, msec)
 }
 
-// Create создаёт новый снимок с заданными метаданными.
-// Снимок не отображается в List/Open, пока не будет успешно вызван Close.
-//
-// Временная директория создаётся через os.Mkdir (неидемпотентная операция).
-// Если одновременно запускается несколько Create для одной пары (term, index)
-// (в пределах миллисекунды), один из вызовов получит os.IsExist.
-// Проигравший вызывающий обрабатывает эту ошибку как обычную ошибку создания снимка.
-func (f *FileSnapshot) Create(
-	index, term, configIndex int, configuration contract.Configuration,
-) (contract.SnapshotSink, error) {
-	return f.createAt(index, term, configIndex, configuration, time.Now())
+// Create резервирует уникальный ID эксклюзивным созданием каталога.
+func (f *FileSnapshot) Create(index, term, configIndex int, configuration contract.Configuration) (contract.SnapshotSink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for {
+		stamp := max(time.Now().UnixMilli(), f.nextName)
+		f.nextName = stamp + 1
+		sink, err := f.createLocked(index, term, configIndex, configuration, stamp)
+		if !errors.Is(err, fs.ErrExist) {
+			return sink, err
+		}
+	}
 }
 
-// List возвращает метаданные всех доступных снимков, упорядоченные
-// от новых к старым (по Term, затем Index, затем ID). Повреждённые
-// снимки пропускаются с логированием.
+// createAt оставляет фиксированное имя для проверки коллизий.
+func (f *FileSnapshot) createAt(
+	index, term, configIndex int, configuration contract.Configuration,
+	now time.Time,
+) (contract.SnapshotSink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.createLocked(index, term, configIndex, configuration, now.UnixMilli())
+}
+
+// Требует удержания f.mu.
+func (f *FileSnapshot) createLocked(
+	index, term, configIndex int, configuration contract.Configuration,
+	stamp int64,
+) (contract.SnapshotSink, error) {
+	f.started = true
+	name := snapshotName(term, index, stamp)
+	if err := snapshotNameAvailable(&f.ops, filepath.Join(f.path, name)); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(f.path, name+_tmpSuffix)
+	if err := f.ops.mkdir(path, 0o700); err != nil {
+		return nil, err
+	}
+	fh, err := f.ops.create(filepath.Join(path, _stateFileName))
+	if err != nil {
+		return nil, errors.Join(err, f.ops.removeAll(path), f.ops.syncDir(f.path))
+	}
+	meta := cloneMeta(&contract.SnapshotMeta{
+		Version: contract.ProtocolVersion, ID: name, Index: index, Term: term,
+		ConfigIndex: configIndex, Configuration: configuration,
+	})
+	sink := &FileSnapshotSink{
+		store: f, ops: f.ops, dir: path, meta: fileSnapshotMeta{SnapshotMeta: *meta},
+		stateFile: fh, stateHash: crc32.NewIEEE(),
+	}
+	sink.buffered = bufio.NewWriter(io.MultiWriter(snapshotWriter{file: fh, write: sink.ops.write}, sink.stateHash))
+	return sink, nil
+}
+
+func snapshotNameAvailable(ops *snapshotFileOps, path string) error {
+	_, err := ops.stat(path)
+	if err == nil {
+		return fmt.Errorf("raft: snapshot already exists: %w", fs.ErrExist)
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// List возвращает опубликованные снимки от новых к старым.
 func (f *FileSnapshot) List() ([]*contract.SnapshotMeta, error) {
-	snapshots, err := f.getSnapshots()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	snapshots, _, err := f.getSnapshotsLocked()
 	if err != nil {
 		return nil, err
 	}
 	var metas []*contract.SnapshotMeta
 	for _, meta := range snapshots {
-		metas = append(metas, &meta.SnapshotMeta)
+		metas = append(metas, cloneMeta(&meta.SnapshotMeta))
 	}
 	return metas, nil
 }
 
-// Open открывает снимок по ID, проверяет CRC32 данных и возвращает
-// метаданные с reader. Вызывающий обязан закрыть reader.
+// Open проверяет данные и оставляет reader владельцем открытого дескриптора.
 func (f *FileSnapshot) Open(id string) (*contract.SnapshotMeta, io.ReadCloser, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if id == "" || id == "." || id == ".." || filepath.Base(id) != id || strings.HasSuffix(id, _tmpSuffix) {
+		return nil, nil, errors.New("raft: invalid snapshot ID")
+	}
 	meta, err := f.readMeta(id)
 	if err != nil {
-		return nil, nil, fmt.Errorf("raft: snapshot %s is corrupt: %v", id, err)
+		return nil, nil, err
 	}
-
-	statePath := filepath.Join(f.path, id, _stateFileName)
-	fh, err := os.Open(statePath)
+	fh, err := f.ops.open(filepath.Join(f.path, id, _stateFileName))
 	if err != nil {
-		return nil, nil, fmt.Errorf("raft: failed to open snapshot state %s: %v", id, err)
+		return nil, nil, err
 	}
-
 	h := crc32.NewIEEE()
-	if _, err := io.Copy(h, fh); err != nil {
-		_ = fh.Close()
-		return nil, nil, fmt.Errorf("raft: failed to read snapshot state %s: %v", id, err)
+	size, err := io.Copy(h, fh)
+	if err == nil && !bytes.Equal(meta.CRC, h.Sum(nil)) {
+		err = errors.New("raft: snapshot CRC mismatch")
 	}
-	if !bytes.Equal(meta.CRC, h.Sum(nil)) {
-		_ = fh.Close()
-		return nil, nil, fmt.Errorf("raft: snapshot %s CRC mismatch", id)
+	if err == nil && size != meta.Size {
+		err = errors.New("raft: snapshot size mismatch")
 	}
-	if _, err := fh.Seek(0, 0); err != nil {
-		_ = fh.Close()
-		return nil, nil, fmt.Errorf("raft: failed to seek snapshot state %s: %v", id, err)
+	if err == nil {
+		_, err = fh.Seek(0, io.SeekStart)
 	}
-
-	return &meta.SnapshotMeta, &bufferedReadCloser{Reader: bufio.NewReader(fh), fh: fh}, nil
+	if err != nil {
+		return nil, nil, errors.Join(err, f.ops.closeFile(fh))
+	}
+	return cloneMeta(&meta.SnapshotMeta), &bufferedReadCloser{Reader: bufio.NewReader(fh), fh: fh, closeFile: f.ops.closeFile}, nil
 }
 
-// testPermissions проверяет, что в каталог снимков можно писать.
 func (f *FileSnapshot) testPermissions() error {
 	path := filepath.Join(f.path, ".permissions-test")
-	fh, err := os.Create(path)
+	fh, err := f.ops.create(path)
 	if err != nil {
 		return err
 	}
-	if err := fh.Close(); err != nil {
-		return err
-	}
-	return os.Remove(path)
+	return errors.Join(f.ops.closeFile(fh), f.ops.remove(path), f.ops.syncDir(f.path))
 }
 
-// createAt — Create с инъекцией времени для детерминированных тестов
-// коллизии имени директории.
-func (f *FileSnapshot) createAt(
-	index, term, configIndex int, configuration contract.Configuration, now time.Time,
-) (contract.SnapshotSink, error) {
-	name := snapshotName(term, index, now.UnixNano()/int64(time.Millisecond))
-	path := filepath.Join(f.path, name+_tmpSuffix)
+type snapshotCorruptMetaError struct{ error }
 
-	if err := os.Mkdir(path, 0o700); err != nil {
-		return nil, fmt.Errorf("raft: failed to make snapshot directory %s: %w", path, err)
-	}
+type snapshotMissingMetaError struct{ error }
 
-	sink := &FileSnapshotSink{
-		store:     f,
-		dir:       path,
-		parentDir: f.path,
-		meta: fileSnapshotMeta{
-			SnapshotMeta: contract.SnapshotMeta{
-				Version:       contract.ProtocolVersion,
-				ID:            name,
-				Index:         index,
-				Term:          term,
-				Configuration: configuration,
-				ConfigIndex:   configIndex,
-			},
-		},
-	}
+func (e *snapshotMissingMetaError) Unwrap() error { return e.error }
 
-	statePath := filepath.Join(path, _stateFileName)
-	fh, err := os.Create(statePath)
+// Требует удержания f.mu.
+func (f *FileSnapshot) getSnapshotsLocked() ([]*fileSnapshotMeta, []string, error) {
+	entries, err := f.ops.readDir(f.path)
 	if err != nil {
-		_ = os.RemoveAll(path)
-		return nil, fmt.Errorf("raft: failed to create state file: %v", err)
+		return nil, nil, err
 	}
-	sink.stateFile = fh
-	sink.stateHash = crc32.NewIEEE()
-	sink.buffered = bufio.NewWriter(io.MultiWriter(sink.stateFile, sink.stateHash))
-	return sink, nil
-}
-
-// getSnapshots возвращает все известные снимки, отсортированные
-// от новых к старым.
-func (f *FileSnapshot) getSnapshots() ([]*fileSnapshotMeta, error) {
-	entries, err := os.ReadDir(f.path)
-	if err != nil {
-		return nil, fmt.Errorf("raft: failed to scan snapshot directory: %v", err)
-	}
-
 	var snapshots []*fileSnapshotMeta
+	var incomplete []string
 	for _, entry := range entries {
 		if !entry.IsDir() || strings.HasSuffix(entry.Name(), _tmpSuffix) {
 			continue
 		}
 		meta, err := f.readMeta(entry.Name())
 		if err != nil {
+			if _, missing := err.(*snapshotMissingMetaError); missing {
+				incomplete = append(incomplete, entry.Name())
+				continue
+			}
+			if _, corrupt := err.(*snapshotCorruptMetaError); !corrupt {
+				return nil, nil, err
+			}
 			log.Printf("raft: skipping corrupt snapshot %s: %v", entry.Name(), err)
 			continue
 		}
 		snapshots = append(snapshots, meta)
 	}
-
-	sort.Slice(snapshots, func(i, j int) bool {
-		if snapshots[i].Term != snapshots[j].Term {
-			return snapshots[i].Term > snapshots[j].Term
-		}
-		if snapshots[i].Index != snapshots[j].Index {
-			return snapshots[i].Index > snapshots[j].Index
-		}
-		return snapshots[i].ID > snapshots[j].ID
-	})
-	return snapshots, nil
+	sort.Slice(snapshots, func(i, j int) bool { return newerSnapshot(&snapshots[i].SnapshotMeta, &snapshots[j].SnapshotMeta) })
+	return snapshots, incomplete, nil
 }
 
-// readMeta читает и декодирует meta.dat снимка id.
 func (f *FileSnapshot) readMeta(id string) (*fileSnapshotMeta, error) {
-	fh, err := os.Open(filepath.Join(f.path, id, _metaFileName))
+	fh, err := f.ops.open(filepath.Join(f.path, id, _metaFileName))
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, &snapshotMissingMetaError{err}
+		}
 		return nil, err
 	}
-	defer func() { _ = fh.Close() }()
+	data, readErr := io.ReadAll(fh)
 	var meta fileSnapshotMeta
-	if err := gob.NewDecoder(fh).Decode(&meta); err != nil {
-		return nil, err
+	decodeErr := gob.NewDecoder(bytes.NewReader(data)).Decode(&meta)
+	closeErr := f.ops.closeFile(fh)
+	if readErr != nil || closeErr != nil {
+		return nil, errors.Join(readErr, decodeErr, closeErr)
+	}
+	if decodeErr != nil {
+		return nil, &snapshotCorruptMetaError{decodeErr}
+	}
+	if meta.ID != id {
+		return nil, &snapshotCorruptMetaError{errors.New("raft: snapshot metadata ID mismatch")}
 	}
 	return &meta, nil
 }
 
-// removeOldSnapshots удаляет снимки сверх retain (самые старые).
-// Ошибки удаления отдельных директорий логируются, чтобы не ломать
-// успешно завершившийся Close.
-func (f *FileSnapshot) removeOldSnapshots() error {
-	snapshots, err := f.getSnapshots()
+// ReapSnapshots удаляет лишние объекты, сохраняя выбранную постоянным
+// состоянием основу. При ошибке очистка останавливается до перезапуска.
+func (f *FileSnapshot) ReapSnapshots(activeID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.managed {
+		return errors.New("raft: managed retention is not enabled")
+	}
+	return f.reapLocked(activeID)
+}
+
+// Требует удержания f.mu.
+func (f *FileSnapshot) reapLocked(activeID string) error {
+	if f.reapErr != nil {
+		return f.reapErr
+	}
+	snapshots, incomplete, err := f.getSnapshotsLocked()
 	if err != nil {
+		f.reapErr = err
 		return err
 	}
-	for i := f.retain; i < len(snapshots); i++ {
-		path := filepath.Join(f.path, snapshots[i].ID)
-		if err := os.RemoveAll(path); err != nil {
-			log.Printf("raft: failed to reap old snapshot %s: %v", snapshots[i].ID, err)
+	keep := f.retain
+	if activeID != "" {
+		found := false
+		for _, meta := range snapshots {
+			if meta.ID == activeID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("raft: active snapshot not found: %s", activeID)
+		}
+		keep--
+	}
+	removeIDs := incomplete
+	for _, meta := range snapshots {
+		if meta.ID == activeID {
+			continue
+		}
+		if keep > 0 {
+			keep--
+			continue
+		}
+		removeIDs = append(removeIDs, meta.ID)
+	}
+	for _, id := range removeIDs {
+		err := f.ops.removeAll(filepath.Join(f.path, id))
+		f.reapErr = errors.Join(err, f.ops.syncDir(f.path))
+		if f.reapErr != nil {
+			log.Printf("raft: failed to reap snapshot %s: %v", id, f.reapErr)
+			return f.reapErr
 		}
 	}
 	return nil
 }
 
-// bufferedReadCloser — буферизованный reader, закрывающий файл состояния.
 type bufferedReadCloser struct {
 	*bufio.Reader
 
-	fh *os.File
+	fh        snapshotFile
+	closeFile func(snapshotFile) error
+	once      sync.Once
+	err       error
 }
 
-// Close закрывает файл состояния снимка.
 func (b *bufferedReadCloser) Close() error {
-	return b.fh.Close()
-}
-
-// FileSnapshotSink — реализация SnapshotSink, пишущая данные FSM
-// во временную директорию снимка.
-type FileSnapshotSink struct {
-	store     *FileSnapshot
-	dir       string
-	parentDir string
-	meta      fileSnapshotMeta
-
-	stateFile *os.File
-	stateHash hash.Hash32
-	buffered  *bufio.Writer
-
-	mu     sync.Mutex
-	closed bool
-}
-
-var _ contract.SnapshotSink = (*FileSnapshotSink)(nil)
-
-// Write пишет данные FSM в state.bin.
-func (s *FileSnapshotSink) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return 0, errors.New("raft: snapshot sink is closed")
-	}
-	return s.buffered.Write(p)
-}
-
-// Close завершает запись снимка: flush, fsync и закрытие state.bin,
-// запись meta.dat с CRC32, атомарный rename временной директории в
-// финальное имя, fsync родительской директории и удаление снимков
-// сверх retain. Идемпотентен.
-func (s *FileSnapshotSink) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil
-	}
-
-	if err := s.buffered.Flush(); err != nil {
-		_ = s.stateFile.Close()
-		return fmt.Errorf("raft: failed to flush snapshot state: %v", err)
-	}
-	if err := s.stateFile.Sync(); err != nil {
-		_ = s.stateFile.Close()
-		return fmt.Errorf("raft: failed to sync snapshot state: %v", err)
-	}
-	if err := s.stateFile.Close(); err != nil {
-		return fmt.Errorf("raft: failed to close snapshot state: %v", err)
-	}
-
-	fi, err := os.Stat(filepath.Join(s.dir, _stateFileName))
-	if err != nil {
-		return fmt.Errorf("raft: failed to stat snapshot state: %v", err)
-	}
-	s.meta.Size = fi.Size()
-	s.meta.CRC = s.stateHash.Sum(nil)
-
-	if err := s.writeMeta(); err != nil {
-		return fmt.Errorf("raft: failed to write snapshot meta: %v", err)
-	}
-
-	finalPath := filepath.Join(s.parentDir, s.meta.ID)
-	if err := os.Rename(s.dir, finalPath); err != nil {
-		return fmt.Errorf("raft: failed to move snapshot into place: %v", err)
-	}
-	// fsync родительской директории, чтобы rename пережил аварийный сбой ОС.
-	if err := syncDir(s.parentDir); err != nil {
-		return fmt.Errorf("raft: failed to sync snapshot directory: %v", err)
-	}
-
-	s.closed = true
-
-	// безопасно по POSIX-семантике unlink;
-	// не-POSIX файловые системы не поддерживаются.
-	if err := s.store.removeOldSnapshots(); err != nil {
-		log.Printf("raft: failed to reap old snapshots: %v", err)
-	}
-	return nil
-}
-
-// Cancel отменяет запись снимка: удаляет временную директорию целиком,
-// не затрагивая ранее созданные снимки. Идемпотентен.
-func (s *FileSnapshotSink) Cancel() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil
-	}
-	_ = s.stateFile.Close()
-	if err := os.RemoveAll(s.dir); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("raft: failed to cancel snapshot: %v", err)
-	}
-	s.closed = true
-	return nil
-}
-
-// ID возвращает идентификатор снимка.
-func (s *FileSnapshotSink) ID() string {
-	return s.meta.ID
-}
-
-// writeMeta записывает meta.dat с CRC32 и синхронизирует файл с диском.
-func (s *FileSnapshotSink) writeMeta() error {
-	fh, err := os.Create(filepath.Join(s.dir, _metaFileName))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = fh.Close() }()
-	if err := gob.NewEncoder(fh).Encode(&s.meta); err != nil {
-		return err
-	}
-	return fh.Sync()
-}
-
-// syncDir открывает каталог и синхронизирует его с диском, чтобы
-// переименования/удаления внутри пережили аварийный сбой ОС.
-func syncDir(path string) error {
-	dh, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = dh.Close() }()
-	return dh.Sync()
+	b.once.Do(func() { b.err = b.closeFile(b.fh) })
+	return b.err
 }

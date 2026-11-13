@@ -219,7 +219,7 @@ func NewHarnessWithOptions(t *testing.T, n int, opts ...HarnessOption) *Harness 
 
 		storage[i] = store.NewMapStorage()
 		commitChans[i] = make(chan CommitEntry)
-		cluster[i] = NewConsensusModule(
+		cluster[i] = newAtomicTestCM(t,
 			i, peerIds, transports[i],
 			storage[i], NewCommitChannelFSM(commitChans[i]), ready,
 		)
@@ -435,7 +435,7 @@ func (h *Harness) RestartPeer(id int) {
 		}
 	}
 
-	h.cluster[id] = NewConsensusModule(
+	h.cluster[id] = newAtomicTestCM(h.t,
 		id, peerIds, h.transports[id],
 		h.storage[id], NewCommitChannelFSM(h.commitChans[id]), ready,
 	)

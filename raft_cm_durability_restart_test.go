@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/fortytw2/leaktest"
@@ -73,7 +74,7 @@ func TestAppendEntriesDurableAfterRestart(t *testing.T) {
 
 	ready := make(chan any)
 	transport := transp.NewInmemTransport("append-durable-restart")
-	restarted := NewConsensusModule(0, []int{}, transport, store.NewFileStorage(dir), newSnapshotTestFSM(), ready)
+	restarted := newLegacyTestCM(t, 0, []int{}, transport, store.NewFileStorage(dir), newSnapshotTestFSM(), ready)
 
 	restarted.mu.Lock()
 	gotTerm := restarted.cmState.currentTerm
@@ -94,16 +95,15 @@ func TestAppendEntriesDurableAfterRestart(t *testing.T) {
 
 // TestRestartSnapshotKeyGapFullLog фиксирует ожидаемый результат разрыва
 // между двумя вызовами Set снимок-ключей при полном журнале: после записи
-// lastSnapshotIndex и до записи lastSnapshotTerm узел стартует с парой
-// (lastSnapshotIndex=N, lastSnapshotTerm=-1). Журнал ещё не переписан, поэтому
-// проверка согласованности снимок-ключей проходит, а восстановление терма не
-// выполняется.
+// lastSnapshotIndex и до записи lastSnapshotTerm загрузчик читает пару
+// (lastSnapshotIndex=N, lastSnapshotTerm=-1) и полный журнал. Запуск без
+// обязательного хранилища снимков теперь отвергается до горутин.
 func TestRestartSnapshotKeyGapFullLog(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	const (
 		snapIndex = 3
-		snapTerm  = 2
+		snapTerm  = 1
 	)
 	dir := t.TempDir()
 	inner := store.NewFileStorage(dir)
@@ -149,19 +149,16 @@ func TestRestartSnapshotKeyGapFullLog(t *testing.T) {
 		t.Fatalf("lastSnapshotIndex в хранилище = %d, want %d", storedIndex, snapIndex)
 	}
 
-	ready := make(chan any)
-	transport := transp.NewInmemTransport("snapshot-key-gap")
-	restarted := NewConsensusModule(0, []int{}, transport, store.NewFileStorage(dir), newSnapshotTestFSM(), ready)
+	restarted := newAtomicStorageCM(store.NewFileStorage(dir))
+	if err := restarted.initStorage(false); err == nil || !strings.Contains(err.Error(), "legacy state requires a snapshot store") {
+		t.Fatalf("missing legacy snapshot base rejection = %v", err)
+	}
 
 	restarted.mu.Lock()
 	gotIndex := restarted.cmState.lastSnapshotIndex
 	gotTerm := restarted.cmState.lastSnapshotTerm
 	gotLen := len(restarted.cmState.log)
 	restarted.mu.Unlock()
-
-	close(ready)
-	restarted.Stop()
-	transport.Close()
 
 	if gotIndex != snapIndex {
 		t.Fatalf("lastSnapshotIndex после старта = %d, want %d", gotIndex, snapIndex)
@@ -176,14 +173,14 @@ func TestRestartSnapshotKeyGapFullLog(t *testing.T) {
 
 // TestRestartNewSnapshotKeysFullLogKept проверяет безопасное окно порядка
 // публикации: скаляры снимка записаны, а журнал ещё не переписан и остаётся
-// полным. Узел стартует с новыми метаданными снимка и полным журналом;
-// полный журнал консервативнее и не теряет ни одной записи.
+// полным. Загрузчик сохраняет новые метаданные и все записи журнала;
+// запуск без обязательного хранилища снимков отвергается до горутин.
 func TestRestartNewSnapshotKeysFullLogKept(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	const (
 		snapIndex = 3
-		snapTerm  = 2
+		snapTerm  = 1
 	)
 	dir := t.TempDir()
 	inner := store.NewFileStorage(dir)
@@ -211,19 +208,16 @@ func TestRestartNewSnapshotKeysFullLogKept(t *testing.T) {
 	cm.persistToStorageLocked(persistSourceTest)
 	cm.mu.Unlock()
 
-	ready := make(chan any)
-	transport := transp.NewInmemTransport("snapshot-new-keys-full-log")
-	restarted := NewConsensusModule(0, []int{}, transport, store.NewFileStorage(dir), newSnapshotTestFSM(), ready)
+	restarted := newAtomicStorageCM(store.NewFileStorage(dir))
+	if err := restarted.initStorage(false); err == nil || !strings.Contains(err.Error(), "legacy state requires a snapshot store") {
+		t.Fatalf("missing legacy snapshot base rejection = %v", err)
+	}
 
 	restarted.mu.Lock()
 	gotIndex := restarted.cmState.lastSnapshotIndex
 	gotTerm := restarted.cmState.lastSnapshotTerm
 	gotLen := len(restarted.cmState.log)
 	restarted.mu.Unlock()
-
-	close(ready)
-	restarted.Stop()
-	transport.Close()
 
 	if gotIndex != snapIndex || gotTerm != snapTerm {
 		t.Fatalf("метаданные снимка после старта = (%d, %d), want (%d, %d)",
@@ -252,7 +246,7 @@ func TestRepeatedCMRestartNoLeaks(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		ready := make(chan any)
 		transport := transp.NewInmemTransport("repeated-restart")
-		cm := NewConsensusModule(0, []int{}, transport, store.NewFileStorage(dir), newSnapshotTestFSM(), ready)
+		cm := newLegacyTestCM(t, 0, []int{}, transport, store.NewFileStorage(dir), newSnapshotTestFSM(), ready)
 		close(ready)
 		cm.Stop()
 		transport.Close()
