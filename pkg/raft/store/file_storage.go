@@ -18,13 +18,20 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// FileStorage — file-backed реализация интерфейса Storage. Каждый ключ
-// хранится в отдельном файле <key>.dat в заданной директории.
-// Запись атомарна (temp -> fsync -> rename),
-// что обеспечивает устойчивость к сбоям на уровне отдельного ключа.
+// FileStorage хранит прикладные ключи в отдельных файлах <key>.dat.
+// В атомарном режиме журнал и постоянные метаданные Raft находятся
+// в едином log.dat; отдельные записи этих метаданных запрещены.
+// Прежний режим сохраняет пофайловую атомарность ключей и журнал v3.
 //
 // Предпосылка: ключи, передаваемые в Set, должны быть filesystem-safe.
 type FileStorage struct {
+	// Постоянное состояние и признак закрепления защищены mu.
+	atomic       bool
+	state        contract.PersistentState
+	statePackets int
+	stabilized   bool
+	parents      []string
+
 	mu      sync.Mutex
 	dir     string
 	data    map[string][]byte
@@ -115,18 +122,24 @@ type writeAtFile interface {
 // при необходимости и загружая существующие .dat-файлы в in-memory кэш.
 //
 // Загрузка выполняется по принципу «проверить всё»: любой файл данных,
-// который не является корректным кадром версии 1 (старый формат,
+// который не является корректным скалярным кадром v1 либо журналом v3/v4 (старый формат,
 // смешанный набор, обрезанный, повреждённый файл, не-регулярная запись
 // или симлинк с суффиксом .dat), приводит к отказу старта процесса через
 // log.Fatalf, а не к молчаливому пропуску. Повреждённый набор не
 // становится пустой базой, автоматической конвертации нет. Каталоги с
 // суффиксом .dat пропускаются; временные файлы с суффиксом .tmp не
-// считаются зафиксированными данными.
+// считаются зафиксированными данными. В v4 четыре архивных скалярных файла
+// игнорируются: единственный источник метаданных — журнал.
 func NewFileStorage(dir string) *FileStorage {
+	parents, err := storageParents(dir)
+	if err != nil {
+		log.Fatalf("FileStorage: inspect directory %s: %v", dir, err)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		log.Fatalf("FileStorage: cannot create dir %s: %v", dir, err)
 	}
 	fs := newFileStorage(dir, defaultWriteSeam(), defaultReadSeam())
+	fs.parents = parents
 	if err := fs.loadAll(); err != nil {
 		log.Fatalf("FileStorage: %v", err)
 	}
@@ -168,11 +181,11 @@ func newFileStorage(dir string, write writeSeam, read readSeam) *FileStorage {
 //
 //nolint:gocritic // log.Fatalf завершает процесс: отложенное снятие на пути ошибки не наблюдаемо
 func (fs *FileStorage) Set(key string, value []byte) {
-	if key == _logKey {
-		log.Fatalf("FileStorage.Set: key %q is reserved: use LogStorage operations to write the log", key)
-	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if err := fs.checkLegacyWriteLocked(key); err != nil {
+		log.Fatalf("FileStorage.Set: %v", err)
+	}
 
 	// Сравнение с кэшем остаётся на быстром пути без вызова помощника:
 	// неизменный Set не выполняет ввода-вывода и не несёт лишней работы.
@@ -190,6 +203,9 @@ func (fs *FileStorage) Set(key string, value []byte) {
 // Возвращает ошибку для тестов; публичный Set превращает её в отказ
 // процесса. Требует удержания fs.mu.
 func (fs *FileStorage) setLocked(key string, value []byte) error {
+	if err := fs.checkLegacyWriteLocked(key); err != nil {
+		return err
+	}
 	name := key + _dataFileSuffix
 	path := filepath.Join(fs.dir, name)
 	tmpPath := path + _tmpFileSuffix
@@ -254,12 +270,21 @@ func (fs *FileStorage) buildHeader(value []byte) {
 //
 // Возвращается защитная копия: вызывающий может изменять полученный срез,
 // не затрагивая ни кэш, ни содержимое диска.
+//
+//nolint:gocritic // log.Fatalf завершает процесс до возврата.
 func (fs *FileStorage) Get(key string) ([]byte, bool) {
 	if key == _logKey {
 		return nil, false
 	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.atomic && isStateKey(key) {
+		value, err := stateScalar(fs.state, key)
+		if err != nil {
+			log.Fatalf("FileStorage.Get: %v", err)
+		}
+		return value, true
+	}
 	v, ok := fs.data[key]
 	if !ok {
 		return nil, false
@@ -308,7 +333,16 @@ func (fs *FileStorage) loadAll() error {
 	if err != nil {
 		return fmt.Errorf("read dir %s: %w", fs.dir, err)
 	}
+	for i := range entries {
+		if entries[i].name == _logFileName {
+			entries[0], entries[i] = entries[i], entries[0]
+			break
+		}
+	}
 	for _, e := range entries {
+		if fs.atomic && isStateKey(strings.TrimSuffix(e.name, _dataFileSuffix)) && strings.HasSuffix(e.name, _dataFileSuffix) {
+			continue
+		}
 		if !strings.HasSuffix(e.name, _dataFileSuffix) {
 			continue
 		}
@@ -409,9 +443,9 @@ func (fs *FileStorage) readFrame(f readFile, size int64, path string) ([]byte, e
 	return payload, nil
 }
 
-// loadLogFile проверяет и загружает файл журнала версии 3: заголовок файла
-// и кадры пакетов целиком. Структурный разбор не декодирует Data — это
-// выполняет LoadLog. Незавершённый
+// loadLogFile проверяет и загружает файл журнала версии 3 или 4: заголовок файла
+// и кадры пакетов целиком. Для v4 также проверяются Data и согласованность
+// метаданных; для v3 Data проверяет LoadLog. Незавершённый
 // последний пакет после целой базы отбрасывается и запоминается для
 // нормализации перед следующей записью; повреждение любого целого пакета
 // или базы — ошибка старта.
@@ -428,6 +462,18 @@ func (fs *FileStorage) loadLogFile(name string) error {
 	}
 	if err := fs.read.closeRead(f); err != nil {
 		return fmt.Errorf("%s: close: %w", path, err)
+	}
+	if len(raw) >= 10 && binary.BigEndian.Uint16(raw[8:10]) == 4 {
+		scan, err := scanAtomicFile(raw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		fs.atomic = true
+		fs.state = scan.state
+		fs.statePackets = scan.states
+		fs.journal = logCache{exists: true, entries: scan.entries, validEnd: scan.validEnd, tail: scan.tail}
+		fs.hasData = true
+		return nil
 	}
 	scan, err := scanLogFile(raw)
 	if err != nil {
@@ -503,6 +549,9 @@ func (fs *FileStorage) applyLogCache(entries []encodedLogEntry, validEnd int) {
 // процесса. Нормализация незавершённого хвоста выполняется до проверки
 // размера файла: до неё превышение validEnd законно.
 func (fs *FileStorage) storeLogEntriesLocked(fromIndex int, entries []contract.LogEntry) (contract.LogWriteResult, error) {
+	if fs.atomic {
+		return contract.LogWriteResult{}, errAtomicWrite
+	}
 	var result contract.LogWriteResult
 
 	if fs.journal.tail {
@@ -567,6 +616,9 @@ func (fs *FileStorage) storeLogEntriesLocked(fromIndex int, entries []contract.L
 // rewriteLogLocked выполняет полную замену журнала под fs.mu. Требует
 // удержания fs.mu; публичный RewriteLog превращает ошибку в отказ процесса.
 func (fs *FileStorage) rewriteLogLocked(entries []contract.LogEntry) (contract.LogWriteResult, error) {
+	if fs.atomic {
+		return contract.LogWriteResult{}, errAtomicWrite
+	}
 	encoded, err := encodeLogEntries(entries)
 	if err != nil {
 		return contract.LogWriteResult{}, err

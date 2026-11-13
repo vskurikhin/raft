@@ -27,6 +27,10 @@ const traceShutdownTimeout = 2 * time.Second
 // по умолчанию положителен), поэтому иначе горутина писателя пережила бы
 // тестовый процесс.
 func TestMain(m *testing.M) {
+	if os.Getenv(legacyProcessMarker) == "1" {
+		runLegacyProcess()
+		os.Exit(0)
+	}
 	code := m.Run()
 	ctx, cancel := context.WithTimeout(context.Background(), traceShutdownTimeout)
 	if err := raft.ShutdownTrace(ctx); err != nil {
@@ -37,21 +41,30 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// TestRunWithEmptyPeers запускает узел без соседей через runWith и
+// TestRunWithEmptyPeers запускает узел без соседей в атомарном и legacy-профилях и
 // останавливает его как следствие:
 // - после теста не остаётся живых узловых горутин (leaktest).
 // - порядок cleanup (LIFO): stop → проверка leaktest.
 func TestRunWithEmptyPeers(t *testing.T) {
-	t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
+	for _, profile := range []struct {
+		name  string
+		start func(*config.Values) (func(), error)
+	}{{"atomic", runWith}, {"legacy", legacyStarter}} {
+		t.Run(profile.name, func(t *testing.T) {
+			t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
 
-	values := newTestValues(t)
-	values.Peers = map[int]net.Addr{}
+			values := newTestValues(t)
+			values.Peers = map[int]net.Addr{}
 
-	stop, err := runWith(&values)
-	if err != nil {
-		t.Fatalf("runWith returned unexpectedly: %v", err)
+			stop, err := profile.start(&values)
+			if err != nil {
+				t.Fatalf("runWith returned unexpectedly: %v", err)
+			}
+			t.Cleanup(stop)
+			waitTCPReady(t, values.HTTPAddress.String(), traceSubprocessStartup)
+
+		})
 	}
-	t.Cleanup(stop)
 }
 
 // TestRunWithNonDefaultNodeFlags запускает узел с нестандартными значениями
@@ -62,78 +75,106 @@ func TestRunWithEmptyPeers(t *testing.T) {
 // подстановка дефолтов транспорта покрыта тестами transport_tcp_test.go;
 // параметры снимков доказываются юнит-тестами server_test.go.
 func TestRunWithNonDefaultNodeFlags(t *testing.T) {
-	t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
+	for _, profile := range []struct {
+		name  string
+		start func(*config.Values) (func(), error)
+	}{{"atomic", runWith}, {"legacy", legacyStarter}} {
+		t.Run(profile.name, func(t *testing.T) {
+			t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
 
-	values := newTestValues(t)
-	values.Peers = map[int]net.Addr{}
-	values.TCPRPCTimeout = 500 * time.Millisecond
-	values.MaxPool = 8
-	values.SnapshotInterval = time.Second
-	values.SnapshotThreshold = 32
+			values := newTestValues(t)
+			values.Peers = map[int]net.Addr{}
+			values.TCPRPCTimeout = 500 * time.Millisecond
+			values.MaxPool = 8
+			values.SnapshotInterval = time.Second
+			values.SnapshotThreshold = 32
 
-	stop, err := runWith(&values)
-	if err != nil {
-		t.Fatalf("runWith with non-default node flags returned unexpectedly: %v", err)
+			stop, err := profile.start(&values)
+			if err != nil {
+				t.Fatalf("runWith with non-default node flags returned unexpectedly: %v", err)
+			}
+			t.Cleanup(stop)
+			waitTCPReady(t, values.HTTPAddress.String(), traceSubprocessStartup)
+
+		})
 	}
-	t.Cleanup(stop)
 }
 
 // TestRunWithStatsOutputDisabled — маршрут Values.StatsOutput=false до узла:
 // узел стартует и останавливается штатно (leaktest чист), то есть настройка
 // вывода периодической статистики не мешает жизненному циклу.
 func TestRunWithStatsOutputDisabled(t *testing.T) {
-	t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
+	for _, profile := range []struct {
+		name  string
+		start func(*config.Values) (func(), error)
+	}{{"atomic", runWith}, {"legacy", legacyStarter}} {
+		t.Run(profile.name, func(t *testing.T) {
+			t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
 
-	values := newTestValues(t)
-	values.Peers = map[int]net.Addr{}
-	values.StatsOutput = false
+			values := newTestValues(t)
+			values.Peers = map[int]net.Addr{}
+			values.StatsOutput = false
 
-	stop, err := runWith(&values)
-	if err != nil {
-		t.Fatalf("runWith with stats output disabled returned unexpectedly: %v", err)
+			stop, err := profile.start(&values)
+			if err != nil {
+				t.Fatalf("runWith with stats output disabled returned unexpectedly: %v", err)
+			}
+			t.Cleanup(stop)
+			waitTCPReady(t, values.HTTPAddress.String(), traceSubprocessStartup)
+
+		})
 	}
-	t.Cleanup(stop)
 }
 
 // TestRunWithPeerConnect запускает узел, подключённый к серверу-соседу.
 func TestRunWithPeerConnect(t *testing.T) {
-	t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
+	for _, profile := range []struct {
+		name  string
+		start func(*config.Values) (func(), error)
+	}{{"atomic", runWith}, {"legacy", legacyStarter}} {
+		t.Run(profile.name, func(t *testing.T) {
+			t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
 
-	peerReady := make(chan any)
-	commitChannel := make(chan raft.CommitEntry)
-	readerDone := make(chan any)
-	go func() {
-		defer close(readerDone)
-		for range commitChannel {
-		}
-	}()
-	peerTransport, err := transp.NewTCPTransport(":0", transp.TCPTimeouts{}, 0)
-	if err != nil {
-		t.Fatalf("transp.NewTCPTransport: %v", err)
+			peerReady := make(chan any)
+			commitChannel := make(chan raft.CommitEntry)
+			readerDone := make(chan any)
+			go func() {
+				defer close(readerDone)
+				for range commitChannel {
+				}
+			}()
+			peerTransport, err := transp.NewTCPTransport(":0", transp.TCPTimeouts{}, 0)
+			if err != nil {
+				t.Fatalf("transp.NewTCPTransport: %v", err)
+			}
+			peer := raft.New(&raft.Config{
+				Fsm:                  raft.NewCommitChannelFSM(commitChannel),
+				RequireAtomicStorage: true,
+				PeerIds:              []int{},
+				ServerID:             1,
+				Storage:              store.NewMapStorage(),
+				Transport:            peerTransport,
+			}, peerReady)
+			peer.Serve()
+			close(peerReady)
+			t.Cleanup(func() {
+				peer.Shutdown()
+				close(commitChannel)
+				<-readerDone
+			})
+
+			values := newTestValues(t)
+			values.Peers = map[int]net.Addr{1: peer.GetListenAddr()}
+
+			stop, err := profile.start(&values)
+			if err != nil {
+				t.Fatalf("runWith returned: %v", err)
+			}
+			t.Cleanup(stop)
+			waitTCPReady(t, values.HTTPAddress.String(), traceSubprocessStartup)
+
+		})
 	}
-	peer := raft.New(&raft.Config{
-		Fsm:       raft.NewCommitChannelFSM(commitChannel),
-		PeerIds:   []int{},
-		ServerID:  1,
-		Storage:   store.NewMapStorage(),
-		Transport: peerTransport,
-	}, peerReady)
-	peer.Serve()
-	close(peerReady)
-	t.Cleanup(func() {
-		peer.Shutdown()
-		close(commitChannel)
-		<-readerDone
-	})
-
-	values := newTestValues(t)
-	values.Peers = map[int]net.Addr{1: peer.GetListenAddr()}
-
-	stop, err := runWith(&values)
-	if err != nil {
-		t.Fatalf("runWith returned: %v", err)
-	}
-	t.Cleanup(stop)
 }
 
 // TestTransportTimeouts проверяет маршрут «флаг → поле» сборки
@@ -188,15 +229,15 @@ func TestTransportTimeouts(t *testing.T) {
 }
 
 // newTestValues собирает конфигурацию узла для тестов:
-// слушатели на :0 (без фиксированных портов), хранилище — во
+// слушатели на свободных loopback-портах, хранилище — во
 // временном каталоге теста.
 func newTestValues(t *testing.T) config.Values {
 	t.Helper()
-	httpAddr, err := net.ResolveTCPAddr("tcp", ":0")
+	httpAddr, err := net.ResolveTCPAddr("tcp", freeTCPAddr(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rpcAddr, err := net.ResolveTCPAddr("tcp", ":0")
+	rpcAddr, err := net.ResolveTCPAddr("tcp", freeTCPAddr(t))
 	if err != nil {
 		t.Fatal(err)
 	}

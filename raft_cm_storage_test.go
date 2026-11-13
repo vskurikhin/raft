@@ -105,7 +105,7 @@ func TestRestoreFromSnapshotStore_RestoresFSMAndIndex(t *testing.T) {
 	close(ready1)
 	transport1 := transp.NewInmemTransport("single")
 
-	cm1 := NewConsensusModule(0, []int{}, transport1, storage1, fsm1, ready1, store1)
+	cm1 := newAtomicTestCM(t, 0, []int{}, transport1, storage1, fsm1, ready1, store1)
 	waitForLeader(t, cm1, 5*time.Second)
 
 	cm1.SetSnapshotConfig(4, 2, 50*time.Millisecond)
@@ -123,7 +123,7 @@ func TestRestoreFromSnapshotStore_RestoresFSMAndIndex(t *testing.T) {
 	waitForSnapshotQuiescence(t, cm1, storage1, 10*time.Second)
 
 	// После полного успокоения цикла снимков фиксируем финальный индекс:
-	// при рестарте restore берёт НОВЕЙШИЙ снимок из стора.
+	// при рестарте restore берёт активный снимок из WAL.
 	cm1.mu.Lock()
 	snapIdx := cm1.cmState.lastSnapshotIndex
 	cm1.mu.Unlock()
@@ -142,7 +142,7 @@ func TestRestoreFromSnapshotStore_RestoresFSMAndIndex(t *testing.T) {
 	close(ready2)
 	transport2 := transp.NewInmemTransport("single-2")
 
-	cm2 := NewConsensusModule(0, []int{}, transport2, storage2, fsm2, ready2, store2)
+	cm2 := newAtomicTestCM(t, 0, []int{}, transport2, storage2, fsm2, ready2, store2)
 	defer cm2.Stop()
 
 	// Проверяем сразу после конструктора, до выборов.
@@ -272,7 +272,7 @@ func TestRestoreFromSnapshotStore_FailFastGap(t *testing.T) {
 // самовосстановления (ревью HIGH-2): снимок в постоянном хранилище
 // новее lastSnapshotIndex на диске (окно сбоя) — конструктор не
 // падает, метаданные считываются из хранилища и актуализируются на диске.
-func TestRestoreFromSnapshotStore_SelfHealsStalePersistKey(t *testing.T) {
+func TestLegacyRestoreFromSnapshotStore_SelfHealsStalePersistKey(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	dir := t.TempDir()
@@ -286,7 +286,7 @@ func TestRestoreFromSnapshotStore_SelfHealsStalePersistKey(t *testing.T) {
 	close(ready1)
 	transport1 := transp.NewInmemTransport("single")
 
-	cm1 := NewConsensusModule(0, []int{}, transport1, storage1, fsm1, ready1, store1)
+	cm1 := newLegacyTestCM(t, 0, []int{}, transport1, storage1, fsm1, ready1, store1)
 	waitForLeader(t, cm1, 5*time.Second)
 
 	cm1.SetSnapshotConfig(4, 2, 50*time.Millisecond)
@@ -329,7 +329,7 @@ func TestRestoreFromSnapshotStore_SelfHealsStalePersistKey(t *testing.T) {
 	transport2 := transp.NewInmemTransport("single-2")
 
 	// Конструктор не должен завершить процесс.
-	cm2 := NewConsensusModule(0, []int{}, transport2, storage2, fsm2, ready2, store2)
+	cm2 := newLegacyTestCM(t, 0, []int{}, transport2, storage2, fsm2, ready2, store2)
 	defer cm2.Stop()
 
 	cm2.mu.Lock()
@@ -364,7 +364,7 @@ func TestRestoreFromSnapshotStore_SelfHealsStalePersistKey(t *testing.T) {
 // TestRestoreFromSnapshotStore_EmptyLogWithSnapshot — пустой журнал +
 // валидный снимок (ревью HIGH-1): lastLogIndex/lastLogTerm синхронизируются
 // с meta, инвариант lastApplied <= lastLogIndex держится.
-func TestRestoreFromSnapshotStore_EmptyLogWithSnapshot(t *testing.T) {
+func TestLegacyRestoreFromSnapshotStore_EmptyLogWithSnapshot(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	dir := t.TempDir()
@@ -389,7 +389,7 @@ func TestRestoreFromSnapshotStore_EmptyLogWithSnapshot(t *testing.T) {
 	close(ready)
 	transport := transp.NewInmemTransport("single")
 
-	cm := NewConsensusModule(0, []int{}, transport, storage, fsm, ready, stor)
+	cm := newLegacyTestCM(t, 0, []int{}, transport, storage, fsm, ready, stor)
 	defer cm.Stop()
 
 	cm.mu.Lock()
@@ -757,14 +757,22 @@ func TestRestoreFromSnapshotStore_RestoresConfiguration(t *testing.T) {
 		t.Fatalf("latest config servers = %d, want 3 (from snapshot)", len(cm.cmState.configurations.latest.ConfigServers))
 	}
 
-	// Снимок с ConfigIndex = 2 старее конфигурации лога (latestIndex = 3) —
-	// конфигурация из лога не перезаписывается.
+	// Более поздняя конфигурация находится в суффиксе после снимка.
+	// Она становится latest, но её наличие не доказывает фиксацию.
 	cm = newRestoredCM(t, 2)
+	data, err := EncodeConfiguration(logConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.cmState.log[2] = LogEntry{Index: 11, Term: 1, Type: LogConfiguration, Data: data}
 	if err := cm.restoreFromSnapshotStore(); err != nil {
 		t.Fatalf("restoreFromSnapshotStore failed: %v", err)
 	}
-	if cm.cmState.configurations.latestIndex != 3 {
-		t.Fatalf("latestIndex = %d, want 3 (log is newer)", cm.cmState.configurations.latestIndex)
+	if cm.cmState.configurations.latestIndex != 11 {
+		t.Fatalf("latestIndex = %d, want 11 (log is newer)", cm.cmState.configurations.latestIndex)
+	}
+	if cm.cmState.configurations.committedIndex != 2 {
+		t.Fatalf("committedIndex = %d, want snapshot configuration 2", cm.cmState.configurations.committedIndex)
 	}
 	if len(cm.cmState.configurations.latest.ConfigServers) != 2 {
 		t.Fatalf("latest config servers = %d, want 2 (from log)", len(cm.cmState.configurations.latest.ConfigServers))

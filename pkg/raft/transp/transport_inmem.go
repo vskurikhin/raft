@@ -300,7 +300,7 @@ func (t *InmemTransport) InstallSnapshot(
 	}
 }
 
-// AppendEntriesPipeline возвращает конвейер. Не реализован.
+// AppendEntriesPipeline не реализован.
 func (t *InmemTransport) AppendEntriesPipeline(_ contract.ServerID) (contract.AppendPipeline, error) {
 	return nil, contract.ErrNotImplemented
 }
@@ -319,8 +319,8 @@ func (t *InmemTransport) DisconnectAll() {
 	t.peers = make(map[contract.ServerID]*InmemTransport)
 }
 
-// Connect добавляет peer в карту peers. Используется Harness для
-// установки логического соединения между двумя узлами.
+// Connect добавляет peer в карту peers.
+// Используется Harness для установки логического соединения между двумя узлами.
 func (t *InmemTransport) Connect(peerID contract.ServerID, transport *InmemTransport) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -351,9 +351,8 @@ func (t *InmemTransport) IsDisconnected(peerID contract.ServerID) bool {
 // consumerCh не закрывается — runRPCReader выходит по shutdownCh.
 // Close идемпотентен: повторный вызов — no-op.
 //
-// Дренирование consumerCh гарантирует, что отправители не заблокируются
-// навсегда: после закрытия shutdownCh они не слают новые запросы,
-// а уже отправленные будут прочитаны и отброшены.
+// Читаем consumerCh до опустошения — это снимает риск блокировки отправителей.
+// При закрытом shutdownCh новые запросы не приходят, старые — отбрасываются.
 func (t *InmemTransport) Close() {
 	select {
 	case <-t.shutdownCh:

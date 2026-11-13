@@ -1,5 +1,18 @@
 # KV Service HTTP API Reference
 
+> Синхронизация статусов 2026-11-17: senior-architect объявил **APPROVED**
+> для точной редакции `manifest-TASK-1025-round8-final.json` (раунд8,2026-11-16).
+> SA-1213/1215 CLOSED; SA-1216/1217/1218 LOW OPEN. TASK-1025-1 разрешена;
+> остальные задачи — по DAG, TASK-1024 — после -3 и независимого review.
+> Перед данными: corpus.csv/hash и независимое ревью CSV/методики; пилот
+> стоимости всех строк/STOP; уведомления>1h. SA-1218: источник bytes и тип
+> sink Persist фиксируются в CSV до данных и совпадают в -1/-3.
+> Исполнение NOT RUN, исходы UNKNOWN,409.60h ASSUMPTION/cap410h.
+> SA-1183 ACCEPTED_WITH_CONDITION; M36/M37 и ревью обязательны.
+> Это документальная дельта статусов после APPROVED, не повторное одобрение
+> новых hashes. Ниже упоминания ожидания ревью прежних раундов исторические;
+> текущий допуск определяется вердиктом раунда8 и этим блоком.
+
 The KV service HTTP API is the external interface of a replicated
 key–value store running on the Raft consensus. The service accepts
 HTTP requests, performs read and write operations through the
@@ -96,6 +109,33 @@ select over req.Context().Done(). This holds for the
 `GET /weak-get/{key...}` route and all POST routes.
 
 ## Guarantees and retries
+
+<a id="durability"></a>
+
+TASK-1025 proposes internal codec changes for WAL, TCP, configuration, snapshots
+and scalars; it does not change HTTP routes, JSON, retry semantics or durability
+boundaries. Each area requires independent non-regression evidence and review.
+The [proposal](TASK-1025-codec-contract.md) is not implemented
+and supplies no new RPO or throughput guarantee.
+
+
+For POST commands, a normal successful application response follows Raft
+commitment and FSM application: the handler awaits ApplyFuture, the leader
+persists its entry before replication, and a follower persists accepted
+entries before its positive reply. Exact boundaries and assumptions are
+specified in the [consensus-module contract](API-ConsensusModule-en.md#durability),
+and the medium in [API-Data-v3](API-Data-v3-en.md#durability).
+Returning from Apply or receiving HTTP 200 alone does not replace checking
+the application result.
+
+A volatile commitIndex means that knowledge of commitment must be
+re-established after restart, not that committed history has been lost.
+Retrying a client command differs from recovering history from a snapshot
+and log; neither CAS nor an arbitrary FSM is declared idempotent.
+End-to-end RPO=0 qualification through the KV API is deferred to D-ACID-4;
+existing guarantees and the retry semantics below remain in force.
+Deferring the test proves neither loss of successful operations nor
+completed physical durability qualification.
 
 - Command delivery is at least once: the service does not guarantee
   single execution; a command sent again is executed again. There is

@@ -78,9 +78,9 @@ func newTCPHarness(t *testing.T, n int) *tcpHarness {
 		}
 
 		storage[i] = store.NewMapStorage()
-		cluster[i] = NewConsensusModule(
+		cluster[i] = newAtomicTestCM(t,
 			i, peerIds, transports[i],
-			storage[i], NoOpFSM{}, ready,
+			storage[i], NoOpFSM{}, ready, store.NewInmemSnapshot(),
 		)
 		alive[i] = true
 	}

@@ -13,3 +13,6 @@ var ErrEnqueueTimeout = errors.New("raft: timeout enqueuing operation")
 // пустой срез и nil. Сравнивается через errors.Is; ошибка чтения или
 // декодирования этой ошибкой не маскируется.
 var ErrLogNotFound = errors.New("raft: log not found")
+
+// ErrLegacyState обозначает состояние, требующее явной миграции.
+var ErrLegacyState = errors.New("legacy persistent state requires migration")

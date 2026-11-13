@@ -5,14 +5,15 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
 
 // TestDirtyMarkCallSites проверяет карту отметок грязного журнала по исходному
 // коду: ровно четыре рабочие точки и начальная инициализация, каждая со своей
-// группой происхождения, и ровно один сброс начального периода при
-// восстановлении. Проверка читает только production-файлы пакета:
+// группой происхождения, и по одному сбросу начального периода при
+// восстановлении в прежнем и атомарном профилях. Проверка читает только production-файлы пакета:
 // прямые вызовы помощника с передаваемым временем в тестах карту не затрагивают.
 func TestDirtyMarkCallSites(t *testing.T) {
 	// Ожидаемая карта: файл → множество групп его отметок.
@@ -33,10 +34,11 @@ func TestDirtyMarkCallSites(t *testing.T) {
 	}
 
 	got := map[string]map[string]int{}
-	total, resets := 0, 0
+	total := 0
+	resets := map[string]int{}
 	files, err := filepath.Glob("raft*.go")
 	if err != nil {
-		t.Fatalf("список production-файлов: %v", err)
+		t.Fatalf("list production files: %v", err)
 	}
 	fset := token.NewFileSet()
 	for _, file := range files {
@@ -45,7 +47,7 @@ func TestDirtyMarkCallSites(t *testing.T) {
 		}
 		parsed, err := parser.ParseFile(fset, file, nil, 0)
 		if err != nil {
-			t.Fatalf("разбор %s: %v", file, err)
+			t.Fatalf("parse %s: %v", file, err)
 		}
 		ast.Inspect(parsed, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
@@ -63,12 +65,12 @@ func TestDirtyMarkCallSites(t *testing.T) {
 			switch chain {
 			case "cm.dirty.mark", "cm.dirty.markAt":
 				if len(call.Args) != 2 {
-					t.Errorf("%s: отметка с %d аргументами, want 2", file, len(call.Args))
+					t.Errorf("%s: mark with %d arguments, want 2", file, len(call.Args))
 					return true
 				}
 				cause, ok := call.Args[0].(*ast.Ident)
 				if !ok {
-					t.Errorf("%s: группа отметки не является кодом", file)
+					t.Errorf("%s: mark cause is not an identifier", file)
 					return true
 				}
 				if got[file] == nil {
@@ -77,32 +79,33 @@ func TestDirtyMarkCallSites(t *testing.T) {
 				got[file][cause.Name]++
 				total++
 			case "cm.dirty.cancelInitial":
-				resets++
+				resets[file]++
 			}
 			return true
 		})
 	}
 
 	if total != 5 {
-		t.Fatalf("производственных отметок %d, want 5", total)
+		t.Fatalf("production marks %d, want 5", total)
 	}
-	if resets != 1 {
-		t.Fatalf("сбросов начального периода %d, want 1", resets)
+	wantResets := map[string]int{"raft.go": 1, "raft_cm_storage.go": 1}
+	if !reflect.DeepEqual(resets, wantResets) {
+		t.Fatalf("initial reset sites = %v, want %v", resets, wantResets)
 	}
 	for file, causes := range want {
 		if len(got[file]) != len(causes) {
-			t.Fatalf("%s: группы %v, want %v", file, got[file], causes)
+			t.Fatalf("%s: causes %v, want %v", file, got[file], causes)
 		}
 		for cause := range causes {
 			if got[file][cause] != 1 {
-				t.Fatalf("%s: группа %s встречается %d раз, want 1", file, cause, got[file][cause])
+				t.Fatalf("%s: cause %s occurs %d times, want 1", file, cause, got[file][cause])
 			}
 		}
 	}
 	for file, causes := range got {
 		for cause := range causes {
 			if !want[file][cause] {
-				t.Fatalf("%s: неизвестная производственная группа отметки %s", file, cause)
+				t.Fatalf("%s: unexpected production mark cause %s", file, cause)
 			}
 		}
 	}

@@ -22,9 +22,8 @@ const _submitTimeout = 5 * time.Second
 const (
 	// _testReelectionTimeout — база тайм-аута выборов тестовых приспособлений.
 	// Независима от продуктового умолчания DefaultReelectionTimeout: сценарные
-	// тесты сохраняют исходный профиль 430 мс независимо от будущей смены
-	// продуктовой базы (TASK-1010-2). Профиль 430/33/20/50 мс проходит
-	// ValidateTiming (430 >= 10·33, 20 <= 43, 50 <= 430).
+	// тесты сохраняют исходный профиль 430 мс независимо.
+	// Профиль 430/33/20/50 мс проходит ValidateTiming (430 >= 10·33, 20 <= 43, 50 <= 430).
 	_testReelectionTimeout = 430 * time.Millisecond
 
 	// _maxElectionTimeout — максимальный election timeout:
@@ -219,14 +218,14 @@ func NewHarnessWithOptions(t *testing.T, n int, opts ...HarnessOption) *Harness 
 
 		storage[i] = store.NewMapStorage()
 		commitChans[i] = make(chan CommitEntry)
-		cluster[i] = NewConsensusModule(
+		cluster[i] = newAtomicTestCM(t,
 			i, peerIds, transports[i],
 			storage[i], NewCommitChannelFSM(commitChans[i]), ready,
 		)
 		// Тестовый временной профиль применяется после конструктора (до
 		// пользовательских HarnessOption) и до close(ready); setter владеет
-		// cm.mu в одной функции. Узлы работают на тестовой базе независимо
-		// от продуктового умолчания.
+		// cm.mu в одной функции.
+		// Узлы работают на тестовой базе независимо от умолчания.
 		cluster[i].setTimerConfig(testTimerConfig())
 		// Опции применяются после конструктора (фоновые горутины узла уже
 		// запущены) и до close(ready); никаких изменений после запуска.
@@ -435,7 +434,7 @@ func (h *Harness) RestartPeer(id int) {
 		}
 	}
 
-	h.cluster[id] = NewConsensusModule(
+	h.cluster[id] = newAtomicTestCM(h.t,
 		id, peerIds, h.transports[id],
 		h.storage[id], NewCommitChannelFSM(h.commitChans[id]), ready,
 	)

@@ -4,6 +4,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,7 +25,10 @@ type TransportManager interface {
 // В тестах (Harness) не используется — вместо него применяется
 // внутрипроцессный транспорт напрямую.
 type Server struct {
-	mu sync.Mutex
+	mu               sync.Mutex
+	shutdownOnce     sync.Once
+	recoveryBusy     atomic.Bool
+	recoveryRevision func() (string, bool)
 
 	fsm           FSM
 	snapshotStore SnapshotStore
@@ -35,7 +39,8 @@ type Server struct {
 
 	// disableStatsOutput — выбор вывода периодической статистики из Config;
 	// передаётся CM при создании и далее неизменен.
-	disableStatsOutput bool
+	disableStatsOutput   bool
+	requireAtomicStorage bool
 
 	peerIds  []int
 	serverID int
@@ -78,6 +83,11 @@ type Config struct {
 	// ReelectionTimeout — база тайм-аута выборов (0 = умолчание).
 	ReelectionTimeout time.Duration
 
+	// RequireAtomicStorage требует совместного сохранения метаданных и журнала.
+	// Прежние данные требуют явной миграции. Существующее атомарное состояние
+	// выбирает этот режим независимо от флага. Пока снимки в нём недоступны.
+	RequireAtomicStorage bool
+
 	// SnapshotInterval — интервал проверки необходимости снимка
 	// (0 = дефолт конструктора).
 	SnapshotInterval time.Duration
@@ -107,21 +117,22 @@ func New(cfg *Config, ready <-chan any) *Server {
 		panic("raft: Config.Transport is nil or typed nil: the transport must be created and passed by the caller")
 	}
 	s := &Server{
-		applyBatchInterval: cfg.ApplyBatchInterval,
-		disableStatsOutput: cfg.DisableStatsOutput,
-		fsm:                cfg.Fsm,
-		heartbeatTimeout:   cfg.HeartbeatTimeout,
-		peerIds:            cfg.PeerIds,
-		quit:               make(chan any),
-		ready:              ready,
-		reelectionTimeout:  cfg.ReelectionTimeout,
-		serverID:           cfg.ServerID,
-		snapshotInterval:   cfg.SnapshotInterval,
-		snapshotStore:      cfg.SnapshotStore,
-		snapshotThreshold:  cfg.SnapshotThreshold,
-		storage:            cfg.Storage,
-		tickerTimeout:      cfg.TickerTimeout,
-		transport:          cfg.Transport,
+		applyBatchInterval:   cfg.ApplyBatchInterval,
+		disableStatsOutput:   cfg.DisableStatsOutput,
+		fsm:                  cfg.Fsm,
+		heartbeatTimeout:     cfg.HeartbeatTimeout,
+		peerIds:              cfg.PeerIds,
+		quit:                 make(chan any),
+		ready:                ready,
+		reelectionTimeout:    cfg.ReelectionTimeout,
+		requireAtomicStorage: cfg.RequireAtomicStorage,
+		serverID:             cfg.ServerID,
+		snapshotInterval:     cfg.SnapshotInterval,
+		snapshotStore:        cfg.SnapshotStore,
+		snapshotThreshold:    cfg.SnapshotThreshold,
+		storage:              cfg.Storage,
+		tickerTimeout:        cfg.TickerTimeout,
+		transport:            cfg.Transport,
 	}
 	return s
 }
@@ -129,7 +140,7 @@ func New(cfg *Config, ready <-chan any) *Server {
 // Serve создаёт ConsensusModule поверх переданного транспорта.
 func (s *Server) Serve() {
 	s.cm = newConsensusModule(
-		cmConfig{disableStatsOutput: s.disableStatsOutput},
+		cmConfig{disableStatsOutput: s.disableStatsOutput, requireAtomicStorage: s.requireAtomicStorage},
 		s.serverID, s.peerIds, s.transport, s.storage, s.fsm, s.ready, s.snapshotStore,
 	)
 
@@ -262,9 +273,11 @@ func (s *Server) VerifyLeader() Future {
 // не блокируются навсегда на остановленном получателе с открытым
 // транспортом.
 func (s *Server) Shutdown() {
-	s.cm.Stop()
-	s.mu.Lock()
-	s.transport.Close()
-	s.mu.Unlock()
-	close(s.quit)
+	s.shutdownOnce.Do(func() {
+		s.cm.Stop()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.transport.Close()
+		close(s.quit)
+	})
 }

@@ -13,6 +13,10 @@ import (
 // журнал представлен собственными кодированными записями, разделяющими
 // семантику LogStorage без модели диска и дисковых отказов.
 type MapStorage struct {
+	// Режим и постоянные метаданные защищены mu.
+	atomic bool
+	state  contract.PersistentState
+
 	mu sync.Mutex
 	m  map[string][]byte
 
@@ -38,24 +42,35 @@ func NewMapStorage() *MapStorage {
 
 // Get возвращает защитную копию значения ключа. Зарезервированный ключ
 // журнала возвращает отсутствие.
+//
+//nolint:gocritic // log.Fatalf завершает процесс до возврата.
 func (ms *MapStorage) Get(key string) ([]byte, bool) {
 	if key == _logKey {
 		return nil, false
 	}
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
+	if ms.atomic && isStateKey(key) {
+		value, err := stateScalar(ms.state, key)
+		if err != nil {
+			log.Fatalf("MapStorage.Get: %v", err)
+		}
+		return value, true
+	}
 	v, found := ms.m[key]
 	return slices.Clone(v), found
 }
 
 // Set сохраняет копию значения ключа. Прямая запись зарезервированного
 // ключа журнала завершается немедленно: журнал пишут операции LogStorage.
+//
+//nolint:gocritic // log.Fatalf завершает процесс до возврата.
 func (ms *MapStorage) Set(key string, value []byte) {
-	if key == _logKey {
-		log.Fatalf("MapStorage.Set: key %q is reserved: use LogStorage operations to write the log", key)
-	}
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
+	if err := ms.checkLegacyWriteLocked(key); err != nil {
+		log.Fatalf("MapStorage.Set: %v", err)
+	}
 	ms.m[key] = slices.Clone(value)
 }
 
@@ -103,6 +118,9 @@ func (ms *MapStorage) LoadLog() ([]contract.LogEntry, error) {
 // storeLogEntriesLocked выполняет замену суффикса под ms.mu. Требует
 // удержания ms.mu.
 func (ms *MapStorage) storeLogEntriesLocked(fromIndex int, entries []contract.LogEntry) error {
+	if ms.atomic {
+		return errAtomicWrite
+	}
 	if !ms.logExists {
 		return errLogMissing
 	}
@@ -132,6 +150,9 @@ func (ms *MapStorage) storeLogEntriesLocked(fromIndex int, entries []contract.Lo
 // rewriteLogLocked выполняет полную замену журнала под ms.mu. Требует
 // удержания ms.mu.
 func (ms *MapStorage) rewriteLogLocked(entries []contract.LogEntry) error {
+	if ms.atomic {
+		return errAtomicWrite
+	}
 	encoded, err := encodeLogEntries(entries)
 	if err != nil {
 		return err

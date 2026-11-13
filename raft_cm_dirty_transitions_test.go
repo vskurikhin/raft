@@ -326,7 +326,7 @@ func TestDirtyTransitions_InitialEmptyLog(t *testing.T) {
 
 	storage := store.NewFileStorage(t.TempDir())
 	transport := transp.NewInmemTransport("single")
-	cm := NewConsensusModule(
+	cm := newLegacyTestCM(t,
 		0, []int{}, transport,
 		storage, newSnapshotTestFSM(), closedReadyChan(),
 	)
