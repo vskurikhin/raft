@@ -1114,7 +1114,7 @@ func TestSnapshot_LeaderCrash(t *testing.T) {
 	h.CrashPeer(leaderID)
 	t.Logf("leader %d crashed", leaderID)
 
-	// Ждём нового лидера: отдельное ожидание повторного выбора по ADR-1010-08
+	// Ждём нового лидера: отдельное ожидание повторного выбора
 	// (бюджет _leaderElectionBudget = 2580 мс при тестовой базе 430 мс).
 	newLeaderID := h.waitForReElection()
 	if newLeaderID < 0 {

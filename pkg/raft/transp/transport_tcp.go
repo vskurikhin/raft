@@ -21,9 +21,8 @@ const (
 	// _connSendBufferSize — размер буфера для записи исходящих RPC (256KB).
 	_connSendBufferSize = 256 * 1024
 
-	// _defaultMaxPool — максимальное количество соединений в пуле на один
-	// целевой адрес. Значение 2 позволяет переиспользовать соединения
-	// без избыточного удержания ресурсов.
+	// _defaultMaxPool — максимальное количество соединений в пуле на один целевой адрес.
+	// Значение 2 позволяет переиспользовать соединения без избыточного удержания ресурсов.
 	_defaultMaxPool = 2
 )
 
@@ -38,13 +37,10 @@ const (
 
 //nolint:gochecknoinits
 func init() {
-	// Метки закреплены полным путём импорта корневого пакета
-	// github.com/vskurikhin/raft; заменять их на contract.<ИмяТипа>
-	// нельзя. Девять меток, начиная с ответа AppendEntriesReply,
-	// неизменны. Метка AppendEntriesArgs сохранена только для явного
-	// отказа прежнего сетевого представления в handleCommand:
-	// регистрация не означает совместимости. Рабочее представление
-	// AppendEntries — AppendEntriesBytesV1.
+	// Метки закреплены полным путём импорта корневого пакета.
+	// Метка AppendEntriesArgs сохранена только для явного отказа несовместимым
+	// запросам: регистрация имени не означает совместимости представления.
+	// Рабочее представление AppendEntries — AppendEntriesBytesV1.
 	gob.RegisterName("github.com/vskurikhin/raft.AppendEntriesArgs", contract.AppendEntriesArgs{})
 	gob.RegisterName("github.com/vskurikhin/raft.AppendEntriesBytesV1", appendEntriesBytesV1{})
 	gob.RegisterName("github.com/vskurikhin/raft.AppendEntriesReply", contract.AppendEntriesReply{})
@@ -145,9 +141,7 @@ func NewTCPTransport(addr string, timeouts TCPTimeouts, maxPool int) (*TCPTransp
 	genRPCTimeout := timeouts.GenericRPCTimeout
 	// Защитная проверка: нулевой тайм-аут (например, из нулевой конфигурации
 	// или неявного нуля в литерале) заменяется дефолтом, чтобы транспорт всегда
-	// имел действующие дедлайны соединения, отправки и чтения. Это защитная
-	// проверка, а не молчаливое исправление: недокументированная возможность
-	// «0 = без дедлайнов» изымается из контракта конструктора.
+	// имел действующие дедлайны соединения, отправки и чтения.
 	if genRPCTimeout <= 0 {
 		genRPCTimeout = contract.TCPRPCTimeout
 	}
@@ -205,10 +199,10 @@ func (t *TCPTransport) SetHeartbeatHandler(fn func(contract.RPC)) {
 	t.heartbeatFn = fn
 }
 
-// AppendEntries отправляет AppendEntries указанному узлу через пул
-// соединений. Перед сетевой отправкой запрос переводится в частное
-// представление с явным признаком присутствия Data; поля команды не
-// кодируются повторно — передаются готовые байты.
+// AppendEntries отправляет AppendEntries указанному узлу через пул соединений.
+// Перед сетевой отправкой запрос переводится в частное представление с явным
+// признаком присутствия Data; поля команды не кодируются повторно
+// — передаются готовые байты.
 //
 //nolint:gocritic
 func (t *TCPTransport) AppendEntries(
@@ -554,11 +548,11 @@ func (t *TCPTransport) handleConn(conn net.Conn) {
 // errSnapshotComplete отделяет нормальное завершение снимка от истечения окна.
 var errSnapshotComplete = errors.New("snapshot response complete")
 
-// normalizeRPCCommand приводит декодированный аргумент RPC к публичному
-// контракту. Для AppendEntries это проверка действующего сетевого
-// представления: неверный тип (включая прежний AppendEntriesArgs),
-// неизвестная версия и противоречивый признак присутствия Data возвращают
-// ошибку до обработчиков Raft, heartbeat fast-path и consumerCh.
+// normalizeRPCCommand приводит декодированный аргумент RPC к публичному контракту.
+// Для AppendEntries это проверка действующего сетевого представления: неверный тип
+// (включая прежний AppendEntriesArgs), неизвестная версия и противоречивый признак
+// присутствия Data возвращают ошибку до обработчиков Raft, heartbeat fast-path и
+// consumerCh.
 func normalizeRPCCommand(reqType byte, cmd any) (any, error) {
 	if reqType != _rpcAppendEntries {
 		return cmd, nil
