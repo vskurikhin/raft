@@ -42,11 +42,15 @@ const (
 )
 
 func main() {
+	mainUsing(run)
+}
+
+func mainUsing(runNode func() error) {
 	// Остановка писателя идемпотентна: штатный возврат и panic в главной
 	// горутине используют один и тот же defer, ошибочный путь вызывает
 	// её явно до log.Fatal (os.Exit не выполняет defer).
 	defer shutdownTrace()
-	if err := run(); err != nil {
+	if err := runNode(); err != nil {
 		shutdownTrace()
 		//nolint:gocritic // остановка вызвана явно выше; defer остаётся для panic в главной горутине.
 		log.Fatal(err)
@@ -57,9 +61,26 @@ func main() {
 // получения сигнала завершения (SIGINT/SIGTERM) или ошибки запуска.
 // После сигнала выполняется существующая функция остановки узла.
 func run() error {
+	if _init.Values.Replacement.Prepare != "" {
+		return prepareReplacement(&_init.Values.Replacement)
+	}
+	if _init.Values.MaintenanceStdin {
+		return runMaintenance(&_init.Values)
+	}
+	if _init.Values.UpgradeStorage {
+		dir := _init.Values.DataDir
+		if dir == "" {
+			dir = filepath.Join("data", fmt.Sprintf("node-%d", _init.Values.Number))
+		}
+		return store.UpgradeFileStorageV3(dir, nil)
+	}
+	return runUsing(runWith)
+}
+
+func runUsing(start func(*config.Values) (func(), error)) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	stop, err := runWith(&_init.Values)
+	stop, err := start(&_init.Values)
 	if err != nil {
 		return err
 	}
@@ -86,6 +107,13 @@ var _wg sync.WaitGroup
 // (CM.Stop → HTTP shutdown). Позволяет тестам управлять полным
 // жизненный цикл узла без глобальных экземпляров запуска.
 func runWith(values *config.Values) (func(), error) {
+	return runWithStorageMode(values, true)
+}
+
+func runWithStorageMode(values *config.Values, requireAtomic bool) (func(), error) {
+	if err := checkReplacementStartup(values); err != nil {
+		return nil, err
+	}
 	stopPprof := startPprof(values)
 	nums := slices.Collect(maps.Keys(values.Peers))
 	ready := make(chan any)
@@ -114,18 +142,19 @@ func runWith(values *config.Values) (func(), error) {
 	cfg := kvservice.Config{
 		HTTPAddress: values.HTTPAddress.String(),
 		Config: raft.Config{
-			ApplyBatchInterval: values.ApplyBatchInterval,
-			DisableStatsOutput: !values.StatsOutput,
-			HeartbeatTimeout:   values.HeartbeatTimeout,
-			PeerAddresses:      values.Peers,
-			PeerIds:            nums,
-			ReelectionTimeout:  values.ReelectionTimeout,
-			ServerID:           values.Number,
-			SnapshotInterval:   values.SnapshotInterval,
-			SnapshotStore:      snapshotStore,
-			SnapshotThreshold:  values.SnapshotThreshold,
-			Storage:            store.NewFileStorage(dataDir),
-			TickerTimeout:      values.TickerTimeout,
+			ApplyBatchInterval:   values.ApplyBatchInterval,
+			DisableStatsOutput:   !values.StatsOutput,
+			HeartbeatTimeout:     values.HeartbeatTimeout,
+			PeerAddresses:        values.Peers,
+			PeerIds:              nums,
+			ReelectionTimeout:    values.ReelectionTimeout,
+			RequireAtomicStorage: requireAtomic,
+			ServerID:             values.Number,
+			SnapshotInterval:     values.SnapshotInterval,
+			SnapshotStore:        snapshotStore,
+			SnapshotThreshold:    values.SnapshotThreshold,
+			Storage:              store.NewFileStorage(dataDir),
+			TickerTimeout:        values.TickerTimeout,
 		},
 	}
 
@@ -259,10 +288,12 @@ func connect(n int, kvs *kvservice.KVService, values *config.Values, nums []int)
 	}
 	if err != nil {
 		log.Printf("warning connect to peer %d: error: %v", n, err)
-	} else if _count < len(nums)/2 {
-		_mu.Lock()
+		return
+	}
+	_mu.Lock()
+	defer _mu.Unlock()
+	if _count < len(nums)/2 {
 		_count++
 		_wg.Done()
-		_mu.Unlock()
 	}
 }

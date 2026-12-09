@@ -83,6 +83,11 @@ type (
 
 // Типы из contract/storage.go и contract/snapshot_store.go.
 type (
+	// AtomicStorage сохраняет журнал и постоянные метаданные вместе.
+	AtomicStorage   = contract.AtomicStorage
+	PersistentState = contract.PersistentState
+	StateWrite      = contract.StateWrite
+	StateWriteMode  = contract.StateWriteMode
 	// Storage — интерфейс абстракции над постоянным хранилищем.
 	Storage = contract.Storage
 	// LogStorage — интерфейс хранилища журнала Raft.
@@ -115,6 +120,10 @@ const (
 	LogCommand       = contract.LogCommand
 	LogNoop          = contract.LogNoop
 	LogConfiguration = contract.LogConfiguration
+
+	KeepLog       = contract.KeepLog
+	ReplaceSuffix = contract.ReplaceSuffix
+	ReplaceLog    = contract.ReplaceLog
 
 	Voter    = contract.Voter
 	Nonvoter = contract.Nonvoter

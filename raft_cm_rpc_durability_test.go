@@ -1,6 +1,11 @@
 package raft
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -29,6 +34,42 @@ func newAEDurabilityCM(dir string) (*ConsensusModule, *store.FileStorage) {
 	cm.mu.Lock()
 	cm.persistToStorageLocked(persistSourceTest)
 	cm.mu.Unlock()
+	return cm, storage
+}
+
+// atomicProtocolStorage считает завершённые пакеты, а не системные вызовы.
+// Точный бюджет Sync/Rename проверяется внутри пакета store.
+type atomicProtocolStorage struct {
+	*store.FileStorage
+	packets uint64
+}
+
+func (s *atomicProtocolStorage) StoreState(write StateWrite) LogWriteResult {
+	result := s.FileStorage.StoreState(write)
+	s.packets += result.Writes
+	return result
+}
+
+// newAtomicAEDurabilityCM собирает ведомого без снимков в атомарном профиле.
+// Начальная запись выполнена до измерения операций обработчиков.
+func newAtomicAEDurabilityCM(t *testing.T, dir string) (*ConsensusModule, *atomicProtocolStorage) {
+	t.Helper()
+	storage := &atomicProtocolStorage{FileStorage: store.NewFileStorage(dir)}
+	cm := newAtomicStorageCM(storage)
+	cm.cmState.currentTerm = 1
+	cm.cmState.leaderID = -1
+	cm.setInitialConfiguration()
+	if err := cm.initStorage(true); err != nil {
+		t.Fatal(err)
+	}
+	persistAtomicTest(cm, persistSourceTest)
+	if cm.atomicStorage == nil {
+		t.Fatal("atomic storage not selected")
+	}
+	state, entries, err := storage.LoadState()
+	if err != nil || state.CurrentTerm != 1 || state.VotedFor != -1 || len(entries) != 0 {
+		t.Fatalf("invalid initial atomic state: %+v %v %v", state, entries, err)
+	}
 	return cm, storage
 }
 
@@ -77,7 +118,7 @@ func TestAppendEntries_LogDurableBeforeSuccess(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	dir := t.TempDir()
-	cm, _ := newAEDurabilityCM(dir)
+	cm, _ := newAtomicAEDurabilityCM(t, dir)
 
 	entries := []LogEntry{{Index: 0, Term: 1, Type: LogCommand, Data: []byte("k0=v0")}}
 	var reply AppendEntriesReply
@@ -92,10 +133,13 @@ func TestAppendEntries_LogDurableBeforeSuccess(t *testing.T) {
 	commitIndex := cm.cmState.commitIndex
 	cm.mu.Unlock()
 	if commitIndex != -1 {
-		t.Fatalf("commitIndex = %d, want -1: сценарий требует непродвинутого индекса фиксации", commitIndex)
+		t.Fatalf("commitIndex = %d, want -1: commit index must not advance", commitIndex)
 	}
 
-	onDisk := readLogFromDisk(t, dir)
+	state, onDisk, err := store.NewFileStorage(dir).LoadState()
+	if err != nil || state.CurrentTerm != 1 || state.VotedFor != -1 || state.LastSnapshotIndex != -1 {
+		t.Fatalf("atomic recovery: state=%+v error=%v", state, err)
+	}
 	if len(onDisk) != 1 || onDisk[0].Index != 0 || onDisk[0].Term != 1 {
 		t.Fatalf("log on disk = %+v, want one entry (index 0, term 1) before Success", onDisk)
 	}
@@ -108,7 +152,7 @@ func TestAppendEntries_LogDurableWithCommitAdvance(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	dir := t.TempDir()
-	cm, _ := newAEDurabilityCM(dir)
+	cm, _ := newAtomicAEDurabilityCM(t, dir)
 	fsm := startAEDurabilityFSM(t, cm)
 	defer close(cm.shutdownCh)
 
@@ -128,7 +172,10 @@ func TestAppendEntries_LogDurableWithCommitAdvance(t *testing.T) {
 		t.Fatalf("commitIndex = %d, want 0", commitIndex)
 	}
 
-	onDisk := readLogFromDisk(t, dir)
+	state, onDisk, err := store.NewFileStorage(dir).LoadState()
+	if err != nil || state.CurrentTerm != 1 || state.VotedFor != -1 || state.LastSnapshotIndex != -1 {
+		t.Fatalf("atomic recovery: state=%+v error=%v", state, err)
+	}
 	if len(onDisk) != 1 || onDisk[0].Index != 0 || onDisk[0].Term != 1 {
 		t.Fatalf("log on disk = %+v, want one entry (index 0, term 1)", onDisk)
 	}
@@ -151,9 +198,13 @@ func TestAppendEntries_HeartbeatNoWrites(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	dir := t.TempDir()
-	cm, storage := newAEDurabilityCM(dir)
+	cm, storage := newAtomicAEDurabilityCM(t, dir)
 
-	before := storage.WriteCount()
+	before := storage.packets
+	raw, err := os.ReadFile(filepath.Join(dir, "log.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var reply AppendEntriesReply
 	if err := cm.AppendEntries(aeArgs(-1, -1, -1, nil), &reply); err != nil {
 		t.Fatalf("AppendEntries: %v", err)
@@ -161,7 +212,11 @@ func TestAppendEntries_HeartbeatNoWrites(t *testing.T) {
 	if !reply.Success {
 		t.Fatal("reply.Success = false, want true")
 	}
-	if got := storage.WriteCount() - before; got != 0 {
+	after, err := os.ReadFile(filepath.Join(dir, "log.dat"))
+	if err != nil || !bytes.Equal(raw, after) {
+		t.Fatalf("heartbeat changed WAL: %v", err)
+	}
+	if got := storage.packets - before; got != 0 {
 		t.Fatalf("%d writes on heartbeat, want 0", got)
 	}
 }
@@ -173,12 +228,12 @@ func TestAppendEntries_SingleWriteWithCommitAdvance(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	dir := t.TempDir()
-	cm, _ := newAEDurabilityCM(dir)
+	cm, storage := newAtomicAEDurabilityCM(t, dir)
 	startAEDurabilityFSM(t, cm)
 	defer close(cm.shutdownCh)
 
 	entries := []LogEntry{{Index: 0, Term: 1, Type: LogCommand, Data: []byte("k0=v0")}}
-	beforeJournal := journalWritesOf(cm)
+	beforeWrites := storage.packets
 	var reply AppendEntriesReply
 	if err := cm.AppendEntries(aeArgs(-1, -1, 0, entries), &reply); err != nil {
 		t.Fatalf("AppendEntries: %v", err)
@@ -186,7 +241,51 @@ func TestAppendEntries_SingleWriteWithCommitAdvance(t *testing.T) {
 	if !reply.Success {
 		t.Fatal("reply.Success = false, want true")
 	}
-	if got := journalWritesOf(cm) - beforeJournal; got != 1 {
+	if got := storage.packets - beforeWrites; got != 1 {
 		t.Fatalf("%d journal writes on AppendEntries with commit advance, want 1", got)
+	}
+}
+
+// TestPreVote_AtomicStateUnchanged проверяет отсутствие сохранения для
+// предварительного голосования, включая больший предлагаемый терм.
+func TestPreVote_AtomicStateUnchanged(t *testing.T) {
+	for _, lastIndex := range []int{-1, 0} {
+		t.Run(strconv.Itoa(lastIndex), func(t *testing.T) {
+			cm, storage := newAtomicAEDurabilityCM(t, t.TempDir())
+			entries := []LogEntry{{Index: 0, Term: 1, Type: LogCommand, Data: []byte("k=v")}}
+			var appended AppendEntriesReply
+			if err := cm.AppendEntries(aeArgs(-1, -1, -1, entries), &appended); err != nil || !appended.Success {
+				t.Fatalf("seed AppendEntries: %+v %v", appended, err)
+			}
+			// Контакт с прежним лидером истёк; кандидат имеет тот же либо более старый журнал.
+			cm.cmState.leaderLastContact = time.Time{}
+			before, logs, err := storage.LoadState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			recording := &atomicRecordingStorage{AtomicStorage: storage}
+			cm.atomicStorage = recording
+			cm.storage = recording
+			writes := storage.packets
+			lastTerm := 1
+			if lastIndex == -1 {
+				lastTerm = -1
+			}
+			req := &RequestPreVoteArgs{RPCHeader: RPCHeader{ProtocolVersion: ProtocolVersion, ServerID: 2}, Term: 2, LastLogIndex: lastIndex, LastLogTerm: lastTerm}
+			replies := make(chan RPCResponse, 1)
+			cm.handleRPC(RPC{Command: req, RespChan: replies})
+			response := <-replies
+			reply, ok := response.Reply.(*RequestPreVoteReply)
+			if response.Error != nil || !ok || reply.Term != 1 || reply.VoteGranted != (lastIndex == 0) {
+				t.Fatalf("unexpected received PreVote response: %+v error=%v", response.Reply, response.Error)
+			}
+			if len(recording.writes) != 0 || recording.legacyCalls != 0 || storage.packets != writes {
+				t.Fatal("PreVote performed persistence")
+			}
+			after, restored, err := storage.LoadState()
+			if err != nil || !reflect.DeepEqual(before, after) || !reflect.DeepEqual(logs, restored) || cm.cmState.currentTerm != before.CurrentTerm || cm.cmState.votedFor != before.VotedFor {
+				t.Fatalf("PreVote changed state: before=%+v after=%+v error=%v", before, after, err)
+			}
+		})
 	}
 }

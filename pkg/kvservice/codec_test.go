@@ -228,7 +228,7 @@ func newSingleNodeKVService(t *testing.T) *KVService {
 	}
 	ready := make(chan any)
 	close(ready)
-	return New(&Config{
+	return newAtomicKVTest(t, &Config{
 		Config: raft.Config{
 			ServerID:  1,
 			PeerIds:   nil,
@@ -261,7 +261,7 @@ func newThreeNodeKVCluster(t *testing.T) ([]*KVService, []*store.MapStorage, cha
 			}
 		}
 		storages[i] = store.NewMapStorage()
-		nodes[i] = New(&Config{
+		nodes[i] = newAtomicKVTest(t, &Config{
 			Config: raft.Config{
 				ServerID:  i,
 				PeerIds:   peerIds,
@@ -736,15 +736,16 @@ func startFileCluster(t *testing.T, nodes []*fileNode) *fileCluster {
 			t.Fatalf("transport %d: %v", i, err)
 		}
 		c.transports[i] = transport
-		c.nodes[i] = New(&Config{
+		c.nodes[i] = newAtomicKVTest(t, &Config{
 			Config: raft.Config{
-				ServerID:          i,
-				PeerIds:           peerIds,
-				Storage:           node.storage,
-				SnapshotStore:     snaps,
-				SnapshotThreshold: 64,
-				SnapshotInterval:  50 * time.Millisecond,
-				Transport:         transport,
+				ServerID:             i,
+				PeerIds:              peerIds,
+				Storage:              node.storage,
+				SnapshotStore:        snaps,
+				RequireAtomicStorage: true,
+				SnapshotThreshold:    64,
+				SnapshotInterval:     50 * time.Millisecond,
+				Transport:            transport,
 			},
 		}, ready)
 	}

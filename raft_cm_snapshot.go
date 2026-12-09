@@ -40,8 +40,8 @@ func (cm *ConsensusModule) handleFsmSnapshot(req *reqSnapshotFuture) {
 	defer func() { cm.latency.handleFsmSnapshot.observe(time.Since(startTimeNow)) }()
 
 	// Захватываем индекс и терм под cm.mu: cm.cmState.fsmAppliedIndex и
-	// cm.cmState.log изменяются из других горутин (handleInstallSnapshot,
-	// restoreFromStorage), чтение без блокировки — data race.
+	// cm.cmState.log изменяется из других горутин; чтение без блокировки
+	// нарушило бы синхронизацию.
 	// fsm.Snapshot() вызываем после снятия блокировки — это дорогая операция.
 	cm.mu.Lock()
 	if cm.cmState.fsmAppliedIndex < 0 {
@@ -60,6 +60,12 @@ func (cm *ConsensusModule) handleFsmSnapshot(req *reqSnapshotFuture) {
 	}
 	index := cm.cmState.fsmAppliedIndex
 	term := cm.lookupTermLocked(index)
+	configuration, configIndex, configErr := cm.configurationAtIndexLocked(index)
+	if configErr != nil {
+		cm.mu.Unlock()
+		req.respond(configErr)
+		return
+	}
 	if cm.cmState.fsmAppliedIndex < cm.cmState.lastApplied {
 		// Снимок создаётся внутри окна, в котором машина состояний
 		// отстаёт от диспетчеризации. Ранее индекс брался из lastApplied,
@@ -82,6 +88,8 @@ func (cm *ConsensusModule) handleFsmSnapshot(req *reqSnapshotFuture) {
 	req.index = index
 	req.term = term
 	req.snapshot = snap
+	req.configuration = configuration
+	req.configIndex = configIndex
 	req.respond(nil)
 }
 
@@ -99,15 +107,11 @@ func (cm *ConsensusModule) handleInstallSnapshot(rpc RPC, req *InstallSnapshotRe
 		Success: false,
 	}
 	var rpcErr error
-	defer func() {
-		if rpc.Reader != nil {
-			// Выполняется поэтапное чтение (drain) оставшихся данных снимка с ограничением по объёму,
-			// чтобы исключить блокировку при повреждённом соединении. Лимит _maxSnapshotDataSize
-			// гарантирует завершение операции даже при ошибочном значении DataSize.
-			_, _ = io.CopyN(io.Discard, rpc.Reader, _maxSnapshotDataSize)
-		}
-		rpc.RespChan <- RPCResponse{Reply: resp, Error: rpcErr}
-	}()
+	body := newSnapshotRPCBody(rpc.Reader, req.DataSize, cm.shutdownCh)
+	if body != nil {
+		rpc.Reader = body
+	}
+	defer func() { cm.finishInstallSnapshotRPC(rpc, req, resp, rpcErr, body) }()
 
 	cm.mu.Lock()
 	proceed := cm.beginInstallSnapshotLocked(req, resp)
@@ -116,9 +120,27 @@ func (cm *ConsensusModule) handleInstallSnapshot(rpc RPC, req *InstallSnapshotRe
 		return
 	}
 
+	if req.ProtocolVersion != ProtocolVersion {
+		rpcErr = ErrUnsupportedProtocol
+		return
+	}
+	if IsNilInterface(cm.snapshotStore) {
+		rpcErr = errors.New("snapshot store is unavailable")
+		return
+	}
 	cfg, err := DecodeConfiguration(req.Configuration)
 	if err != nil {
 		rpcErr = err
+		return
+	}
+
+	if err := checkConfiguration(cfg); err != nil {
+		rpcErr = err
+		return
+	}
+	if req.LastLogIndex < 0 || req.LastLogTerm < 0 || req.LastLogTerm > req.Term ||
+		req.ConfigIndex < 0 || req.ConfigIndex > req.LastLogIndex {
+		rpcErr = errors.New("invalid InstallSnapshot boundary")
 		return
 	}
 
@@ -128,16 +150,21 @@ func (cm *ConsensusModule) handleInstallSnapshot(rpc RPC, req *InstallSnapshotRe
 		return
 	}
 
-	// Идемпотентность: если у узла уже есть снимок с LastLogIndex ≥ запрошенного,
-	// повторная установка не требуется — операция не выполняет действий.
+	// Зафиксированная история уже покрывает границу запроса: повторное
+	// восстановление могло бы откатить FSM, поэтому оно не требуется.
 	cm.mu.Lock()
-	stale := req.LastLogIndex <= cm.cmState.lastSnapshotIndex
+	stale := req.LastLogIndex <= cm.cmState.commitIndex
+	boundaryTerm := cm.lookupTermLocked(req.LastLogIndex)
 	if stale {
 		cm.counters.installSnapshotSkippedStale = incPeerCountLocked(cm.counters.installSnapshotSkippedStale, req.LeaderID)
 	}
 	lastSnapshotIndex := cm.cmState.lastSnapshotIndex
 	cm.mu.Unlock()
 	if stale {
+		if boundaryTerm >= 0 && boundaryTerm != req.LastLogTerm {
+			rpcErr = errors.New("snapshot conflicts with committed boundary")
+			return
+		}
 		if traceEnabled(_traceLevelPreVote) {
 			cm.traceLogf(
 				"InstallSnapshot skipped as no-op: LastLogIndex=%d <= lastSnapshotIndex=%d (leaderID=%d)",
@@ -148,31 +175,17 @@ func (cm *ConsensusModule) handleInstallSnapshot(rpc RPC, req *InstallSnapshotRe
 		return
 	}
 
-	sinkID, err := cm.receiveAndSealSnapshot(rpc, req, cfg)
+	sink, err := cm.receiveSnapshot(rpc, req, cfg)
 	if err != nil {
 		rpcErr = err
 		return
 	}
 
-	// Restore через прямой вызов fsm.Restore.
-	meta, snapReader, err := cm.snapshotStore.Open(sinkID)
-	if err != nil {
-		rpcErr = err
-		return
+	result := cm.publishInstalledSnapshot(sink, req, cfg)
+	resp.Term, resp.Success, rpcErr = result.term, result.success, result.err
+	if resp.Success {
+		cm.counters.installSnapshotReceived.Add(1)
 	}
-	defer func() { _ = snapReader.Close() }()
-
-	if err := cm.fsm.Restore(snapReader); err != nil {
-		rpcErr = err
-		return
-	}
-
-	cm.mu.Lock()
-	cm.installSnapshotStateLocked(meta)
-	cm.mu.Unlock()
-
-	cm.counters.installSnapshotReceived.Add(1)
-	resp.Success = true
 }
 
 // beginInstallSnapshotLocked снимает терм для ответа, отклоняет запрос
@@ -185,6 +198,9 @@ func (cm *ConsensusModule) beginInstallSnapshotLocked(
 	// Term снимается под cm.mu: чтение cm.cmState.currentTerm
 	// вне критической секции — data race.
 	resp.Term = cm.cmState.currentTerm
+	if cm.cmState.state == Dead {
+		return false
+	}
 	if req.Term < cm.cmState.currentTerm {
 		return false
 	}
@@ -202,92 +218,70 @@ func (cm *ConsensusModule) beginInstallSnapshotLocked(
 // принятого снимка: водяные знаки журнала и снимка, отметки применения
 // и фиксации, уплотнение журнала и запись постоянного состояния.
 // Требует удержания cm.mu.
-func (cm *ConsensusModule) installSnapshotStateLocked(meta *SnapshotMeta) {
-	cm.cmState.lastLogIndex = meta.Index
-	cm.cmState.lastLogTerm = meta.Term
-	cm.cmState.lastSnapshotIndex = meta.Index
-	cm.cmState.lastSnapshotTerm = meta.Term
-	cm.cmState.lastApplied = meta.Index
-	// fsm.Restore замещает состояние машины состояний целиком, поэтому
-	// отметка фактически применённого индекса выставляется безусловно —
-	// в том числе если она была больше meta.Index.
-	cm.cmState.fsmAppliedIndex = meta.Index
-	cm.cmState.commitIndex = meta.Index
-	// Сжимаем журнал: заменяем срез (make+copy), без изменения на месте.
+func (cm *ConsensusModule) installSnapshotStateLocked(meta *SnapshotMeta) error {
+	var suffix []LogEntry
 	pos := cm.logPositionLocked(meta.Index)
-	if pos < len(cm.cmState.log) && cm.cmState.log[pos].Index == meta.Index {
-		kept := make([]LogEntry, len(cm.cmState.log)-pos-1)
-		copy(kept, cm.cmState.log[pos+1:])
-		cm.cmState.log = kept
-	} else {
-		cm.cmState.log = nil
+	if pos < len(cm.cmState.log) && cm.cmState.log[pos].Index == meta.Index && cm.cmState.log[pos].Term == meta.Term {
+		suffix = append([]LogEntry(nil), cm.cmState.log[pos+1:]...)
 	}
-	cm.rebuildLastLogLocked()
-	cm.rebuildTermIndexMapLocked()
-	// Проверка непрерывности границы снимка и журнала (защита от регрессий).
-	// При нарушении — только счётчик и трассировка, без паники и изменения Success.
-	if err := cm.checkSnapshotLogContinuity(); err != nil {
-		cm.counters.snapshotLogBoundaryViolation.Add(1)
-		if traceEnabled(_traceLevelKeyEvents) {
-			cm.traceLogfLocked(
-				"handleInstallSnapshot: snapshot/log boundary violation: %v (lastLogIndex=%d, lastSnapshotIndex=%d)",
-				err, cm.cmState.lastLogIndex, cm.cmState.lastSnapshotIndex,
-			)
+	cfg, err := snapshotConfigurations(meta, suffix)
+	if err != nil {
+		return err
+	}
+	for i, entry := range suffix {
+		if entry.Index != meta.Index+1+i || entry.Term < meta.Term {
+			cm.counters.snapshotLogBoundaryViolation.Add(1)
+			err := errors.New("snapshot log suffix is inconsistent")
+			if traceEnabled(_traceLevelKeyEvents) {
+				cm.traceLogfLocked(
+					"handleInstallSnapshot: snapshot/log boundary violation: %v (lastLogIndex=%d, lastSnapshotIndex=%d)",
+					err, cm.cmState.lastLogIndex, cm.cmState.lastSnapshotIndex,
+				)
+			}
+			return err
 		}
 	}
-	// Установка снимка удаляет префикс либо очищает журнал:
-	// применяется полная замена.
+	cm.cmState.log = suffix
+	cm.cmState.lastSnapshotIndex, cm.cmState.lastSnapshotTerm = meta.Index, meta.Term
+	copied := copySnapshotMeta(meta)
+	cm.cmState.snapshotMeta = &copied
+	cm.cmState.configurations = cfg
+	cm.cmState.commitIndex = max(cm.cmState.commitIndex, meta.Index)
+	cm.cmState.lastApplied = max(cm.cmState.lastApplied, meta.Index)
+	cm.rebuildLastLogLocked()
+	cm.rebuildTermIndexMapLocked()
 	cm.markLogRewriteDirtyLocked()
-	// Установка снимка переписывает журнал, но не добавляет записей:
-	// период отмечается с нулём добавлений.
 	cm.dirty.mark(dirtyCauseInstallSnapshot, 0)
 	cm.persistToStorageLocked(persistSourceInstallSnapshot)
+	return nil
 }
 
-// receiveAndSealSnapshot принимает данные снимка от лидера, записывает их
-// в приёмник хранилища снимков и финализирует снимок (через Close), возвращая
-// его идентификатор.
-// При любой ошибке приёмник сбрасывается (sink.Cancel()), чтобы не оставить
-// частично записанный снимок, и ошибка возвращается для ответа RPC.
-// Метод не захватывает и не снимает блокировку cm.mu.
-func (cm *ConsensusModule) receiveAndSealSnapshot(
+// receiveSnapshot пишет тело во временный sink без блокировки снимков.
+// Владение готовым временным объектом получает публикующая функция.
+func (cm *ConsensusModule) receiveSnapshot(
 	rpc RPC, req *InstallSnapshotRequest, cfg Configuration,
-) (sinkID string, err error) {
+) (SnapshotSink, error) {
 	sink, err := cm.snapshotStore.Create(req.LastLogIndex, req.LastLogTerm, req.ConfigIndex, cfg)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if sink == nil {
-		return "", errors.New("snapshotStore.Create returned nil sink without error")
+		return nil, errors.New("snapshotStore.Create returned nil sink without error")
 	}
-
 	if rpc.Reader == nil {
-		_ = sink.Cancel()
-		return "", errors.New("InstallSnapshot with nil Reader")
+		return nil, errors.Join(errors.New("InstallSnapshot with nil Reader"), sink.Cancel())
 	}
 	n, err := io.Copy(sink, rpc.Reader)
+	if err == nil && n != req.DataSize {
+		err = fmt.Errorf("snapshot size mismatch: got %d, expected %d", n, req.DataSize)
+	}
 	if err != nil {
-		_ = sink.Cancel()
-		return "", err
+		return nil, errors.Join(err, sink.Cancel())
 	}
-	if req.DataSize > 0 && n != req.DataSize {
-		_ = sink.Cancel()
-		return "", fmt.Errorf("snapshot size mismatch: got %d, expected %d", n, req.DataSize)
+	if sink.ID() == "" {
+		return nil, errors.Join(errors.New("sink.ID() is empty"), sink.Cancel())
 	}
-
-	if err := sink.Close(); err != nil {
-		return "", err
-	}
-
-	// Валидация ID снепшота перед Open.
-	// Некорректный ID (пустая строка) может вызвать панику
-	// в реализации SnapshotStore.
-	sinkID = sink.ID()
-	if sinkID == "" {
-		_ = sink.Cancel()
-		return "", errors.New("sink.ID() is empty")
-	}
-	return sinkID, nil
+	return sink, nil
 }
 
 // runSnapshots — фоновая горутина управления снимками.
@@ -361,12 +355,7 @@ func (cm *ConsensusModule) takeSnapshot() error {
 	}
 	defer snapReq.snapshot.Release()
 
-	cm.mu.Lock()
-	committed := cm.cmState.configurations.committed
-	committedIndex := cm.cmState.configurations.committedIndex
-	cm.mu.Unlock()
-
-	sink, err := cm.snapshotStore.Create(snapReq.index, snapReq.term, committedIndex, committed)
+	sink, err := cm.snapshotStore.Create(snapReq.index, snapReq.term, snapReq.configIndex, snapReq.configuration)
 	if err != nil {
 		return fmt.Errorf("failed to create snapshot: %w", err)
 	}
@@ -374,23 +363,14 @@ func (cm *ConsensusModule) takeSnapshot() error {
 		return errors.New("snapshotStore.Create returned nil sink without error")
 	}
 
-	if err := snapReq.snapshot.Persist(sink); err != nil {
-		_ = sink.Cancel()
-		return fmt.Errorf("failed to persist snapshot: %w", err)
+	staging := &stagingSnapshotSink{SnapshotSink: sink}
+	if err := snapReq.snapshot.Persist(staging); err != nil {
+		return fmt.Errorf("persist snapshot: %w", errors.Join(err, staging.Cancel()))
 	}
-
-	if err := sink.Close(); err != nil {
-		return fmt.Errorf("failed to close snapshot: %w", err)
+	if err := staging.complete(); err != nil {
+		return errors.Join(err, staging.Cancel())
 	}
-
-	cm.mu.Lock()
-	cm.cmState.lastSnapshotIndex = snapReq.index
-	cm.cmState.lastSnapshotTerm = snapReq.term
-	cm.compactLogsLocked(snapReq.index - cm.trailingLogs)
-	cm.persistToStorageLocked(persistSourceTakeSnapshot)
-	cm.mu.Unlock()
-
-	return nil
+	return cm.publishLocalSnapshot(sink, snapReq)
 }
 
 // shouldSnapshot проверяет, нужно ли создать снимок.

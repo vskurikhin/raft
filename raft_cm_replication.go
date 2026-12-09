@@ -2,6 +2,7 @@ package raft
 
 import (
 	"fmt"
+	"log"
 	"time"
 )
 
@@ -613,8 +614,6 @@ func (cm *ConsensusModule) newInstallSnapshotRequest(term int, meta *SnapshotMet
 // leaderSendSnapshot отправляет последний снимок отстающему follower.
 // Вызывается, когда лидер не может обслужить AppendEntries для текущего
 // nextIndex[follower] (предикат).
-//
-//nolint:funlen,gocognit // проверки уровня механически повышают метрики, логика не меняется
 func (cm *ConsensusModule) leaderSendSnapshot(peerID, term int) {
 	start := time.Now()
 	defer func() {
@@ -637,55 +636,34 @@ func (cm *ConsensusModule) leaderSendSnapshot(peerID, term int) {
 		return
 	}
 
-	snapshots, err := cm.snapshotStore.List()
-	if err != nil || len(snapshots) == 0 {
-		// Пустой List у лидера с lastSnapshotIndex >= 0 — признак
-		// повреждения/удаления постоянного хранилища: диагностика
-		// и best-effort восстановление форсированием нового снимка.
+	meta, reader, err := cm.openSnapshotForSend(term)
+	if err != nil {
 		if traceEnabled(_traceLevelKeyEvents) {
-			cm.traceLogf(
-				"leaderSendSnapshot: cannot send snapshot to %d: err=%v, snapshots=%d",
-				peerID, err, len(snapshots),
-			)
+			cm.traceLogf("leaderSendSnapshot: cannot send snapshot to %d: err=%v, snapshots=%d", peerID, err, 0)
 		}
-		cm.mu.Lock()
-		lastSnapshotIndex := cm.cmState.lastSnapshotIndex
-		cm.mu.Unlock()
-		if lastSnapshotIndex >= 0 && cm.snapshotCh != nil {
-			select {
-			case cm.snapshotCh <- struct{}{}:
-			default:
+		if cm.atomicStorage == nil {
+			cm.mu.Lock()
+			lastSnapshotIndex := cm.cmState.lastSnapshotIndex
+			cm.mu.Unlock()
+			if lastSnapshotIndex >= 0 && cm.snapshotCh != nil {
+				select {
+				case cm.snapshotCh <- struct{}{}:
+				default:
+				}
 			}
 		}
 		return
 	}
-	// List() может вернуть слайс с nil-элементом или пустым ID — оба
-	// случая приводят к панике или некорректной работе Open().
-	if snapshots[0] == nil {
-		if traceEnabled(_traceLevelPreVote) {
-			cm.traceLogf("leaderSendSnapshot: snapshots[0] is nil")
+	defer func() {
+		if err := reader.Close(); err != nil {
+			log.Printf("raft: close outgoing snapshot: %v", err)
 		}
-		return
-	}
-	if snapshots[0].ID == "" {
-		if traceEnabled(_traceLevelPreVote) {
-			cm.traceLogf("leaderSendSnapshot: snapshots[0].ID is empty")
-		}
-		return
-	}
-	meta, reader, err := cm.snapshotStore.Open(snapshots[0].ID)
+	}()
+	cfgData, err := EncodeConfiguration(meta.Configuration)
 	if err != nil {
-		if traceEnabled(_traceLevelKeyEvents) {
-			cm.traceLogf(
-				"leaderSendSnapshot: cannot open snapshot %s for peer %d: %v",
-				snapshots[0].ID, peerID, err,
-			)
-		}
+		log.Printf("raft: encode snapshot configuration: %v", err)
 		return
 	}
-	defer func() { _ = reader.Close() }()
-
-	cfgData, _ := EncodeConfiguration(meta.Configuration)
 
 	req := cm.newInstallSnapshotRequest(term, meta, cfgData)
 
@@ -693,9 +671,11 @@ func (cm *ConsensusModule) leaderSendSnapshot(peerID, term int) {
 	// отправленных снимков: «лидер повторно шлёт
 	// снимок?» — инкремент на каждую реальную отправку через транспорт.
 	cm.mu.Lock()
-	if cm.isLeaderForTermLocked(term) {
-		cm.recordAttemptLocked(peerID)
+	if !cm.isLeaderForTermLocked(term) {
+		cm.mu.Unlock()
+		return
 	}
+	cm.recordAttemptLocked(peerID)
 	cm.counters.installSnapshotSent = incPeerCountLocked(cm.counters.installSnapshotSent, peerID)
 	cm.mu.Unlock()
 

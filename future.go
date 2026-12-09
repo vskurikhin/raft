@@ -180,9 +180,11 @@ func (e errorFuture) Configuration() Configuration { return Configuration{} }
 type reqSnapshotFuture struct {
 	deferError
 
-	index    int
-	term     int
-	snapshot FSMSnapshot
+	index         int
+	term          int
+	snapshot      FSMSnapshot
+	configuration Configuration
+	configIndex   int
 }
 
 // verifyFuture — Future для подтверждения ReadIndex (Raft §8).

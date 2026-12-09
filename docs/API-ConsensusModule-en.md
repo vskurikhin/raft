@@ -1,5 +1,18 @@
 # Consensus Module API Reference (package `raft`)
 
+> Синхронизация статусов 2026-11-17: senior-architect объявил **APPROVED**
+> для точной редакции `manifest-TASK-1025-round8-final.json` (раунд8,2026-11-16).
+> SA-1213/1215 CLOSED; SA-1216/1217/1218 LOW OPEN. TASK-1025-1 разрешена;
+> остальные задачи — по DAG, TASK-1024 — после -3 и независимого review.
+> Перед данными: corpus.csv/hash и независимое ревью CSV/методики; пилот
+> стоимости всех строк/STOP; уведомления>1h. SA-1218: источник bytes и тип
+> sink Persist фиксируются в CSV до данных и совпадают в -1/-3.
+> Исполнение NOT RUN, исходы UNKNOWN,409.60h ASSUMPTION/cap410h.
+> SA-1183 ACCEPTED_WITH_CONDITION; M36/M37 и ревью обязательны.
+> Это документальная дельта статусов после APPROVED, не повторное одобрение
+> новых hashes. Ниже упоминания ожидания ревью прежних раундов исторические;
+> текущий допуск определяется вердиктом раунда8 и этим блоком.
+
 ## Purpose
 
 The root package `raft` implements the Raft consensus protocol (version 3):
@@ -209,6 +222,9 @@ future := server.Apply(data, timeout)
 The byte format of KV service commands and the representation of `Data`
 in the log and on the network — [API-Data-v3-en.md](API-Data-v3-en.md).
 
+Acceptance, persistence, commitment and result boundaries are described in
+the [Durability section](#durability).
+
 ```go
 func (cm *ConsensusModule) VerifyLeader() Future
 func (s *Server) VerifyLeader() Future
@@ -258,6 +274,188 @@ transport errors (`contract.ErrNotReachable`, `contract.ErrRaftShutdown`,
 `contract.ErrEnqueueTimeout`) are returned in `err`; logical Raft errors
 (higher term, log conflict) — in `reply` with `err == nil`.
 
+<a id="durability"></a>
+
+### 8.1. Durability: boundaries and recovery
+
+This section is the primary location for the existing durability promises.
+Application statuses and retries are described in the [HTTP API](API-HTTP-en.md#durability),
+and the data representation in [API-Data-v3](API-Data-v3-en.md#durability).
+This describes `Apply([]byte)` and KVC1, legacy v3 storage and the integrated
+atomic v4 profile with managed snapshots. It is not a finished
+D-ACID-3 release or final qualification of its guarantees.
+
+The following events are distinct:
+
+1. **Acceptance** — the command enters `applyCh`. This alone is neither
+   persistence nor commitment; Apply's `timeout` bounds only this step.
+2. **Durable local persistence** — a FileStorage operation that changes the
+   medium successfully completes the required synchronization. The leader
+   persists its entries before replication and counting its own replica.
+3. **Commitment** — Raft's quorum and current-term rules have been satisfied.
+   One follower reply or a local Sync does not replace these rules.
+4. **Application** — the committed command is passed to the FSM. A persisted
+   log does not imply that the state machine has already applied it.
+5. **Library result** — for LogCommand, ApplyFuture completes after the FSM
+   call. Check both Error() and Response(): a command error may be in Response()
+   while Error()==nil.
+6. **HTTP result** — the client receives and parses the application response.
+   HTTP 200 alone does not imply StatusOK; a lost reply makes the outcome
+   unknown rather than cancelling the entry.
+
+| Path | What precedes the dependent reply or action |
+| --- | --- |
+| AppendEntries accepting entries | log persistence before Success=true |
+| RequestVote granting a vote | currentTerm/votedFor persistence before returning a positive reply |
+| Adoption of a higher term | persistence of the new term and cleared vote before actions relying on this transition, including reporting the adopted term |
+| Starting elections, including TimeoutNow | new term and self-vote persisted before RequestVote; TimeoutNow Success follows election startup |
+| InstallSnapshot | snapshot publication and changed state/log persistence before Success; an already covered snapshot may be a successful no-op |
+| PreVote | does not change currentTerm/votedFor and performs no persistence |
+
+A delay in synchronous persistence delays the dependent reply. FileStorage
+write errors terminate the process immediately; they never return success.
+Snapshot reception/publication errors are returned through InstallSnapshot
+without success. Assigning a reply field inside a handler is not yet sending
+the response through the transport.
+
+In legacy mode the four scalars reside in separate files, persisted in this
+order: currentTerm, votedFor, lastSnapshotIndex, lastSnapshotTerm, then the
+v3 log. These operations do not provide joint atomicity.
+
+Atomic mode uses `AtomicStorage.StoreState(StateWrite)` under `cm.mu`: one
+synchronous operation carries complete metadata S, reference R and the change
+to log L. The first write uses `ReplaceLog` (Base); a suffix change uses
+`ReplaceSuffix` (Append, or Base for conflicts); metadata alone uses `KeepLog`
+(State). Term/vote changes create no Raft entry or index. An unchanged durable
+X performs no write; dirty marks are cleared after successful return. Atomic
+mode has no second Set path. `LoadState` returns independent S/R/L values and
+stabilizes the accepted file before startup.
+
+`Config.RequireAtomicStorage` passes through `kvservice.New`, `raft.New` and
+`Server.Serve` to the CM constructor. True selects atomic for empty storage
+and rejects legacy data or a provider without AtomicStorage. False retains
+legacy for empty/legacy storage; existing v4 always selects atomic. A load
+error never means empty storage and never enables fallback.
+`NewConsensusModule` and the `NewKVService` helper retain false by default.
+
+**Atomic snapshots:** CM requires `ManagedSnapshotStore` and enables managed
+retention before goroutines and the first Create. The standard cmd starts
+with `RequireAtomicStorage=true` and FileSnapshot. Atomic with nil is allowed
+only for empty R, boundary (-1,-1), and a full log starting at 0 or an empty
+log. Nonempty R requires exactly its SnapshotID: data, index/term,
+configuration and the contiguous suffix are checked before Restore.
+A missing or corrupt base fails startup; no newer or older snapshot is
+substituted automatically. Normal startup never migrates data.
+
+FileStorage reports the entire S/R/L packet size in LogWriteResult. PersistV2
+LogWrites/LogBytesWrittenSum include State packets; NLogPersist counts calls
+with a log change or an actual written packet, and NScalarOnly counts the
+remaining calls. These are not Raft entry or Sync counts. MapStorage returns
+zero file counters. Existing StorageFileSyncNs/StorageDirSyncNs durations
+cover scalar Set operations, not packet Sync. After startup an unchanged X
+requires 0 write/sync; a normal Append/State uses one packet and one file Sync,
+without Rename/SyncDir. Base and startup have separate stabilization cycles.
+Only the store implements the 4096-State threshold: the next changing operation
+creates Base. Primary test clusters use atomic storage; named legacy regressions retain
+compatibility coverage.
+
+`commitIndex`, `lastApplied` and `fsmAppliedIndex` are volatile. After startup,
+they are initialized from the snapshot boundary or initial state; the protocol
+re-establishes knowledge of suffix commitment. This does not imply loss of
+committed history. Entries must not be applied merely because they are found
+on disk. Replaying history after restoring a snapshot differs from a client
+submitting the command again; neither arbitrary FSMs nor CAS are assumed
+idempotent.
+
+The legacy v3 loader accepts complete packets only; an allowed incomplete
+last packet after a complete base is discarded. A complete corrupt packet is
+not hidden by this truncation. Legacy startup restores a snapshot and checks its
+relationship with the log; the current implementation may update the scalar
+boundary from a newer snapshot. Refusing an inconsistent set does not prove
+that recovery remains sufficient after every interruption. Atomic storage selects the exact WAL-referenced base; final repeated-crash
+qualification remains subsequent D-ACID-3 work.
+
+File durability assumes that the medium honors completed synchronizations
+and preserves previously durable data; a new or replaced file name requires
+directory synchronization. `MapStorage` provides no file durability.
+Killing a process is not a physical power-loss test. In particular, current
+snapshot Close synchronizes files and the temporary directory before rename,
+then the snapshots directory after rename. These software checks do not
+physically qualify a particular storage device. Retain=2 alone does not
+ensure a sufficient suffix for an older snapshot.
+
+**FSM ordering and reader ownership:** Apply/ApplyBatch, Snapshot and
+InstallSnapshot Restore execute sequentially in runFSM. Startup Restore
+runs before goroutines start. Installation persists the new base before
+Restore and publishes the FSM applied index after successful completion.
+Queued entries covered by the snapshot are not applied again; their futures
+complete with ErrLeadershipLost without a fabricated response. A new
+snapshot captures the configuration at its actual applied index, rather
+than a later queued configuration.
+
+CM passes a reader wrapper that a custom FSM (including KVService) may close.
+The underlying Close runs exactly once and its first result is preserved.
+CM checks that result even if the FSM already closed the reader. Restore
+and Close errors are retained together. An error after Restore starts
+terminates the process because an arbitrary partially changed FSM cannot
+be rolled back. Rejection/close errors before Restore starts return normally.
+
+The reader must not be retained after Restore, read in the background or
+asserted to a concrete file type; Read/Close are not concurrent. The sender
+owns closing before handoff; only runFSM owns it afterwards. Stop ends the
+sender's wait but waits for the callback and cannot cancel a stuck FSM.
+A long Install remains synchronous in the single RPC reader; concurrent
+handling of further AE/RequestVote is not promised.
+
+The barrier applies to both atomic and legacy profiles. Atomic storage writes
+the snapshot reference and suffix in one WAL transition. The leader opens
+only the active ID. `snapshotMu` protects selection/Open and actual
+Close → WAL → Reap; network I/O and Persist run outside it. Cleanup errors
+are returned and logged without rolling back the new recovery set.
+
+**FSMSnapshot.Persist:** CM supplies a staging sink that writes a temporary
+object. Its Close ends input and preserves the first error without publishing
+the snapshot. Repeated Close does not publish it; Write after Close fails;
+Cancel prevents publication. CM performs the actual Close after Persist
+returns and the snapshot is revalidated. FSM must not look up the object
+through List/Open until take completes. A regular SnapshotStore.Create sink
+still publishes on its own Close. Release runs exactly once, including failures.
+
+**TCP InstallSnapshot:** the sender writes the entire body before reading a response.
+A logically early term rejection or successful no-op is therefore sent
+after consuming exactly the declared valid body (0 < DataSize ≤ 1 GiB),
+outside `cm.mu` and the snapshot lock. The term is then checked again; a received
+higher term makes the leader step down, and a received same-term Success advances
+nextIndex/matchIndex. TCP uses one absolute
+`snapshotResponseTimeout(DataSize)` window from header decoding through the
+response, including RPC enqueueing; reads do not extend it. After checked
+Encode/Flush, the connection is closed and never returned to the pool. An invalid
+size, short/excess body, network interruption, expired window, or shutdown may
+produce a transport error without delivering a meaningful response; this is
+distinct from a normal term rejection/no-op. Existing backoff limits retry
+frequency, not the total number of attempts. The synchronous RPC reader remains
+occupied while discarding the remainder; the window does not cancel arbitrary
+file operations or FSM callbacks.
+
+**D-ACID-3 recovery condition:** on 2026-11-13, the owner accepted
+refusing a full-size corrupt batch **on condition** that recovery from a trusted
+source is defined. The procedure requires a verified healthy quorum, verified
+source provenance, and a complete snapshot/configuration/suffix through an
+acknowledged boundary. The damaged directory is preserved; the replacement uses
+a new ID already committed as a Nonvoter, a full copy of a stopped source, and
+normal protocol catch-up. The old ID must not start with a truncated or empty
+database. Offline copying may temporarily remove the available quorum; the
+source must return before further membership changes. Unknown provenance,
+missing quorum, or an insufficient copy causes refusal, without promising to
+recover lost history. There is no built-in cluster UUID; local control and offline
+preparation are implemented (sections 17–18). **ACCEPTED_WITH_CONDITION** records
+the owner's answer; the condition and final qualification stay open until
+independent review of M36/M37 evidence.
+
+End-to-end qualification of acknowledged HTTP changes (D3-G5) is deferred to
+D-ACID-4. This limits the verification program; it neither withdraws existing
+HTTP guarantees nor asserts that successful operations are lost.
+
 ## 9. Membership
 
 ```go
@@ -288,7 +486,13 @@ const (
 )
 ```
 
-Configuration encoding for the log (gob format):
+Current configuration encoding for the log uses gob. TASK-1025 proposes
+CFC1 only after independently confirmed C=GO; the function signatures below
+remain unchanged. New writers would return CFC1, while readers would also
+accept legacy gob. Existing LogConfiguration.Data is not rewritten.
+The public scalar Get/Set byte contract remains gob-int-compatible through
+the proposed GSI1 implementation; external providers need no silent migration.
+See the [proposed format/API boundaries](TASK-1025-codec-contract.md).
 
 ```go
 func EncodeConfiguration(c Configuration) ([]byte, error)
@@ -296,6 +500,14 @@ func DecodeConfiguration(data []byte) (Configuration, error)
 ```
 
 ## 10. Snapshots
+
+> TASK-1025 is PROPOSED, not implemented: metadata (M), KV snapshot bodies (K),
+> and the TCP envelope (T) are evaluated independently. External FSM bytes remain
+> opaque. RRPC1 would stream Install bodies with the existing single-reader,
+> deadline and reply-after-persistence contract. Snapshot IDs remain immutable;
+> exact WAL selection, the FSM barrier and reader ownership do not change.
+> [Transition and recovery proposal](TASK-1025-codec-contract.md).
+
 
 ```go
 func (cm *ConsensusModule) SetSnapshotConfig(threshold, trailing int, interval time.Duration)
@@ -618,6 +830,132 @@ func RandomInt(m int64) (int64, error)
   pointer, nil channel, etc.), detected via reflection; used as the
   precondition of `NewConsensusModule` and `New`;
 - `RandomInt` — a uniformly distributed integer from a range.
+
+## 17. Local maintenance and the source checkpoint
+
+`Server.RecoveryControl(ctx, RecoveryRequest) (RecoveryResult, error)` and the
+same method on `KVService` form a local facade over the existing CM paths for
+AddNonvoter, RemoveServer, AddVoter and VerifyLeader. There is no new Raft RPC or
+administrative HTTP API. Ordinary methods keep their behavior. Expected term,
+stable configuration and self-removal checks run again when the leader loop
+accepts the configuration entry. Acceptance and cancellation are coordinated;
+an unconfirmed result after acceptance is `unknown`.
+
+`raftkv -maintenance-stdin` requires an existing, nonempty valid atomic v4 data
+directory and the original ID. Inspection before transport construction does not
+normalize files. HTTP/pprof are disabled; ordinary Raft RPC remains active.
+`-upgrade-storage`, a negative `-number` and a nonempty `-pprof-addr` conflict
+with this mode. Periodic statistics are disabled; results go to stdout, logs to
+stderr, and traces to configured files. EOF shuts the node down; SIGINT/SIGTERM
+interrupt waiting for stdin. Example for a healthy source (verify paths, IDs and
+addresses against the operator's inventory):
+
+```sh
+raftkv -maintenance-stdin -number=1 -data-dir=/srv/raft/node-1 \
+  -rpc-addr=10.0.0.1:9991 -peers=2=10.0.0.2:9992,3=10.0.0.3:9993,4=10.0.0.4:9994
+```
+
+Configure the address of the new, never previously used ID on all healthy
+processes first. Pause client writes and other membership changes during the
+procedure. A healthy quorum of the current committed configuration is required.
+
+Input is one JSON object per line, at most 64 KiB, with one operation at a time.
+Unknown fields and operations are rejected. `requestID` contains 1–128 bytes;
+`timeout` is an integer in 1–300000 milliseconds (`time.Duration` in Go).
+`expectedTerm`, `expectedConfigIndex`, and `serverID` are nonnegative integers,
+required for membership operations and seal-source.
+
+| operation | Fields beyond requestID/timeout/operation | Action |
+| --- | --- | --- |
+| status | None | Independent copies of state and both configurations |
+| verify | None | Quorum leadership verification |
+| add-nonvoter | expectedTerm, expectedConfigIndex, serverID, address | Commit a Nonvoter |
+| remove | expectedTerm, expectedConfigIndex, serverID | Remove a member; self-removal is forbidden |
+| promote | expectedTerm, expectedConfigIndex, serverID, address | Commit a Voter |
+| seal-source | expectedTerm, expectedConfigIndex, serverID | Verify and stop the source; serverID is the replacement ID |
+
+`address` must be nonempty. Extra operation fields in status/verify are rejected.
+These are individual request examples; term 8 and index 42 are placeholders.
+Use the current status response before changing membership:
+
+```json
+{"operation":"status","requestID":"inspect-1","timeout":2000}
+{"operation":"verify","requestID":"verify-1","timeout":5000}
+{"operation":"add-nonvoter","requestID":"add-4","expectedTerm":8,"expectedConfigIndex":42,"serverID":4,"address":"10.0.0.4:9994","timeout":10000}
+```
+
+After a successful AddNonvoter, check its `index`, stable committed/latest
+configurations and the new member's role. Use the **new** committedIndex for seal:
+
+```json
+{"operation":"seal-source","requestID":"seal-4","expectedTerm":8,"expectedConfigIndex":43,"serverID":4,"timeout":300000}
+```
+
+The result includes `requestID`, `outcome` (`success`, `error`, `unknown`), an
+English `error` on failure, the `index` of a confirmed membership operation,
+and `status`. Status contains serverID, term, role, committed/committedIndex,
+latest/latestIndex, commitIndex, appliedIndex, snapshot/snapshotIndex/snapshotTerm,
+and matchIndex. Nested Configuration and SnapshotMeta retain their Go field names.
+Status is an observation, not proof of leadership. On deadline expiry it may be
+the last available observation taken **before** the operation. After unknown or a
+lost response, request a fresh status, verify leadership and reconcile the actual
+committed membership. `requestID` is not a durable deduplication key. There are
+no automatic retries; blind retries are forbidden.
+
+Seal verifies leadership, captures C=commitIndex under the same expected term
+and stable configuration, waits for appliedIndex≥C, and fully stops the node.
+Polling never raises C. Read-only inspection then validates log.dat, the exact
+active snapshot referenced by the WAL, CRC, metadata, configuration and the
+continuous suffix through C. The new ID must remain a Nonvoter. A short suffix,
+different configuration or corruption is rejected without repairing the source.
+
+Success includes `manifestPath` and SHA-256 in `manifestHash` only after writing,
+syncing and closing the manifest, then syncing its parent directory. Manifest v1
+is stored **next to** the source directory as
+`<absolute-data-dir>.recovery-<SHA256(requestID)>.json`; existing files are never
+overwritten. It records SourceID, ReplacementID, ProgramRevision (HEAD from build
+VCS metadata), ProgramModified, UTC time, Checkpoint, Source.State/Snapshot,
+FirstLogIndex/LastLogIndex, and Source.Files: relative paths and SHA-256 hashes
+of the sufficient set (log.dat and the active snapshot's state.bin/meta.dat).
+Other old/temporary snapshots are not manifest recovery bases. A build without
+VCS revision cannot seal. C does not become persistent commitIndex and does not
+permit applying an arbitrary log suffix.
+
+After Stop, the source does not write S/R/L and the mode exits. Failure after
+Stop returns unknown and leaves the source stopped; a manifest may be absent or
+incomplete and must not be treated as a confirmed export. Deadlines bound protocol
+waits but do not cancel arbitrary FSM or filesystem calls. The library facade
+requires FileStorage or a compatible ReadRecoverySet/PublishRecoveryManifest
+provider; inspection does not call LoadState.
+
+In a three-Voter cluster with one damaged member, stopping the healthy source
+leaves **1/3**, an intentional period of unavailability. Restart the source with
+its original directory/ID in `-maintenance-stdin`, **without HTTP**. Do not promote
+or remove members before quorum returns and verify succeeds. CRC/hashes cannot
+prove cluster membership, configuration history or that an ID was never used;
+these depend on the trusted operator's inventory. Without quorum, this procedure
+does not authorize recovery from an old backup.
+
+Preparing and starting the copy under a new ID is described in section 18.
+Seal-source alone does not complete replacement of a damaged instance.
+
+## 18. Verified replacement of a damaged instance
+
+The implemented offline mode is `-prepare-replacement=<manifest>` with required
+`-replacement-source`, `-replacement-destination`, `-replacement-id` and
+`-replacement-inventory`. The first maintenance start uses
+`-replacement-manifest=<manifest>`, the same ID and independent inventory.
+The source is a stopped healthy node after `seal-source`; the new ID is already
+a committed Nonvoter. Preparation starts no Raft/HTTP and does not edit the source.
+The activation marker is persisted before transport. Subsequent startup retains
+the same ID and validates the current v4 set without applying original WAL hashes.
+
+The [operator procedure](RECOVERY-replacement-en.md) specifies the independent
+inventory, all 11 steps, commands and failure branches. There is no recovery
+without quorum, empty fallback or reuse of the damaged identity. The source
+returns in maintenance mode without HTTP before further membership changes;
+the 1/3 outage is explicit. SA-1183 still requires independent review of M36/M37
+evidence; the tool's existence alone does not fulfill that condition.
 
 ## Version synchronization
 

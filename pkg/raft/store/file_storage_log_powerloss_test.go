@@ -31,6 +31,8 @@ type journalMedium struct {
 	staging map[string][]byte // незакреплённые байты по полным путям
 
 	pendingRenames []mediumRename
+	// retainRename выбирает новое имя при сбое до Sync каталога.
+	retainRename bool
 
 	// crashOp — имя файловой операции, перед выполнением которой
 	// моделируется сбой питания. Пустая строка означает отсутствие сбоя.
@@ -112,9 +114,10 @@ func (m *journalMedium) step(op string) error {
 	return nil
 }
 
-// crash фиксирует потерю питания: незакреплённые переименования
-// отбрасываются; у опубликованных файлов сохраняется закреплённый префикс и
-// заданное число байт новой области. Временные файлы не публикуются.
+// crash фиксирует потерю питания: незакреплённое переименование выбирает
+// старое либо новое имя; у опубликованных файлов сохраняется закреплённый
+// префикс и заданное число байт новой области. Без Rename временные файлы
+// не публикуются; Sync файла сам по себе не закрепляет имя.
 func (m *journalMedium) crash() {
 	m.crashed = true
 	for name, staged := range m.staging {
@@ -146,6 +149,19 @@ func (m *journalMedium) crash() {
 		m.files[name] = merged
 	}
 	m.staging = make(map[string][]byte)
+	if m.retainRename {
+		m.publishRenames()
+	}
+	m.pendingRenames = nil
+}
+
+func (m *journalMedium) publishRenames() {
+	for _, r := range m.pendingRenames {
+		m.files[r.to] = m.files[r.from]
+		m.names[r.to] = true
+		delete(m.files, r.from)
+		delete(m.names, r.from)
+	}
 	m.pendingRenames = nil
 }
 
@@ -199,13 +215,7 @@ func (m *journalMedium) writeSeam() writeSeam {
 			if err := m.step("syncDir"); err != nil {
 				return err
 			}
-			for _, r := range m.pendingRenames {
-				m.files[r.to] = m.files[r.from]
-				m.names[r.to] = true
-				delete(m.files, r.from)
-				delete(m.names, r.from)
-			}
-			m.pendingRenames = nil
+			m.publishRenames()
 			return nil
 		},
 		openLog: func(dir, name string) (writeAtFile, int64, error) {

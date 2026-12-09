@@ -155,6 +155,7 @@ type Config struct {
 //
 // KVService реализует raft.FSM: зафиксированные записи журнала применяются
 // непосредственно к DataStore через метод Apply.
+// RequireAtomicStorage передаётся Raft до восстановления и запуска CM.
 func New(cfg *Config, readyChan <-chan any) *KVService {
 	// Контракт трассировки: SetTrace должен быть вызван
 	// строго до создания первого сервиса. Флаг гарантирует
@@ -181,6 +182,7 @@ func New(cfg *Config, readyChan <-chan any) *KVService {
 }
 
 // NewKVService создаёт новый экземпляр KVService.
+// RequireAtomicStorage остаётся false для совместимости прежних поставщиков.
 //
 //   - address - адрес, который будет слушать Raft сервер; используется
 //     для создания TCP-транспорта.

@@ -23,10 +23,12 @@ const (
 
 // DefaultMaxPool — значение по умолчанию для количества соединений в пуле
 // на один адрес соседа у узла raftkv.
-// Значение по умолчанию транспорта в пакете transp другое и равно 2.
+// Значение по умолчанию в пакете транспорта `transp` другое и равно 2.
 const DefaultMaxPool = 16
 
 type Values struct {
+	// Replacement содержит параметры подготовки и первого старта замены.
+	Replacement ReplacementFlags
 	HTTPAddress net.Addr
 	RPCAddress  net.Addr
 	Number      int
@@ -38,6 +40,10 @@ type Values struct {
 	// DataDir — директория для постоянного хранилища узла,
 	// пустая строка — вычисляется путь по умолчанию в cmd/main.go.
 	DataDir string
+	// UpgradeStorage — преобразование хранилища без запуска узла.
+	UpgradeStorage bool
+	// MaintenanceStdin включает локальное управление JSON Lines без HTTP.
+	MaintenanceStdin bool
 	// HeartbeatTimeout — период пульса лидера. Ноль — защитное значение:
 	// применяется raft.DefaultHeartbeatTimeout.
 	HeartbeatTimeout time.Duration
@@ -45,8 +51,8 @@ type Values struct {
 	// ноль заменяется на DefaultMaxPool при сборке конфигурации узла.
 	MaxPool int
 	// ReelectionTimeout — база тайм-аута выборов. Ноль — защитное значение:
-	// применяется raft.DefaultReelectionTimeout (750 мс). База должна быть
-	// строго больше окна проверки кворума 400 мс.
+	// применяется raft.DefaultReelectionTimeout (750 мс).
+	// База должна быть строго больше окна проверки кворума 400 мс.
 	ReelectionTimeout time.Duration
 	// SnapshotInterval — интервал проверки необходимости создания снимка.
 	// Ноль — защитное значение: применяется значение по умолчанию в конструкторе.
@@ -95,8 +101,11 @@ type Values struct {
 
 func ParseFlags() Values {
 	fs := flag.NewFlagSet("raft", flag.ContinueOnError)
+	replacement := addReplacementFlags(fs)
 	applyBatchIntervalFlag, heartbeatTimeoutFlag, reelectionTimeoutFlag, tickerTimeoutFlag := addTimingFlags(fs)
 	blockProfileRateFlag := fs.Int("block-profile-rate", 0, "Block profile rate (0 = disabled)")
+	maintenanceFlag := fs.Bool("maintenance-stdin", false, "Read local maintenance commands from stdin without HTTP")
+	upgradeStorageFlag := fs.Bool("upgrade-storage", false, "Upgrade offline storage from v3 to v4 and exit")
 	dataDirFlag := fs.String("data-dir", "", "Directory for persistent storage")
 	httpAddressFlag := fs.String("http-addr", ":8880", "HTTP server listen address")
 	maxPoolFlag := fs.Int("max-pool", DefaultMaxPool, "Max connections pooled per peer address (0 = transport default)")
@@ -150,11 +159,15 @@ func ParseFlags() Values {
 		log.Fatalf("-snapshot-threshold must be at least 1, got %d", *snapshotThresholdFlag)
 	}
 
+	replacement.check(*maintenanceFlag, *upgradeStorageFlag, *numberFlag, *dataDirFlag, *pprofAddressFlag)
 	checkTimingFlags(heartbeatTimeoutFlag, tickerTimeoutFlag, reelectionTimeoutFlag, applyBatchIntervalFlag)
 
 	return Values{
+		Replacement:            *replacement,
 		ApplyBatchInterval:     *applyBatchIntervalFlag,
 		DataDir:                *dataDirFlag,
+		UpgradeStorage:         *upgradeStorageFlag,
+		MaintenanceStdin:       *maintenanceFlag,
 		HTTPAddress:            httpAddress,
 		HeartbeatTimeout:       *heartbeatTimeoutFlag,
 		MaxPool:                *maxPoolFlag,
@@ -256,8 +269,8 @@ func addSnapshotFlags(fs *flag.FlagSet) (snapshotIntervalFlag *time.Duration, sn
 }
 
 // addStatsOutputFlag регистрирует флаг вывода периодической статистики:
-// три строки в секунду (латентность, счётчики Raft, PersistV2). Отсутствие
-// флага эквивалентно false; настройка не связана с -trace-log-level.
+// три строки в секунду (латентность, счётчики Raft, PersistV2).
+// Отсутствие флага эквивалентно false; настройка не связана с -trace-log-level.
 func addStatsOutputFlag(fs *flag.FlagSet) *bool {
 	return fs.Bool(
 		"stats-output", false,
