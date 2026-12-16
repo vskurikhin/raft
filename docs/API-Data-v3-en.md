@@ -1,25 +1,13 @@
-# Byte Data contract: KVC1 command, log v3, and AppendEntries
-
-> Синхронизация статусов 2026-11-17: senior-architect объявил **APPROVED**
-> для точной редакции `manifest-TASK-1025-round8-final.json` (раунд8,2026-11-16).
-> SA-1213/1215 CLOSED; SA-1216/1217/1218 LOW OPEN. TASK-1025-1 разрешена;
-> остальные задачи — по DAG, TASK-1024 — после -3 и независимого review.
-> Перед данными: corpus.csv/hash и независимое ревью CSV/методики; пилот
-> стоимости всех строк/STOP; уведомления>1h. SA-1218: источник bytes и тип
-> sink Persist фиксируются в CSV до данных и совпадают в -1/-3.
-> Исполнение NOT RUN, исходы UNKNOWN,409.60h ASSUMPTION/cap410h.
-> SA-1183 ACCEPTED_WITH_CONDITION; M36/M37 и ревью обязательны.
-> Это документальная дельта статусов после APPROVED, не повторное одобрение
-> новых hashes. Ниже упоминания ожидания ревью прежних раундов исторические;
-> текущий допуск определяется вердиктом раунда8 и этим блоком.
+# Byte Data contract: KVC1 command, logs v3 and v4, and AppendEntries
 
 ## Purpose
 
 This document describes how log entry data (`LogEntry.Data`) travels from
 the KV service HTTP handler to the state machine: the command format, the
 on-disk log representation, the AppendEntries network representation, and
-error behavior. The code is the primary source; source files are identified in the relevant sections. The procedure for moving an existing cluster is in
-[Data-v3-migration-en.md](Data-v3-migration-en.md).
+error behavior. Each section identifies the relevant source files.
+See the [earlier v2 → v3 migration](Data-v3-migration-en.md) or the
+[offline v3 → v4 conversion](#explicit-v3--v4-conversion).
 
 Russian original — [API-Data-v3.md](API-Data-v3.md).
 
@@ -29,7 +17,7 @@ Russian original — [API-Data-v3.md](API-Data-v3.md).
 HTTP → kvservice: Command → EncodeCommand (once, KVC1 format)
      → Server.Apply([]byte) → ConsensusModule.Apply: own copy
      → LogEntry.Data []byte (immutable ready-made bytes)
-       ├─ log: Data version 1 inside log file version 3
+       ├─ log: Data version 1 inside a v3 or v4 log
        └─ TCP: AppendEntriesBytesV1 carrying the same bytes
      → commit → KV service FSM → DecodeCommand → Command → DataStore
 ```
@@ -143,8 +131,7 @@ and application replies in the [HTTP API](API-HTTP-en.md#durability).
 In the legacy profile the four persistent scalars in section 7 reside in
 separate `<key>.dat` files; v3 does not provide joint atomicity with them.
 Atomic v4 is integrated into CM with managed snapshots; the production cmd
-uses true+FileStorage+FileSnapshot. The temporary atomic+SnapshotStore rejection
-was removed by TASK-1023-1. This describes current code, not completed qualification
+uses FileStorage and FileSnapshot in atomic mode. This description does not imply completed qualification
 or authorization to migrate production data.
 
 v4 preserves Data1/KVC1/RPC. Its 24-byte file header contains RAFTPST\0,
@@ -346,30 +333,20 @@ The change removed gob only from command fields in `Data`. Unchanged:
 These formats have no new version numbers because their bytes did not
 change. The change does not eliminate gob from the node entirely.
 
-### TASK-1025 proposal — all areas, not implemented
-
-The current format above remains v4/gob. The [2026-11-16 proposal](TASK-1025-codec-contract.md)
-requires independent outcomes for W (R), T (TCP), C (LogConfiguration and
-Install Configuration), M (metadata), K (KV body), S (scalars/compatibility).
-GO mandates replacement in that area; NO_GO requires measured regression;
-UNKNOWN blocks final qualification. New measurements are all NOT RUN.
-
-Candidates: W→CFC1 within final v4; T→RRPC1 for all five RPCs/replies/errors with a streamed body;
-C→CFC1; M→SMD1; K→KVS1; S→GSI1, a custom codec retaining existing gob-int bytes.
-Versions are independent; KVC1/Data1 remain unchanged. New C/M/K writers retain
-readers for old data; committed entries and immutable snapshots are not rewritten.
-The only import is v3→final v4; W selects one R reader/writer representation. [Exact schemas](TASK-1025-codec-contract.md)
-and [transition/recovery](TASK-1025-codec-contract.md) are proposals,
-by extending the existing -upgrade-storage path without another converter. No production migration is performed here.
+The codec comparison is complete. The proposed replacements for the WAL
+snapshot reference, TCP envelope, cluster configuration, snapshot metadata
+and KV snapshot data were rejected. The scalar codec passed in isolation,
+but the final evaluation of the scalar-only build rejected it. None of
+these replacements shipped.
 
 ## 8. Compatibility
 
 - The `Apply(any)` and `Data any` contract is not supported: application
   code passes ready-made bytes.
-- Nodes of the previous and the new build are incompatible in
-  AppendEntries and log format; a mixed cluster is not supported. The
-  transition is done on a clean cluster only
-  ([Data-v3-migration-en.md](Data-v3-migration-en.md)).
+- The [move from v2 to v3](Data-v3-migration-en.md) required a clean cluster
+  because both AppendEntries and the log format changed. Version 1.4.0
+  supports [offline v3 → v4 conversion](#explicit-v3--v4-conversion).
+  Mixed builds within a cluster are unsupported.
 - A version 2 log cannot be read; a log of the research build containing
   tags 0 or 4 is rejected as well.
 
@@ -378,5 +355,3 @@ by extending the existing -upgrade-storage path without another converter. No pr
 The Russian version is the primary one. The English version is updated in
 the same task as any change of facts in the Russian version
 [API-Data-v3.md](API-Data-v3.md).
-
-TASK-1025 proposal (PROPOSED): WAL v4, one direct v3→final-v4 import. W=GO selects only CFC1-R reader/writer; W=NO_GO selects only gob-R; UNKNOWN blocks release. Empty R does not identify a profile: stopped-cluster build inventory is mandatory. The owner accepted a1.05 time bound, reports of every degradation and a total410h cap with notifications before work exceeding1h. This does not prove zero regression. The128/256-pair methodology requires independent review. Outcomes remain UNKNOWN. See the [public contract](TASK-1025-codec-contract.md).

@@ -1,18 +1,5 @@
 # Replacing a damaged raftkv instance
 
-> Синхронизация статусов 2026-11-17: senior-architect объявил **APPROVED**
-> для точной редакции `manifest-TASK-1025-round8-final.json` (раунд8,2026-11-16).
-> SA-1213/1215 CLOSED; SA-1216/1217/1218 LOW OPEN. TASK-1025-1 разрешена;
-> остальные задачи — по DAG, TASK-1024 — после -3 и независимого review.
-> Перед данными: corpus.csv/hash и независимое ревью CSV/методики; пилот
-> стоимости всех строк/STOP; уведомления>1h. SA-1218: источник bytes и тип
-> sink Persist фиксируются в CSV до данных и совпадают в -1/-3.
-> Исполнение NOT RUN, исходы UNKNOWN,409.60h ASSUMPTION/cap410h.
-> SA-1183 ACCEPTED_WITH_CONDITION; M36/M37 и ревью обязательны.
-> Это документальная дельта статусов после APPROVED, не повторное одобрение
-> новых hashes. Ниже упоминания ожидания ревью прежних раундов исторические;
-> текущий допуск определяется вердиктом раунда8 и этим блоком.
-
 This procedure handles a complete corrupt v4 packet by preserving the damaged
 instance and replacing it under a never previously used server ID. It requires
 a healthy quorum of the current configuration and a trusted, sufficient stopped
@@ -23,22 +10,8 @@ The implemented tools are `-maintenance-stdin`, `-prepare-replacement`, and
 There is no automatic recovery or network administration API. Tests use temporary
 files and real TCP; they do not qualify physical power loss or a particular disk.
 
-
-## Proposed TASK-1025 compatibility (not implemented)
-
-The operating procedure below currently handles v4 and legacy nested gob data.
-The [transition proposal](TASK-1025-codec-contract.md) adds independently
-selected W/T/C/M/K/S codecs. W selects a single R reader/writer within final v4. C/M/K convert only
-incoming v3 data during direct import, retaining the originals; the final
-profile reads only its selected representation. A running node never rewrites
-the active snapshot or committed entries. GSI1 retains
-scalar bytes. A proposed version-2 recovery manifest records the codec vector, which must match the running build at activation;
-version-1 evidence remains read-only provenance. Conversion, if required, must
-precede source sealing, not edit a set after its hashes have been published.
-All participants must use the same verified build before protocol work starts.
-No separate codec converter is planned. New-ID,
-Nonvoter, quorum and C/C2 requirements below remain mandatory; this proposal does
-not close SA-1183 or qualify physical power loss.
+The procedure preserves WAL v4 and its existing nested encodings, including
+gob for the snapshot configuration. It copies `Data` as opaque bytes.
 
 ## Independent inventory
 
@@ -200,5 +173,3 @@ After activation the original WAL hashes no longer apply because replication
 changes the data. Identity remains pinned and the current set undergoes normal
 strict v4 startup, including recovery of an allowed short tail. Abandoned staging
 and activation directories are not automatically removed.
-
-TASK-1025 proposal (PROPOSED): WAL v4, one direct v3→final-v4 import. W=GO selects only CFC1-R reader/writer; W=NO_GO selects only gob-R; UNKNOWN blocks release. Empty R does not identify a profile: stopped-cluster build inventory is mandatory. The owner accepted a1.05 time bound, reports of every degradation and a total410h cap with notifications before work exceeding1h. This does not prove zero regression. The128/256-pair methodology requires independent review. Outcomes remain UNKNOWN. See the [public contract](TASK-1025-codec-contract.md).

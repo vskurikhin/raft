@@ -379,6 +379,7 @@ ok/bad` есть только в строке `done:`.
 
 ## Документация
 
+* [Release Notes 1.4.0](docs/Release-Notes-v1.4.0.md) (кандидат на выпуск) — изменения, совместимость и состояние квалификации (на английском).
 * [Release Notes 1.3.0](docs/Release-Notes-v1.3.0.md) — изменения, совместимость и состояние квалификации (на английском).
 
 * [docs/README.md](docs/README.md) — индекс документации;
@@ -386,12 +387,13 @@ ok/bad` есть только в строке `done:`.
   справочник API консенсус-модуля (пакет `raft`), есть английский
   двойник `docs/API-ConsensusModule-en.md`;
 * [docs/API-Data-v3.md](docs/API-Data-v3.md) — байтовый контракт
-  `Data` (`Apply([]byte)`, команда KVC1, журнал версии 3, сетевое
+  `Data` (`Apply([]byte)`, команда KVC1, журналы v3 и v4, сетевое
   представление AppendEntries), есть английский двойник
   `docs/API-Data-v3-en.md`;
 * [docs/Data-v3-migration.md](docs/Data-v3-migration.md) — переход
   на байтовый контракт `Data` на чистом кластере, бэкап и откат, есть
   английский двойник `docs/Data-v3-migration-en.md`;
+* [Замена повреждённого экземпляра raftkv](docs/RECOVERY-replacement.md)
 * [docs/Flags.md](docs/Flags.md) — справочник флагов командной строки
   raftkv и loadkv, есть английский двойник `docs/Flags-en.md`;
 * [docs/API-HTTP.md](docs/API-HTTP.md) — справочник HTTP API

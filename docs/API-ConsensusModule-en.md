@@ -1,18 +1,5 @@
 # Consensus Module API Reference (package `raft`)
 
-> Синхронизация статусов 2026-11-17: senior-architect объявил **APPROVED**
-> для точной редакции `manifest-TASK-1025-round8-final.json` (раунд8,2026-11-16).
-> SA-1213/1215 CLOSED; SA-1216/1217/1218 LOW OPEN. TASK-1025-1 разрешена;
-> остальные задачи — по DAG, TASK-1024 — после -3 и независимого review.
-> Перед данными: corpus.csv/hash и независимое ревью CSV/методики; пилот
-> стоимости всех строк/STOP; уведомления>1h. SA-1218: источник bytes и тип
-> sink Persist фиксируются в CSV до данных и совпадают в -1/-3.
-> Исполнение NOT RUN, исходы UNKNOWN,409.60h ASSUMPTION/cap410h.
-> SA-1183 ACCEPTED_WITH_CONDITION; M36/M37 и ревью обязательны.
-> Это документальная дельта статусов после APPROVED, не повторное одобрение
-> новых hashes. Ниже упоминания ожидания ревью прежних раундов исторические;
-> текущий допуск определяется вердиктом раунда8 и этим блоком.
-
 ## Purpose
 
 The root package `raft` implements the Raft consensus protocol (version 3):
@@ -448,9 +435,9 @@ database. Offline copying may temporarily remove the available quorum; the
 source must return before further membership changes. Unknown provenance,
 missing quorum, or an insufficient copy causes refusal, without promising to
 recover lost history. There is no built-in cluster UUID; local control and offline
-preparation are implemented (sections 17–18). **ACCEPTED_WITH_CONDITION** records
-the owner's answer; the condition and final qualification stay open until
-independent review of M36/M37 evidence.
+preparation are implemented (sections 17–18). An independent review on
+1 December 2026 confirmed that the replacement procedure met the required
+condition within the stated failure model.
 
 End-to-end qualification of acknowledged HTTP changes (D3-G5) is deferred to
 D-ACID-4. This limits the verification program; it neither withdraws existing
@@ -486,13 +473,7 @@ const (
 )
 ```
 
-Current configuration encoding for the log uses gob. TASK-1025 proposes
-CFC1 only after independently confirmed C=GO; the function signatures below
-remain unchanged. New writers would return CFC1, while readers would also
-accept legacy gob. Existing LogConfiguration.Data is not rewritten.
-The public scalar Get/Set byte contract remains gob-int-compatible through
-the proposed GSI1 implementation; external providers need no silent migration.
-See the [proposed format/API boundaries](TASK-1025-codec-contract.md).
+The log stores the cluster configuration in gob format.
 
 ```go
 func EncodeConfiguration(c Configuration) ([]byte, error)
@@ -501,13 +482,8 @@ func DecodeConfiguration(data []byte) (Configuration, error)
 
 ## 10. Snapshots
 
-> TASK-1025 is PROPOSED, not implemented: metadata (M), KV snapshot bodies (K),
-> and the TCP envelope (T) are evaluated independently. External FSM bytes remain
-> opaque. RRPC1 would stream Install bodies with the existing single-reader,
-> deadline and reply-after-persistence contract. Snapshot IDs remain immutable;
-> exact WAL selection, the FSM barrier and reader ownership do not change.
-> [Transition and recovery proposal](TASK-1025-codec-contract.md).
-
+Raft treats external state machine snapshot contents as opaque bytes.
+The KV service encodes its snapshot data using gob.
 
 ```go
 func (cm *ConsensusModule) SetSnapshotConfig(threshold, trailing int, interval time.Duration)
@@ -954,8 +930,7 @@ The [operator procedure](RECOVERY-replacement-en.md) specifies the independent
 inventory, all 11 steps, commands and failure branches. There is no recovery
 without quorum, empty fallback or reuse of the damaged identity. The source
 returns in maintenance mode without HTTP before further membership changes;
-the 1/3 outage is explicit. SA-1183 still requires independent review of M36/M37
-evidence; the tool's existence alone does not fulfill that condition.
+the 1/3 outage is explicit.
 
 ## Version synchronization
 

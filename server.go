@@ -66,7 +66,7 @@ type Config struct {
 	ApplyBatchInterval time.Duration
 
 	// DisableStatsOutput отключает вывод периодической статистики
-	// ConsensusModule (латентность, счётчики Raft, PersistV1), не прекращая
+	// ConsensusModule (латентность, счётчики Raft, PersistV2), не прекращая
 	// сбор метрик. false (нулевое значение) сохраняет вывод для
 	// существующих конфигураций.
 	DisableStatsOutput bool
@@ -85,7 +85,8 @@ type Config struct {
 
 	// RequireAtomicStorage требует совместного сохранения метаданных и журнала.
 	// Прежние данные требуют явной миграции. Существующее атомарное состояние
-	// выбирает этот режим независимо от флага. Пока снимки в нём недоступны.
+	// выбирает этот режим независимо от флага. Снимки доступны при настроенном
+	// SnapshotStore, поддерживающем ManagedSnapshotStore.
 	RequireAtomicStorage bool
 
 	// SnapshotInterval — интервал проверки необходимости снимка
