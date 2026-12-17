@@ -18,14 +18,12 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// traceShutdownTimeout — предельное время остановки писателя трассировки
-// при завершении тестового процесса.
+// traceShutdownTimeout — предельное время завершения записи трассировки
+// в тестовом процессе.
 const traceShutdownTimeout = 2 * time.Second
 
-// TestMain останавливает процессного писателя после прогона: трассировка
-// консенсус-модуля сконфигурирована в internal/_init до тестов (уровень
-// по умолчанию положителен), поэтому иначе горутина писателя пережила бы
-// тестовый процесс.
+// TestMain запускает вспомогательный узел в дочернем процессе
+// или выполняет тесты и завершает запись трассировки.
 func TestMain(m *testing.M) {
 	if os.Getenv(legacyProcessMarker) == "1" {
 		runLegacyProcess()
@@ -41,10 +39,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// TestRunWithEmptyPeers запускает узел без соседей в атомарном и legacy-профилях и
-// останавливает его как следствие:
-// - после теста не остаётся живых узловых горутин (leaktest).
-// - порядок cleanup (LIFO): stop → проверка leaktest.
+// TestRunWithEmptyPeers проверяет запуск и остановку узла без соседей
+// в обоих режимах хранения. После остановки проверяет завершение горутин.
 func TestRunWithEmptyPeers(t *testing.T) {
 	for _, profile := range []struct {
 		name  string
@@ -67,13 +63,9 @@ func TestRunWithEmptyPeers(t *testing.T) {
 	}
 }
 
-// TestRunWithNonDefaultNodeFlags запускает узел с нестандартными значениями
-// всех четырёх параметров узла: тайм-аут TCP RPC, размер пула, интервал
-// и порог снимков. Проверка значений внутри узла — поведенческая
-// (старт/стоп без ошибок, leaktest чист); маршрут значений теперь прямой —
-// тайм-аут и пул передаются аргументами NewTCPTransport в runWith, а
-// подстановка дефолтов транспорта покрыта тестами transport_tcp_test.go;
-// параметры снимков доказываются юнит-тестами server_test.go.
+// TestRunWithNonDefaultNodeFlags проверяет запуск и остановку узла,
+// когда заданы нестандартные значения времени ожидания RPC, размера пула
+// соединений, интервала и порога создания снимков.
 func TestRunWithNonDefaultNodeFlags(t *testing.T) {
 	for _, profile := range []struct {
 		name  string
@@ -100,9 +92,8 @@ func TestRunWithNonDefaultNodeFlags(t *testing.T) {
 	}
 }
 
-// TestRunWithStatsOutputDisabled — маршрут Values.StatsOutput=false до узла:
-// узел стартует и останавливается штатно (leaktest чист), то есть настройка
-// вывода периодической статистики не мешает жизненному циклу.
+// TestRunWithStatsOutputDisabled проверяет запуск и остановку узла
+// при отключённом выводе периодической статистики.
 func TestRunWithStatsOutputDisabled(t *testing.T) {
 	for _, profile := range []struct {
 		name  string
@@ -177,11 +168,8 @@ func TestRunWithPeerConnect(t *testing.T) {
 	}
 }
 
-// TestTransportTimeouts проверяет маршрут «флаг → поле» сборки
-// TCPTimeouts из Values: каждое поле берётся из своего значения
-// конфигурации, ResponseTimeout конструктивно равен GenericRPCTimeout,
-// нулевые Values дают нулевую структуру (дефолты ставит конструктор
-// транспорта).
+// TestTransportTimeouts проверяет перенос параметров узла в TCPTimeouts,
+// равенство ResponseTimeout и GenericRPCTimeout и сохранение нулевых значений.
 func TestTransportTimeouts(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -228,9 +216,8 @@ func TestTransportTimeouts(t *testing.T) {
 	}
 }
 
-// newTestValues собирает конфигурацию узла для тестов:
-// слушатели на свободных loopback-портах, хранилище — во
-// временном каталоге теста.
+// newTestValues задаёт узлу свободные порты на локальном адресе
+// и временный каталог для хранения данных.
 func newTestValues(t *testing.T) config.Values {
 	t.Helper()
 	httpAddr, err := net.ResolveTCPAddr("tcp", freeTCPAddr(t))
@@ -249,8 +236,9 @@ func newTestValues(t *testing.T) config.Values {
 	}
 }
 
-// TestStartPprofDisabledByDefault проверяет, что без адреса профилирования
-// не создаётся ни сервера, ни накладных расходов среды выполнения.
+// TestStartPprofDisabledByDefault проверяет, что без адреса сервера
+// сбор сведений о конкуренции за мьютексы остаётся отключённым,
+// а возвращённую функцию остановки можно вызвать.
 func TestStartPprofDisabledByDefault(t *testing.T) {
 	values := newTestValues(t)
 	values.BlockProfileRate = 1
@@ -300,8 +288,8 @@ func TestPprofMuxEndpoints(t *testing.T) {
 	}
 }
 
-// TestStartPprofServesProfiles проверяет, что при заданном адресе поднимается
-// отдельный сервер профилирования и он завершается функцией остановки.
+// TestStartPprofServesProfiles проверяет доступность профилей по заданному
+// адресу и завершение работы сервера при вызове функции остановки.
 func TestStartPprofServesProfiles(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

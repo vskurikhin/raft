@@ -50,8 +50,9 @@ func TestKVCommandCodecRoundTripGolden(t *testing.T) {
 	}
 }
 
-// TestKVCommandCodecRejectsKind: неизвестный вид сервиса не превращается в
-// поддерживаемый вид codec — проверка выполняется до сужения числа.
+// TestKVCommandCodecRejectsKind проверяет, что EncodeCommand отклоняет
+// CommandInvalid и значение 257, которое при приведении к байту совпало бы
+// с кодом CommandGet. DecodeCommand должен отклонить неизвестный код 5.
 func TestKVCommandCodecRejectsKind(t *testing.T) {
 	if _, err := EncodeCommand(Command{Kind: CommandInvalid, ID: 1}); err == nil {
 		t.Fatal("EncodeCommand принял CommandInvalid")
@@ -71,12 +72,11 @@ func TestKVCommandCodecRejectsKind(t *testing.T) {
 	}
 }
 
-// TestFSMRejectsCorruptCommandBytes: повреждённый непустой KVC1 в
-// зафиксированной записи LogCommand возвращает errCorruptCommand
-// результатом записи (Error от Raft не возникает), DataStore не меняется
-// этой записью, следующая запись применяется, и каждый узел безусловно
-// записывает наблюдаемую строку в стандартный журнал независимо от уровня
-// трассировки.
+// TestFSMRejectsCorruptCommandBytes проверяет, что KVService.Apply
+// возвращает для повреждённой записи ошибку с признаком errCorruptCommand
+// и индексом записи, а следующую команду применяет. В журнале должны быть
+// индекс, терм и поле reason. Контрольная строка из повреждённой команды
+// в журнал попадать не должна.
 func TestFSMRejectsCorruptCommandBytes(t *testing.T) {
 	kvs := &KVService{ds: NewDataStore()}
 	kvs.httpResponsesEnabled.Store(true)
@@ -138,8 +138,8 @@ func TestFSMRejectsCorruptCommandBytes(t *testing.T) {
 	}
 }
 
-// TestFSMIgnoresNonCommandEntries: не-командные записи не декодируются
-// KV-декодером: noop и конфигурация возвращают nil без ошибки.
+// TestFSMIgnoresNonCommandEntries проверяет, что KVService.Apply
+// возвращает nil для записей LogNoop и LogConfiguration.
 func TestFSMIgnoresNonCommandEntries(t *testing.T) {
 	kvs := &KVService{ds: NewDataStore()}
 	if got := kvs.Apply(&raft.LogEntry{Index: 1, Term: 1, Type: raft.LogNoop, Data: nil}); got != nil {

@@ -7,15 +7,14 @@ import (
 )
 
 const (
-	// benchValueSizeSmall — нижняя граница размера значения: показывает
-	// стоимость собственно синхронизации файла с диском.
+	// benchValueSizeSmall задаёт размер небольшого значения для замеров Set.
 	benchValueSizeSmall = 64
 
-	// benchValueSizeLog — размер, сопоставимый с журналом работающего узла.
+	// benchValueSizeLog задаёт размер большого значения для замеров Set.
 	benchValueSizeLog = 97 * 1024
 )
 
-// benchValueSizes — размеры значений, в которых выполняется каждый бенчмарк.
+// benchValueSizes задаёт размеры значений для обоих вариантов измерения Set.
 var benchValueSizes = []struct {
 	name string
 	size int
@@ -34,8 +33,9 @@ func benchValue(size int, seed int64) []byte {
 	return value
 }
 
-// BenchmarkFileStorageSetSameValue измеряет повторную запись одного ключа
-// одним и тем же значением.
+// BenchmarkFileStorageSetSameValue измеряет повторный вызов Set
+// с уже сохранённым значением. Первая запись выполняется до замера.
+// В цикле Set сравнивает байты в памяти и пропускает запись на диск.
 func BenchmarkFileStorageSetSameValue(b *testing.B) {
 	for _, variant := range benchValueSizes {
 		b.Run(variant.name, func(b *testing.B) {

@@ -6,7 +6,8 @@ import (
 	"log"
 )
 
-// ReplacementFlags задаёт явную подготовку или первый старт замены.
+// ReplacementFlags задаёт параметры подготовки узла замены (Prepare)
+// и его первого запуска в режиме обслуживания (Manifest).
 type ReplacementFlags struct {
 	Prepare     string
 	Manifest    string

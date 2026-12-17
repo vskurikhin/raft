@@ -7,14 +7,13 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/codec"
 )
 
-// errCorruptCommand — байты команды из журнала не декодируются. FSM
-// возвращает её результатом записи вместо Command и продолжает работу.
+// errCorruptCommand указывает на ошибку декодирования команды из журнала.
+// Машина состояний возвращает ошибку для этой записи и продолжает работу.
 var errCorruptCommand = errors.New("kvservice: corrupt command in log")
 
-// EncodeCommand кодирует команду в формат пакета codec. Вид команды
-// проверяется до сужения числа: неизвестный вид не превращается в
-// поддерживаемый. Поля результата не кодируются — их вычисляет машина
-// состояний.
+// EncodeCommand кодирует команду в формате KVC1. Вид команды проверяется
+// до преобразования в байт. Поля ResultValue и ResultFound в запись
+// не входят, их заполняет машина состояний.
 //
 //nolint:gocritic // сигнатура по значению: адаптер принимает неизменяемую копию команды.
 func EncodeCommand(cmd Command) ([]byte, error) {
@@ -51,9 +50,8 @@ func DecodeCommand(data []byte) (Command, error) {
 	}, nil
 }
 
-// commandCodecKind переводит вид команды сервиса в вид кодека. Проверка
-// выполняется до сужения числа: значение вне CommandGet…CommandDelete
-// отвергается, а не усекается.
+// commandCodecKind возвращает байтовый код вида команды для формата KVC1.
+// Для неизвестного вида возвращает ошибку до преобразования в uint8.
 func commandCodecKind(kind CommandKind) (uint8, error) {
 	switch kind {
 	case CommandGet, CommandPut, CommandCAS, CommandDelete:
@@ -63,8 +61,8 @@ func commandCodecKind(kind CommandKind) (uint8, error) {
 	}
 }
 
-// commandKindFromCodec — обратное преобразование вида кодека в вид
-// команды сервиса.
+// commandKindFromCodec определяет вид команды по коду из записи KVC1.
+// Для неизвестного кода возвращает CommandInvalid и ошибку.
 func commandKindFromCodec(kind uint8) (CommandKind, error) {
 	switch kind {
 	case codec.KindGet:

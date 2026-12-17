@@ -308,7 +308,7 @@ func TestAtomicRestartMigrationENOSPC(t *testing.T) {
 	}
 }
 
-// Сохранённый декодер версии 3 выполняет полный прежний путь чтения.
+// Сохранённый декодер версии 3 отклоняет журнал версии 4 проверкой заголовка, не изменяя файл.
 func TestAtomicRestartOldDecoderRejectsV4(t *testing.T) {
 	dir := t.TempDir()
 	state, entries := restartState(true)

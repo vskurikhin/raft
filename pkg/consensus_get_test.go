@@ -8,11 +8,10 @@ import (
 	"github.com/vskurikhin/raft/pkg/api"
 )
 
-// TestGetOnLeaderReturnsValue — консенсусный /get на лидере: команда
-// CommandGet проходит через журнал (как put). Существующий ключ возвращает
-// StatusOK с найденным значением, отсутствующий — StatusOK с KeyFound=false
-// и пустым значением. Проверяет новый консенсусный путь /get (с Э4),
-// зеркальный контуру /put/.
+// TestGetOnLeaderReturnsValue проверяет ответы лидера на POST /get/.
+// Для существующего ключа ожидаются KeyFound=true и записанное значение,
+// для отсутствующего — KeyFound=false и пустая строка. В обоих случаях
+// статус ответа должен быть StatusOK.
 func TestGetOnLeaderReturnsValue(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -41,10 +40,8 @@ func TestGetOnLeaderReturnsValue(t *testing.T) {
 	}
 }
 
-// TestGetToFollowerReportsNotLeader — консенсусный /get на ведомом узле
-// отвергается со статусом StatusNotLeader (как put): команда, отправленная
-// на узел, не являющийся лидером, не фиксируется, и сервер отвечает
-// NotLeader.
+// TestGetToFollowerReportsNotLeader проверяет, что ведомый отвечает
+// на POST /get/ со статусом StatusNotLeader.
 func TestGetToFollowerReportsNotLeader(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 

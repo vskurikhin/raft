@@ -14,10 +14,10 @@ import (
 // Сценарии, шаги и ожидания перенесены без изменений; комментарии
 // перенесены дословно из исходного файла.
 
-// mInt возвращает указатель на значение для полей-ожиданий шага.
+// mInt возвращает указатель на ожидаемое значение для шага проверки.
 func mInt(v int) *int { return &v }
 
-// commitmentStep — один шаг сценария над трекером.
+// commitmentStep задаёт действие и ожидаемый результат одного шага.
 type commitmentStep struct {
 	op     string // setMatch | commit | setConfig | recalc | fillCh | drainCh
 	id     int
@@ -26,7 +26,7 @@ type commitmentStep struct {
 	want   *int // ожидаемый getCommitIndex() после шага
 }
 
-// commitmentCase — строка матрицы: конфигурация трекера и шаги.
+// commitmentCase задаёт начальную конфигурацию и шаги проверки фиксации.
 type commitmentCase struct {
 	name         string
 	selfID       int
@@ -817,10 +817,8 @@ func TestCommitmentMatrix_NotifyRetry(t *testing.T) {
 	}
 }
 
-// waitFuture ожидает завершения future через канал ErrorCh с дедлайном.
-// Единственная допустимая форма ожидания future в новых тестах:
-// у future нет собственного таймаута (future.go), поэтому f.Error()
-// при потере кворума завис бы навсегда вместо assert'а.
+// waitFuture ждёт завершения операции и возвращает её ошибку.
+// Если время ожидания истекло, завершает тест с ошибкой.
 func waitFuture(t *testing.T, f Future, timeout time.Duration) error {
 	t.Helper()
 	select {
@@ -832,10 +830,9 @@ func waitFuture(t *testing.T, f Future, timeout time.Duration) error {
 	}
 }
 
-// TestCommitmentE2E_FourNodes_TwoDownNoCommit — n=4 negative:
-// при двух отключённых ведомых (живы 2/4, кворум 3/4 недостижим)
-// команда лидера НЕ фиксируется и FSM её не применяет; после
-// восстановления связи фиксация проходит на реальном кворуме.
+// TestCommitmentE2E_FourNodes_TwoDownNoCommit проверяет, что после
+// отключения двух ведомых из четырёх узлов оставшихся голосов недостаточно
+// для фиксации. После восстановления связи новая команда фиксируется.
 func TestCommitmentE2E_FourNodes_TwoDownNoCommit(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 4)
@@ -875,8 +872,8 @@ func TestCommitmentE2E_FourNodes_TwoDownNoCommit(t *testing.T) {
 	h.WaitForCommit(restored, 4)
 }
 
-// TestCommitmentE2E_FourNodes_OneDownStillCommits — n=4 позитивный сценарий:
-// при одном отключённом ведомом (живы 3/4 = кворум) фиксация проходит.
+// TestCommitmentE2E_FourNodes_OneDownStillCommits проверяет, что для
+// фиксации достаточно трёх из четырёх голосующих узлов.
 func TestCommitmentE2E_FourNodes_OneDownStillCommits(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 4)
@@ -895,8 +892,8 @@ func TestCommitmentE2E_FourNodes_OneDownStillCommits(t *testing.T) {
 	h.WaitForCommit(cmd, 3)
 }
 
-// TestCommitmentE2E_TwoNodes_FollowerDownNoCommit — n=2 регрессия:
-// при отключённом ведомом (жив 1 из 2) команда НЕ фиксируется.
+// TestCommitmentE2E_TwoNodes_FollowerDownNoCommit проверяет, что в кластере
+// из двух узлов без ведомого лидер не может зафиксировать команду.
 func TestCommitmentE2E_TwoNodes_FollowerDownNoCommit(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 2)
@@ -925,23 +922,11 @@ func TestCommitmentE2E_TwoNodes_FollowerDownNoCommit(t *testing.T) {
 	h.WaitForCommit(restored, 2)
 }
 
-// TestCommitmentE2E_NoopCommitsAfterFailover — проверка фиксации noop после failover:
-//
-// Сценарий failover подразумевает, что недоступный узел (бывший лидер) должен быть
-// признан недоступным ДО начала выборов нового лидера.
-//
-// По завершении выборов нового лидера его noop‑запись текущего терма должна быть
-// зафиксирована без участия клиентских команд, что подтверждается условием:
-//
-//	cmState.commitIndex >= leaderStartIndex + 1
-//
-// При этом self‑match должен оставаться синхронизированным с noop‑записью.
-//
-// ВНИМАНИЕ: формулировка «отключить ведомого после завершения выборов лидера» некорректна:
-// она не учитывает требование кворума и тем самым нарушает гарантии консистентности.
-// В частности, операция noop должна считаться зафиксированной только при подтверждении
-// её репликации кворумом из трёх живых ведомых узлов. Использование логики,
-// игнорирующей этот кворум, запрещено.
+// TestCommitmentE2E_NoopCommitsAfterFailover проверяет, что новый лидер
+// фиксирует запись LogNoop своего терма без клиентских команд.
+// После отключения прежнего лидера кворум по-прежнему составляет три
+// из четырёх узлов. Поэтому нужны подтверждения обоих доступных ведомых
+// и учёт записи в журнале самого лидера.
 func TestCommitmentE2E_NoopCommitsAfterFailover(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 4)
@@ -974,9 +959,8 @@ func TestCommitmentE2E_NoopCommitsAfterFailover(t *testing.T) {
 		t.Fatalf("no new leader elected after disconnecting leader %d", lid)
 	}
 
-	// Поллинг: noop нового терма должен зафиксироваться без клиентских
-	// записей. Без §9 п.3 commitIndex остаётся <= leaderStartIndex
-	// (дискриминирует код без self-match с noop).
+	// Запись LogNoop следует сразу за последней записью на момент выборов.
+	// Без учёта записи самого лидера двух подтверждений для фиксации мало.
 	cm := h.cluster[newLeader]
 	deadline = time.Now().Add(5 * time.Second)
 	committed := false
@@ -998,25 +982,13 @@ func TestCommitmentE2E_NoopCommitsAfterFailover(t *testing.T) {
 	}
 }
 
-// TestConfiguration_AddVoterFromSingleVoter — проверка добавления узла с правом голоса
-// в кластер, изначально состоящий из одного узла с правом голоса (bootstrap AddVoter).
+// TestConfiguration_AddVoterFromSingleVoter проверяет добавление второго
+// голосующего узла и применение клиентской команды на обоих узлах.
 //
-// Harness неприменим для данного сценария, поскольку все его узлы обладают правом голоса.
-// Вследствие этого одноузловой кластер формируется вручную.
-//
-// Узел B инициализируется с peerIds=[0] (это обязательное условие).
-// Пустой список peerIds=[] недопустим: в таком случае узел B самостоятельно избирается
-// лидером в терме 1 и фиксирует собственную noop‑запись на индексе 0. Это приводит
-// к возникновению двух независимых «единиц истины» в рамках одного терма, что делает
-// результат теста недетерминированным (успех возможен лишь за счёт совпадения содержимого noop).
-//
-// Перед выполнением операции AddVoter фиксируется исходное состояние узла B:
-// он не является лидером, а currentTerm равен 0.
-//
-// При отсутствии add‑only репликации (начиная с момента append, см. §9 п. 4) тест
-// переходит в состояние бесконечного ожидания: конфигурационная запись не реплицируется
-// на узел B, но его подтверждение (ack) учитывается в кворуме 2/2. В результате
-// ожидание будущего (future) не завершается — поэтому использование дедлайна обязательно.
+// Узел A избирается лидером до запуска B. Узлу B заранее известен A,
+// чтобы B не образовал отдельный одноузловой кластер. Для фиксации нового
+// состава нужны оба голоса, поэтому репликация на B должна начаться
+// сразу после добавления записи о составе в журнал.
 func TestConfiguration_AddVoterFromSingleVoter(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1102,12 +1074,9 @@ func TestConfiguration_AddVoterFromSingleVoter(t *testing.T) {
 	}
 }
 
-// TestConfiguration_RemovedServerSeesRemoval — после
-// RemoveServer(non-leader) удалённый узел видит себя вне конфигурации
-// (GetConfiguration не содержит его как голосующего). Дискриминирует
-// симметричную форму §9 п.4: при останове репликации на момент append
-// удаляемый сервер не получает запись о собственном удалении и
-// остаётся «сиротой» (видит себя голосующим).
+// TestConfiguration_RemovedServerSeesRemoval проверяет, что после
+// RemoveServer удалённый узел получает изменение конфигурации
+// и больше не считает себя голосующим.
 func TestConfiguration_RemovedServerSeesRemoval(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1139,8 +1108,8 @@ func TestConfiguration_RemovedServerSeesRemoval(t *testing.T) {
 	}
 }
 
-// lookupTermStub возвращает фиксированный term для заданного индекса.
-// Если index < 0, возвращает -1 (начальное состояние).
+// lookupTermStub хранит термы записей для теста. Для отрицательного
+// или неизвестного индекса метод lookup возвращает −1.
 type lookupTermStub struct {
 	terms map[int]int
 }

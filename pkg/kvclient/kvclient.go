@@ -15,12 +15,12 @@ import (
 	"github.com/vskurikhin/raft/pkg/api"
 )
 
-// DebugClient включает вывод отладочной информации.
+// DebugClient включает отладочный вывод клиента при значении больше нуля.
 const DebugClient = 0
 
 const (
-	// _defaultRequestTimeout — таймаут на один HTTP-запрос.
-	// При недоступности лидера клиент переключается на другой адрес.
+	// _defaultRequestTimeout ограничивает время одной попытки HTTP-запроса
+	// для клиента, созданного с помощью New.
 	_defaultRequestTimeout = 500 * time.Millisecond
 )
 
@@ -42,27 +42,26 @@ type KVClient struct {
 }
 
 var (
-	// errMethodNotAllowed — сервер ответил 405 на GET-запрос слабого
-	// чтения или проверки лидерства: метод маршрута не совпадает
-	// с версией клиента и сервера.
+	// errMethodNotAllowed означает, что на GET-запрос слабого чтения
+	// или проверки лидерства сервер ответил HTTP 405.
 	errMethodNotAllowed = errors.New("server returned 405 Method Not Allowed")
 
-	// errRouteMismatch — сервер ответил 404: маршрут не совпал.
-	// Детерминирован для всех узлов — ротация бессмысленна.
+	// errRouteMismatch означает, что сервер ответил HTTP 404 на GET-запрос.
 	errRouteMismatch = errors.New("server returned 404 Not Found")
 )
 
-// New создаёт новый экземпляр KVClient. serviceAddrs — список адресов
-// (каждый в формате "host:port") сервисов кластера KVService, с которыми
-// будет взаимодействовать клиент. Таймаут одного запроса —
-// _defaultRequestTimeout.
+// New создаёт клиента с ограничением в 500 мс на каждую попытку
+// HTTP-запроса. Для выполнения операций нужен хотя бы один адрес
+// в формате host:port. Клиент использует переданный срез serviceAddrs
+// без копирования.
 func New(serviceAddrs []string) *KVClient {
 	return NewWithTimeout(serviceAddrs, _defaultRequestTimeout)
 }
 
-// NewWithTimeout создаёт экземпляр KVClient с заданным таймаутом одного
-// HTTP-запроса. Нужен измерительным сценариям, где таймаут по умолчанию
-// обрезает хвост распределения времени ответа.
+// NewWithTimeout создаёт клиента с заданным временем ожидания одной
+// попытки HTTP-запроса. Как и для New, для работы нужен непустой
+// список адресов в формате host:port. Контекст операции ограничивает
+// суммарное время всех попыток.
 func NewWithTimeout(serviceAddrs []string, timeout time.Duration) *KVClient {
 	return &KVClient{
 		addrs:          serviceAddrs,
@@ -71,15 +70,16 @@ func NewWithTimeout(serviceAddrs []string, timeout time.Duration) *KVClient {
 	}
 }
 
-// _clientCount используется для назначения уникальных идентификаторов
-// различным клиентам.
+// _clientCount присваивает клиентам последовательные номера в пределах процесса.
 var _clientCount atomic.Int32
 
-// VerifyLeader проверяет, является ли assumedLeader действующим лидером,
-// используя ReadIndex-запрос (Raft §8). Запрос выполняется методом GET
-// без тела; ответ — StatusResponse. Возвращает leaderID или ошибку.
-// Если текущий assumedLeader не лидер, перебирает остальные адреса.
-// Позволяет клиенту быстро обнаружить смену лидера без лишних KV-запросов.
+// VerifyLeader возвращает индекс адреса в списке serviceAddrs, по которому
+// сервер подтвердил лидерство. При ошибке возвращает −1 и ошибку.
+//
+// Клиент отправляет GET /verifyleader/ без тела. Сервер проверяет
+// лидерство через ReadIndex и возвращает StatusResponse. При StatusNotLeader
+// клиент пробует следующий адрес. Ответы HTTP 404 и 405 завершают проверку
+// с ошибкой без повторного запроса.
 func (c *KVClient) VerifyLeader(ctx context.Context) (int, error) {
 	for {
 		leader := c.leader()
@@ -115,10 +115,8 @@ func (c *KVClient) VerifyLeader(ctx context.Context) (int, error) {
 	}
 }
 
-// Put сохраняет пару key=value в хранилище.
-// Возвращает ошибку либо (prevValue, keyFound, nil), где keyFound показывает,
-// существовал ли ключ в хранилище до выполнения команды, а prevValue содержит
-// его предыдущее значение, если ключ был найден.
+// Put записывает значение value по ключу key. При успехе возвращает
+// прежнее значение ключа и признак его существования до записи.
 func (c *KVClient) Put(ctx context.Context, key, value string) (string, bool, error) {
 	putReq := api.PutRequest{
 		Key:   key,
@@ -129,10 +127,9 @@ func (c *KVClient) Put(ctx context.Context, key, value string) (string, bool, er
 	return putResp.PrevValue, putResp.KeyFound, err
 }
 
-// ConsensusGet выполняет сильное чтение по ключу через консенсус: команда
-// CommandGet проходит через журнал (как Put), результат возвращается
-// future'ом по применению. Возвращает ошибку либо (value, found, nil),
-// где found показывает, существует ли указанный ключ в хранилище.
+// ConsensusGet выполняет сильное чтение. Сервер добавляет команду
+// CommandGet в журнал и отвечает после её применения к машине состояний.
+// При успехе метод возвращает значение и признак наличия ключа.
 func (c *KVClient) ConsensusGet(ctx context.Context, key string) (string, bool, error) {
 	getReq := api.GetRequest{
 		Key: key,
@@ -142,25 +139,22 @@ func (c *KVClient) ConsensusGet(ctx context.Context, key string) (string, bool, 
 	return getResp.Value, getResp.KeyFound, err
 }
 
-// WeakGet метод реализует операцию слабого чтения значения по заданному ключу.
-// Операция не приводит к записи в журнал консенсуса Raft и выполняется только
-// после подтверждения лидерства с использованием механизма ReadIndex (Raft §8).
-// Возвращаемое значение представляет собой либо ошибку, либо тройку (value, found, nil),
-// где флаг found отражает факт наличия ключа в хранилище.
-// Ключ извлекается из суффикса пути HTTP-запроса GET /weak-get/.
-// Для безопасного использования ключа в URL применяется кодирование через url.PathEscape
-// с дополнительным экранированием ключей, содержащих точку.
+// WeakGet выполняет слабое чтение и возвращает значение и признак
+// наличия ключа. Сервер подтверждает лидерство через ReadIndex
+// и читает локальные данные без добавления команды в журнал.
+//
+// Клиент передаёт ключ в пути GET /weak-get/{key}. Для ключей "." и ".."
+// он кодирует каждую точку как %2E, для остальных применяет url.PathEscape.
 func (c *KVClient) WeakGet(ctx context.Context, key string) (string, bool, error) {
 	var getResp api.GetResponse
 	err := c.sendGet(ctx, "weak-get", key, &getResp)
 	return getResp.Value, getResp.KeyFound, err
 }
 
-// CAS операция: если текущее значение ключа совпадает с compare,
-// записывается новое значение value.
-// Возвращает ошибку либо (prevValue, keyFound, nil), где keyFound показывает,
-// существовал ли ключ до выполнения команды, а prevValue содержит его
-// предыдущее значение, если ключ был найден.
+// CAS заменяет значение существующего ключа на value, если его текущее
+// значение совпадает с compare. Возвращает прежнее значение, признак
+// существования ключа до операции и ошибку. При несовпадении значений
+// для существующего ключа признак остаётся равным true.
 func (c *KVClient) CAS(ctx context.Context, key, compare, value string) (string, bool, error) {
 	casReq := api.CASRequest{
 		Key:          key,
@@ -172,9 +166,9 @@ func (c *KVClient) CAS(ctx context.Context, key, compare, value string) (string,
 	return casResp.PrevValue, casResp.KeyFound, err
 }
 
-// Delete удаляет ключ, пропуская команду CommandDelete через
-// консенсус (как Put). Возвращает прежнее значение ключа и признак
-// его существования до удаления.
+// Delete удаляет ключ через консенсус. При успехе возвращает прежнее
+// значение и признак существования ключа до удаления. Для отсутствующего
+// ключа возвращает ("", false, nil).
 func (c *KVClient) Delete(ctx context.Context, key string) (string, bool, error) {
 	delReq := api.DeleteRequest{
 		Key: key,
@@ -217,10 +211,9 @@ func (c *KVClient) send(ctx context.Context, route string, req any, resp api.Res
 	}
 }
 
-// sendGet выполняет GET-запрос слабого чтения с ротацией адресов —
-// аналогично send. Отличия: ключ в path-сегменте (URL-кодирование),
-// запрос без тела и досрочный возврат при 405 — метод маршрута
-// одинаков для всех узлов, повтор по другому адресу бессмыслен.
+// sendGet отправляет GET-запрос без тела, передавая ключ в пути.
+// При StatusNotLeader клиент переходит к следующему адресу.
+// При HTTP 404 или 405 метод сразу возвращает ошибку.
 func (c *KVClient) sendGet(ctx context.Context, route, key string, resp api.Response) error {
 	for {
 		reqCtx, reqCtxCancel := context.WithTimeout(ctx, c.requestTimeout)
@@ -257,9 +250,9 @@ func (c *KVClient) sendGet(ctx context.Context, route, key string, resp api.Resp
 	}
 }
 
-// pathKey кодирует ключ для path /weak-get/: PathEscape
-// не кодирует точку, а сырой dot-сегмент ("."/"..") переписывается
-// маршрутизатором (307) — полные dot-ключи экранируются вручную.
+// pathKey кодирует ключ для пути /weak-get/ с помощью url.PathEscape.
+// Ключи "." и ".." кодируются как %2E и %2E%2E, чтобы маршрутизатор
+// сохранил эти сегменты пути.
 func pathKey(key string) string {
 	switch key {
 	case ".":
@@ -271,9 +264,9 @@ func pathKey(key string) string {
 	}
 }
 
-// sendJSONGetRequest выполняет GET-запрос без тела и декодирует
-// JSON-ответ. Ответ с состоянием, отличным от 200, — ошибка; 405 —
-// errMethodNotAllowed; 404 — errRouteMismatch.
+// sendJSONGetRequest отправляет GET-запрос без тела и при HTTP 200
+// декодирует ответ из JSON. Остальные коды означают ошибку.
+// Для HTTP 405 возвращает errMethodNotAllowed, для HTTP 404 — errRouteMismatch.
 func sendJSONGetRequest(ctx context.Context, path string, respData any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, http.NoBody)
 	if err != nil {
@@ -315,14 +308,13 @@ func (c *KVClient) clientLogf(format string, args ...any) {
 	}
 }
 
-// leader возвращает индекс адреса, который клиент сейчас считает лидером.
+// leader возвращает индекс адреса предполагаемого лидера в списке клиента.
 func (c *KVClient) leader() int {
 	return int(c.assumedLeader.Load())
 }
 
-// nextLeader переводит клиента на следующий адрес списка. При одновременном
-// вызове из нескольких горутин один адрес может быть пропущен — это свойство
-// исходного алгоритма ротации сохраняется.
+// nextLeader выбирает следующий адрес по кругу. При одновременных
+// вызовах из нескольких горутин клиент может пропустить адрес.
 func (c *KVClient) nextLeader() {
 	c.assumedLeader.Store(int64((c.leader() + 1) % len(c.addrs)))
 }

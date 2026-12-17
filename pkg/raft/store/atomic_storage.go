@@ -43,7 +43,7 @@ func (ms *MapStorage) checkLegacyWriteLocked(key string) error { return legacyWr
 // Требует удержания fs.mu.
 func (fs *FileStorage) checkLegacyWriteLocked(key string) error { return legacyWrite(fs.atomic, key) }
 
-// LoadState возвращает независимое согласованное состояние памяти.
+// LoadState возвращает независимые копии согласованного состояния Raft и журнала.
 func (ms *MapStorage) LoadState() (contract.PersistentState, []contract.LogEntry, error) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
@@ -57,9 +57,9 @@ func (ms *MapStorage) LoadState() (contract.PersistentState, []contract.LogEntry
 	return clonePersistentState(ms.state), entries, err
 }
 
-// StoreState сохраняет полный переход под одной блокировкой.
+// StoreState сохраняет состояние Raft и журнал под одной блокировкой.
 //
-//nolint:gocritic // log.Fatalf завершает процесс до возврата.
+//nolint:gocritic // AtomicStorage требует StateWrite по значению. При log.Fatalf отложенный вызов Unlock не выполняется.
 func (ms *MapStorage) StoreState(write contract.StateWrite) contract.LogWriteResult {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
@@ -71,7 +71,7 @@ func (ms *MapStorage) StoreState(write contract.StateWrite) contract.LogWriteRes
 
 // Требует удержания ms.mu.
 //
-//nolint:gocritic // Копия значения отделяет метаданные вызывающего от рабочего состояния.
+//nolint:gocritic // В локальной копии write заменяем State, отдельно копируя срез ConfigServers.
 func (ms *MapStorage) storeStateLocked(write contract.StateWrite) error {
 	write.State = clonePersistentState(write.State)
 	if !ms.atomic && legacyState(ms.m, ms.logExists) {
@@ -88,7 +88,7 @@ func (ms *MapStorage) storeStateLocked(write contract.StateWrite) error {
 	return nil
 }
 
-//nolint:gocritic // Копия значения отделяет метаданные вызывающего от рабочего состояния.
+//nolint:gocritic // Проверяем переход по копиям структур, не изменяя данные исходных срезов.
 func prepareAtomicWrite(
 	old contract.PersistentState, existing []encodedLogEntry, atomic bool, write contract.StateWrite,
 ) ([]encodedLogEntry, error) {
@@ -107,7 +107,10 @@ func prepareAtomicWrite(
 	return entries, nil
 }
 
-// LoadState закрепляет принятый журнал и его имя до возврата состояния.
+// LoadState возвращает независимые копии согласованного состояния Raft
+// и журнала. Если последний пакет неполный, метод переписывает журнал
+// без него. Перед возвратом метод синхронизирует файл журнала и каталог
+// с диском.
 func (fs *FileStorage) LoadState() (contract.PersistentState, []contract.LogEntry, error) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
@@ -153,9 +156,12 @@ func (fs *FileStorage) stabilizeAtomicLocked() error {
 	return fs.write.syncDir(fs.dir)
 }
 
-// StoreState записывает единый пакет и обновляет кэш после закрепления.
+// StoreState сохраняет состояние Raft и изменения журнала одним пакетом.
+// Метод обновляет данные в памяти после синхронизации с диском.
+// Если состояние и журнал не изменились, файл уже синхронизирован
+// и все пакеты полны, метод пропускает запись.
 //
-//nolint:gocritic // log.Fatalf завершает процесс до возврата.
+//nolint:gocritic // AtomicStorage требует StateWrite по значению. При log.Fatalf отложенный вызов Unlock не выполняется.
 func (fs *FileStorage) StoreState(write contract.StateWrite) contract.LogWriteResult {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
@@ -168,7 +174,7 @@ func (fs *FileStorage) StoreState(write contract.StateWrite) contract.LogWriteRe
 
 // Требует удержания fs.mu.
 //
-//nolint:gocritic // Копия значения отделяет метаданные вызывающего от рабочего состояния.
+//nolint:gocritic // В локальной копии write заменяем State, отдельно копируя срез ConfigServers.
 func (fs *FileStorage) storeStateLocked(write contract.StateWrite) (contract.LogWriteResult, error) {
 	write.State = clonePersistentState(write.State)
 	if !fs.atomic && legacyState(fs.data, fs.journal.exists) {
@@ -217,9 +223,9 @@ func (fs *FileStorage) storeStateLocked(write contract.StateWrite) (contract.Log
 	return contract.LogWriteResult{BytesWritten: uint64(written), Writes: 1}, nil
 }
 
-// Требует удержания fs.mu. При ошибке кэш не изменяется.
+// Требует удержания fs.mu. При ошибке fs.journal.validEnd не меняется.
 //
-//nolint:gocritic // Копия значения отделяет метаданные вызывающего от рабочего состояния.
+//nolint:gocritic // Передаём копию состояния для записи пакета. Срез ConfigServers только читаем.
 func (fs *FileStorage) writeAtomicLocked(kind byte, state contract.PersistentState, entries []encodedLogEntry) (int, error) {
 	packet, err := encodeAtomicPacket(kind, state, entries)
 	if err != nil {
@@ -271,7 +277,9 @@ func (fs *FileStorage) writeAtomicLocked(kind byte, state contract.PersistentSta
 	return fs.journal.validEnd, nil
 }
 
-// Требует удержания fs.mu. Сначала закрепляются новые дочерние каталоги.
+// Требует удержания fs.mu.
+// Синхронизирует с диском каталог данных и его родительские каталоги
+// вплоть до корня файловой системы.
 func (fs *FileStorage) stabilizeParentsLocked() error {
 	for _, dir := range fs.parents {
 		if err := fs.write.syncDir(dir); err != nil {

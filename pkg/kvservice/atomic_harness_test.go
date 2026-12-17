@@ -21,7 +21,8 @@ func (s *observedManagedSnapshots) EnableManagedRetention() error {
 	return nil
 }
 
-// CM включает управляемое хранение только после фактического выбора atomic.
+// newAtomicKVTest создаёт сервис с обязательным атомарным хранением
+// и проверяет, что при создании сервиса успешно вызван EnableManagedRetention.
 func newAtomicKVTest(t *testing.T, cfg *Config, ready <-chan any) *KVService {
 	t.Helper()
 	cfg.RequireAtomicStorage = true

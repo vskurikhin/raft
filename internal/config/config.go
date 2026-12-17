@@ -1,4 +1,4 @@
-// Package config Разбор аргументов командной строки
+// Package config разбирает параметры командной строки узла Raft.
 package config
 
 import (
@@ -21,9 +21,8 @@ const (
 	PrefixRPC  = "rpc://"
 )
 
-// DefaultMaxPool — значение по умолчанию для количества соединений в пуле
-// на один адрес соседа у узла raftkv.
-// Значение по умолчанию в пакете транспорта `transp` другое и равно 2.
+// DefaultMaxPool — максимальное число соединений на один адрес соседа
+// по умолчанию в raftkv. У транспорта значение по умолчанию другое.
 const DefaultMaxPool = 16
 
 type Values struct {
@@ -192,8 +191,8 @@ func ParseFlags() Values {
 	}
 }
 
-// validateTimingFlags — валидирует временные флаги, собирая их в TimerConfig
-// и делегируя проверку пакету raft. Возвращает ошибку со всеми нарушениями сразу.
+// validateTimingFlags передаёт временные параметры в raft.ValidateTiming
+// и возвращает все обнаруженные ошибки.
 func validateTimingFlags(heartbeat, ticker, reelection, applyBatch time.Duration) error {
 	return raft.ValidateTiming(raft.TimerConfig{
 		ApplyBatch: applyBatch,
@@ -203,16 +202,16 @@ func validateTimingFlags(heartbeat, ticker, reelection, applyBatch time.Duration
 	})
 }
 
-// checkTimingFlags — валидирует временные флаги узла через тестируемую функцию.
-// Возвращает ошибку со всеми нарушениями: параметр, значение, требование.
+// checkTimingFlags проверяет временные параметры узла. При ошибке
+// выводит сообщение и завершает процесс.
 func checkTimingFlags(heartbeat, ticker, reelection, applyBatch *time.Duration) {
 	if err := validateTimingFlags(*heartbeat, *ticker, *reelection, *applyBatch); err != nil {
 		log.Fatalf("invalid Raft timing flags: %v", err)
 	}
 }
 
-// validateTransportTimingFlags — проверка тайм‑аутов TCP: границы и инвариант
-// (connect + rpc ≤ 2 × raft.TCPRPCTimeout). Возвращает errors.Join всех ошибок.
+// validateTransportTimingFlags проверяет ограничения на время установки
+// соединения, выполнения RPC и передачи снимка. Возвращает все ошибки вместе.
 func validateTransportTimingFlags(connect, rpc, snapshot time.Duration) error {
 	var errs []error
 	check := func(ok bool, format string, args ...any) {
@@ -245,9 +244,9 @@ func validateTransportTimingFlags(connect, rpc, snapshot time.Duration) error {
 	return errors.Join(errs...)
 }
 
-// validateElectionQuorumInvariant — инвариант: база тайм‑аута выборов > 2 × raft.TCPRPCTimeout.
-// Окно — константа, не масштабируется флагом -tcp-rpc-timeout.
-// Функция чистая, без побочных эффектов.
+// validateElectionQuorumInvariant проверяет, что базовый интервал перевыборов
+// больше окна проверки кворума. Окно равно 2 × raft.TCPRPCTimeout
+// и не зависит от флага -tcp-rpc-timeout.
 func validateElectionQuorumInvariant(reelection time.Duration) error {
 	if reelection > 2*raft.TCPRPCTimeout {
 		return nil
@@ -268,9 +267,8 @@ func addSnapshotFlags(fs *flag.FlagSet) (snapshotIntervalFlag *time.Duration, sn
 		)
 }
 
-// addStatsOutputFlag регистрирует флаг вывода периодической статистики:
-// три строки в секунду (латентность, счётчики Raft, PersistV2).
-// Отсутствие флага эквивалентно false; настройка не связана с -trace-log-level.
+// addStatsOutputFlag регистрирует флаг -stats-output. По умолчанию
+// периодический вывод статистики отключён независимо от уровня трассировки.
 func addStatsOutputFlag(fs *flag.FlagSet) *bool {
 	return fs.Bool(
 		"stats-output", false,
@@ -280,8 +278,8 @@ func addStatsOutputFlag(fs *flag.FlagSet) *bool {
 	)
 }
 
-// addTimingFlags регистрирует четыре временных флага узла и возвращает
-// их указатели. Вынесено из ParseFlags для сокращения функции.
+// addTimingFlags регистрирует четыре временных параметра узла
+// и возвращает указатели на их значения.
 func addTimingFlags(fs *flag.FlagSet) (applyBatch, heartbeat, reelection, ticker *time.Duration) {
 	return fs.Duration(
 			"apply-batch-interval", raft.DefaultApplyBatchInterval,
@@ -306,7 +304,8 @@ func addTimingFlags(fs *flag.FlagSet) (applyBatch, heartbeat, reelection, ticker
 		)
 }
 
-// addTransportFlags регистрирует три флага тайм-аутов TCP-транспорта.
+// addTransportFlags регистрирует ограничения по времени для установки
+// TCP-соединения, выполнения RPC и передачи снимка.
 func addTransportFlags(fs *flag.FlagSet) (connect, rpc, snapshot *time.Duration) {
 	return fs.Duration(
 			"tcp-connect-timeout", raft.ConnectionTCPRPCTimeout,
@@ -382,9 +381,8 @@ func addrAppend(peers map[int]net.Addr, num int, addr string) map[int]net.Addr {
 	return peers
 }
 
-// parsePeerAddress извлекает чистый host:port из адреса со схемой.
-// Например, "rpc://example.com:9999" -> "example.com:9999".
-// Возвращает [net.Addr].
+// parsePeerAddress удаляет префикс rpc:// и преобразует адрес узла
+// в адрес TCP с помощью [net.ResolveTCPAddr]. При ошибке завершает процесс.
 func parsePeerAddress(addr string) net.Addr {
 	trimmed := strings.TrimPrefix(addr, PrefixRPC)
 	// Преобразуем строку в net.Addr

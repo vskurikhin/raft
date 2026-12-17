@@ -28,7 +28,7 @@ func isStateKey(key string) bool {
 	}
 }
 
-//nolint:gocritic // Копия значения отделяет метаданные вызывающего от рабочего состояния.
+//nolint:gocritic // Структуру копируем при передаче по значению, а срез ConfigServers — отдельно.
 func clonePersistentState(state contract.PersistentState) contract.PersistentState {
 	if len(state.SnapshotConfiguration.ConfigServers) == 0 {
 		state.SnapshotConfiguration.ConfigServers = nil
@@ -38,7 +38,7 @@ func clonePersistentState(state contract.PersistentState) contract.PersistentSta
 	return state
 }
 
-//nolint:gocritic // Копия значения отделяет метаданные вызывающего от рабочего состояния.
+//nolint:gocritic // Из копии состояния читаем только выбранное числовое поле.
 func stateScalar(state contract.PersistentState, key string) ([]byte, error) {
 	var value int
 	switch key {
@@ -60,14 +60,14 @@ func stateScalar(state contract.PersistentState, key string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-//nolint:gocritic // Копия значения отделяет метаданные вызывающего от рабочего состояния.
+//nolint:gocritic // Сравниваем копии метаданных снимков, не изменяя элементы ConfigServers.
 func sameSnapshot(a, b contract.PersistentState) bool {
 	return a.LastSnapshotIndex == b.LastSnapshotIndex && a.LastSnapshotTerm == b.LastSnapshotTerm &&
 		a.SnapshotID == b.SnapshotID && a.SnapshotConfigIndex == b.SnapshotConfigIndex &&
 		slices.Equal(a.SnapshotConfiguration.ConfigServers, b.SnapshotConfiguration.ConfigServers)
 }
 
-//nolint:gocritic // Копия значения отделяет метаданные вызывающего от рабочего состояния.
+//nolint:gocritic // Из копий прежнего и нового состояния читаем только числовые поля.
 func validateStateTransition(old, next contract.PersistentState) error {
 	if next.CurrentTerm < old.CurrentTerm {
 		return errors.New("current term cannot decrease")
@@ -81,7 +81,7 @@ func validateStateTransition(old, next contract.PersistentState) error {
 	return nil
 }
 
-//nolint:gocritic // Копия значения отделяет метаданные вызывающего от рабочего состояния.
+//nolint:gocritic // Проверяем копию состояния. Список серверов используем только для чтения.
 func validateAtomicState(state contract.PersistentState, entries []encodedLogEntry) error {
 	if state.CurrentTerm < 0 || state.VotedFor < -1 {
 		return errors.New("invalid persistent term or vote")
@@ -105,7 +105,7 @@ func validateAtomicState(state contract.PersistentState, entries []encodedLogEnt
 	return validateAtomicEntries(state, entries)
 }
 
-//nolint:gocritic // Копия значения отделяет метаданные вызывающего от рабочего состояния.
+//nolint:gocritic // Сверяем записи с копией состояния, не изменяя конфигурацию снимка.
 func validateAtomicEntries(state contract.PersistentState, entries []encodedLogEntry) error {
 	for i, entry := range entries {
 		if entry.term > state.CurrentTerm {
@@ -161,7 +161,7 @@ func validateStateConfiguration(cfg contract.Configuration) error {
 	return nil
 }
 
-//nolint:gocritic // Копия значения отделяет метаданные вызывающего от рабочего состояния.
+//nolint:gocritic // Параметры передаём по значению. Записи из Entries кодируем в отдельный срез.
 func atomicEntries(existing []encodedLogEntry, exists bool, write contract.StateWrite) ([]encodedLogEntry, error) {
 	if !exists && write.Mode != contract.ReplaceLog {
 		return nil, errors.New("initial atomic state requires ReplaceLog")

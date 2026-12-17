@@ -38,6 +38,11 @@ const (
 	maintenanceOperationField = "operation"
 )
 
+// maintenanceRequest описывает запрос управления узлом в формате JSON Lines.
+// Каждая строка содержит один объект JSON размером до 64 КиБ. Поле timeout
+// задаёт время ожидания в миллисекундах от 1 до 300000 включительно.
+// Набор допустимых полей зависит от операции.
+//
 //nolint:tagliatelle // JSON Lines использует согласованные имена lowerCamelCase.
 type maintenanceRequest struct {
 	Operation           string  `json:"operation"`
@@ -101,8 +106,9 @@ type maintenanceController interface {
 	RecoveryControl(context.Context, raft.RecoveryRequest) (raft.RecoveryResult, error)
 }
 
-// maintenanceLines владеет reader и закрывает его при сигнале или возврате.
-// Чтение следующего запроса начинается после результата предыдущего.
+// maintenanceLines последовательно обрабатывает запросы в формате JSON Lines.
+// Перед разбором следующего запроса записывает ответ на предыдущий.
+// Закрывает reader при отмене контекста или выходе из функции.
 func maintenanceLines(ctx context.Context, reader io.ReadCloser, writer io.Writer, control maintenanceController) (err error) {
 	done := make(chan struct{})
 	var closeErr error
@@ -171,8 +177,8 @@ func runMaintenance(values *config.Values) error {
 	return errors.Join(err, kvs.Shutdown())
 }
 
-// maintenanceInput передаёт собственный дескриптор опросчику Go: Close
-// сможет прервать чтение унаследованного канала при SIGTERM.
+// maintenanceInput создаёт копию дескриптора стандартного ввода,
+// чтобы при получении SIGTERM можно было прервать чтение вызовом Close.
 func maintenanceInput() (*os.File, error) {
 	fd, err := syscall.Dup(int(os.Stdin.Fd()))
 	if err != nil {

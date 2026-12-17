@@ -2,40 +2,31 @@ package raft
 
 import "github.com/vskurikhin/raft/pkg/raft/contract"
 
-// Файл aliases.go сохраняет публичный API корневого пакета и содержит
-// доменные типы и контракты из базового пакет pkg/raft/contract.
-// Типы переэкспортируются прозрачными type-алиасами, константы — через
-// const-переэкспорты значений. Прозрачные алиасы делают типы компиляционно
-// тождественными их объявлениям в contract, поэтому код корневого пакета
-// и пакетов реализаций может ссылаться на raft.X и contract.X.
-//
-// Маркерные ошибки (contract.ErrRaftShutdown и др.) здесь не переэкспортируются.
-// Переэкспорт через var создал бы второй экземпляр ошибки, из‑за чего сравнения
-// err == ErrX и errors.Is по указателю перестали бы работать корректно
-// между корневым и базовыми пакетами.
-// Во всех местах в корне маркерные ошибки используются напрямую как contract.Err*.
+// Псевдонимы типов из пакета contract сохраняют публичный API пакета raft.
+// Например, raft.ServerID и contract.ServerID обозначают один и тот же тип.
+// Маркерные ошибки используются напрямую из пакета contract.
 
 // Типы из contract/transport.go.
 type (
-	// Transport — абстракция сетевого уровня Raft.
+	// Transport определяет способы обмена сообщениями между узлами Raft.
 	Transport = contract.Transport
-	// RPC — входящий RPC-запрос, полученный через Consumer().
+	// RPC — входящий запрос из канала Transport.Consumer.
 	RPC = contract.RPC
-	// RPCResponse содержит ответ на RPC-вызов: либо Reply, либо Error.
+	// RPCResponse содержит ответ на запрос или ошибку транспорта.
 	RPCResponse = contract.RPCResponse
 	// AppendPipeline — интерфейс конвейерной отправки AppendEntries.
 	AppendPipeline = contract.AppendPipeline
-	// ServerID — тип для идентификатора (ID) сервера в кластере Raft.
+	// ServerID — идентификатор сервера в кластере Raft.
 	ServerID = contract.ServerID
-	// ServerAddress — тип для адреса сервера.
+	// ServerAddress — адрес сервера.
 	ServerAddress = contract.ServerAddress
-	// TimeoutNowRequest — RPC-запрос немедленного начала выборов.
+	// TimeoutNowRequest предписывает узлу немедленно начать выборы.
 	TimeoutNowRequest = contract.TimeoutNowRequest
 	// TimeoutNowResponse — ответ на TimeoutNowRequest.
 	TimeoutNowResponse = contract.TimeoutNowResponse
 	// InstallSnapshotRequest — запрос на установку снимка от лидера.
 	InstallSnapshotRequest = contract.InstallSnapshotRequest
-	// InstallSnapshotResponse — ответ на установку снимка.
+	// InstallSnapshotResponse — ответ на запрос установки снимка.
 	InstallSnapshotResponse = contract.InstallSnapshotResponse
 )
 
@@ -45,17 +36,17 @@ type (
 	RPCHeader = contract.RPCHeader
 	// WithRPCHeader — интерфейс получения RPCHeader из RPC-сообщения.
 	WithRPCHeader = contract.WithRPCHeader
-	// RequestVoteArgs — аргументы RPC запроса голоса.
+	// RequestVoteArgs — параметры запроса голоса RequestVote.
 	RequestVoteArgs = contract.RequestVoteArgs
-	// RequestVoteReply — ответ на RequestVote RPC.
+	// RequestVoteReply — ответ на запрос RequestVote.
 	RequestVoteReply = contract.RequestVoteReply
-	// RequestPreVoteArgs — аргументы RPC предварительного голосования.
+	// RequestPreVoteArgs — параметры запроса предварительного голосования.
 	RequestPreVoteArgs = contract.RequestPreVoteArgs
-	// RequestPreVoteReply — ответ на RequestPreVote RPC.
+	// RequestPreVoteReply — ответ на запрос RequestPreVote.
 	RequestPreVoteReply = contract.RequestPreVoteReply
 	// AppendEntriesArgs — аргументы RPC AppendEntries.
 	AppendEntriesArgs = contract.AppendEntriesArgs
-	// AppendEntriesReply — ответ на AppendEntries RPC.
+	// AppendEntriesReply — ответ на запрос AppendEntries.
 	AppendEntriesReply = contract.AppendEntriesReply
 	// LogType — тип записи журнала.
 	LogType = contract.LogType
@@ -81,14 +72,14 @@ type (
 	Configuration = contract.Configuration
 )
 
-// Типы из contract/storage.go и contract/snapshot_store.go.
+// Типы хранилищ журнала, состояния узла и снимков.
 type (
-	// AtomicStorage сохраняет журнал и постоянные метаданные вместе.
+	// AtomicStorage атомарно сохраняет журнал и постоянные метаданные узла.
 	AtomicStorage   = contract.AtomicStorage
 	PersistentState = contract.PersistentState
 	StateWrite      = contract.StateWrite
 	StateWriteMode  = contract.StateWriteMode
-	// Storage — интерфейс абстракции над постоянным хранилищем.
+	// Storage — постоянное хранилище значений по ключу.
 	Storage = contract.Storage
 	// LogStorage — интерфейс хранилища журнала Raft.
 	LogStorage = contract.LogStorage
@@ -98,23 +89,20 @@ type (
 	SnapshotStore = contract.SnapshotStore
 )
 
-// Константы, объявленные в пакете contract, переэкспортируются
-// в виде значений. Поскольку константы не являются объектами
-// с собственной идентичностью, риск появления «дубликатов»
-// (отдельных экземпляров) отсутствует, и их можно безопасно
-// использовать в разных модулях проекта.
+// Константы протокола, журнала, хранилища и состава кластера из пакета contract.
 const (
 	// ProtocolVersion — версия протокола Raft.
 	ProtocolVersion = contract.ProtocolVersion
-	// TCPRPCTimeout — тайм-аут TCP RPC.
+	// TCPRPCTimeout — предельное время обычного RPC по TCP.
 	TCPRPCTimeout = contract.TCPRPCTimeout
 	// ConnectionTCPRPCTimeout — предельное время на установку TCP‑соединения.
 	ConnectionTCPRPCTimeout = contract.ConnectionTCPRPCTimeout
-	// InstallSnapshotTimeout — базовый таймаут передачи снимка.
+	// InstallSnapshotTimeout — исходное значение для расчёта предельного
+	// времени передачи снимка с учётом его размера.
 	InstallSnapshotTimeout = contract.InstallSnapshotTimeout
 
-	// _defaultTCPRPCTimeout — константный алиас contract.TCPRPCTimeout,
-	// сохраняющий историческое внутреннее имя для производственного кода.
+	// _defaultTCPRPCTimeout задаёт время ожидания RPC для расчёта
+	// окна проверки кворума.
 	_defaultTCPRPCTimeout = contract.TCPRPCTimeout
 
 	LogCommand       = contract.LogCommand

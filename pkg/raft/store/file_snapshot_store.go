@@ -33,8 +33,10 @@ type fileSnapshotMeta struct {
 }
 
 // FileSnapshot хранит неизменяемые снимки в отдельных каталогах.
-// Один экземпляр владеет записью в каталог; операции публикации и очистки
-// сериализуются. Хранилище никогда не захватывает mutex приёмника.
+// За запись в каталог снимков отвечает один экземпляр хранилища.
+// Его мьютекс защищает публикацию и удаление снимков. Каждый приёмник
+// записывает данные под собственным мьютексом. Хранилище этот мьютекс
+// не захватывает.
 type FileSnapshot struct {
 	mu       sync.Mutex
 	path     string
@@ -54,7 +56,7 @@ func NewFileSnapshot(base string, retain int) (*FileSnapshot, error) {
 	return newFileSnapshot(base, retain, defaultSnapshotFileOps())
 }
 
-//nolint:gocritic // Копия набора исключает изменение операций через указатель вызывающего.
+//nolint:gocritic // Копируем ops, чтобы замена функций в исходной структуре не влияла на хранилище.
 func newFileSnapshot(base string, retain int, ops snapshotFileOps) (*FileSnapshot, error) {
 	if retain < 1 {
 		return nil, errors.New("raft: must retain at least one snapshot")
@@ -99,7 +101,8 @@ func snapshotName(term, index int, msec int64) string {
 	return fmt.Sprintf("%d-%d-%d", term, index, msec)
 }
 
-// Create резервирует уникальный ID эксклюзивным созданием каталога.
+// Create резервирует идентификатор снимка при создании временного каталога.
+// Если имя занято, метод выбирает новое имя и повторяет попытку.
 func (f *FileSnapshot) Create(index, term, configIndex int, configuration contract.Configuration) (contract.SnapshotSink, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -113,7 +116,7 @@ func (f *FileSnapshot) Create(index, term, configIndex int, configuration contra
 	}
 }
 
-// createAt оставляет фиксированное имя для проверки коллизий.
+// createAt создаёт приёмник с фиксированным именем для проверки коллизий.
 func (f *FileSnapshot) createAt(
 	index, term, configIndex int, configuration contract.Configuration,
 	now time.Time,
@@ -179,7 +182,9 @@ func (f *FileSnapshot) List() ([]*contract.SnapshotMeta, error) {
 	return metas, nil
 }
 
-// Open проверяет данные и оставляет reader владельцем открытого дескриптора.
+// Open проверяет размер и контрольную сумму CRC-32 файла state.bin,
+// затем возвращает метаданные и поток данных снимка. Вызывающий код
+// должен закрыть поток, чтобы освободить файловый дескриптор.
 func (f *FileSnapshot) Open(id string) (*contract.SnapshotMeta, io.ReadCloser, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -280,8 +285,14 @@ func (f *FileSnapshot) readMeta(id string) (*fileSnapshotMeta, error) {
 	return &meta, nil
 }
 
-// ReapSnapshots удаляет лишние объекты, сохраняя выбранную постоянным
-// состоянием основу. При ошибке очистка останавливается до перезапуска.
+// ReapSnapshots в управляемом режиме сохраняет активный снимок и до
+// retain-1 самых новых из остальных. Если activeID пуст, метод сохраняет
+// до retain самых новых снимков.
+//
+// Если снимок с указанным activeID не найден, очистку можно повторить.
+// Ошибку чтения списка снимков, удаления или синхронизации каталога
+// хранилище сохраняет и возвращает при последующих вызовах.
+// Для возобновления очистки нужен новый экземпляр хранилища.
 func (f *FileSnapshot) ReapSnapshots(activeID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -36,8 +36,7 @@ const (
 	// _pprofShutdownTimeout — предельное время остановки сервера профилирования.
 	_pprofShutdownTimeout = 5 * time.Second
 
-	// _traceShutdownTimeout — предельное время ожидания остановки
-	// писателя трассировки при завершении процесса.
+	// _traceShutdownTimeout — предельное время завершения записи трассировки.
 	_traceShutdownTimeout = 2 * time.Second
 )
 
@@ -57,9 +56,9 @@ func mainUsing(runNode func() error) {
 	}
 }
 
-// run запускает узел с параметрами командной строки и блокируется до
-// получения сигнала завершения (SIGINT/SIGTERM) или ошибки запуска.
-// После сигнала выполняется существующая функция остановки узла.
+// run выбирает режим работы по параметрам командной строки.
+// В обычном режиме запускает узел и останавливает его по SIGINT или SIGTERM.
+// Также поддерживает подготовку замены узла, обслуживание и обновление хранилища.
 func run() error {
 	if _init.Values.Replacement.Prepare != "" {
 		return prepareReplacement(&_init.Values.Replacement)
@@ -89,9 +88,8 @@ func runUsing(start func(*config.Values) (func(), error)) error {
 	return nil
 }
 
-// shutdownTrace останавливает писателя трассировки с отдельным предельным
-// временем. Контекст завершения независим от отменённого сигнального; при
-// выключенной трассировке вызов не выполняет работы.
+// shutdownTrace завершает запись трассировки с отдельным ограничением
+// по времени. Отмена контекста процесса на это ожидание не влияет.
 func shutdownTrace() {
 	ctx, cancel := context.WithTimeout(context.Background(), _traceShutdownTimeout)
 	defer cancel()
@@ -102,10 +100,8 @@ func shutdownTrace() {
 
 var _wg sync.WaitGroup
 
-// runWith создаёт и запускает узел с заданными параметрами values и
-// возвращает stop-функцию для корректного завершения узла
-// (CM.Stop → HTTP shutdown). Позволяет тестам управлять полным
-// жизненный цикл узла без глобальных экземпляров запуска.
+// runWith запускает узел с обязательным атомарным сохранением состояния
+// и возвращает функцию остановки узла и сервера профилирования.
 func runWith(values *config.Values) (func(), error) {
 	return runWithStorageMode(values, true)
 }
@@ -210,11 +206,9 @@ func runWithStorageMode(values *config.Values, requireAtomic bool) (func(), erro
 	}, nil
 }
 
-// transportTimeouts формирует тайм‑ауты TCP‑транспорта на основе флагов узла.
-// ResponseTimeout (ожидание ответа потребителя) конструктивно совпадает
-// с GenericRPCTimeout (окно обычного RPC): это две стороны единого окна обмена.
-// Отдельного флага для времени ответа не предусмотрено. Нулевые значения полей
-// трактуются как использование значений по умолчанию, заданных в конструкторе транспорта.
+// transportTimeouts задаёт ограничения времени для TCP по параметрам узла.
+// Для RPC и ожидания ответа потребителя используется одно значение
+// TCPRPCTimeout. Нулевые значения заменяет конструктор транспорта.
 func transportTimeouts(values *config.Values) transp.TCPTimeouts {
 	return transp.TCPTimeouts{
 		ConnectionTimeout:      values.TCPConnectTimeout,
@@ -224,10 +218,9 @@ func transportTimeouts(values *config.Values) transp.TCPTimeouts {
 	}
 }
 
-// startPprof поднимает отдельный HTTP-сервер профилирования и включает сбор
-// профилей блокировок и конкуренции за мьютекс, если заданы соответствующие
-// параметры. При пустом адресе не создаётся ни слушающего сокета, ни
-// накладных расходов среды выполнения. Возвращает функцию остановки.
+// startPprof запускает отдельный HTTP-сервер профилирования и возвращает
+// функцию его остановки. Если адрес не задан, сервер не запускается
+// и настройки профилирования не меняются.
 func startPprof(values *config.Values) func() {
 	if values.PprofAddress == "" {
 		return func() {}
@@ -259,9 +252,8 @@ func startPprof(values *config.Values) func() {
 	}
 }
 
-// pprofMux собирает обработчики профилирования в отдельном мультиплексоре:
-// профили не попадают в мультиплексор по умолчанию и не делят порт с
-// HTTP-интерфейсом KV-сервиса, чтобы не влиять на измеряемый путь.
+// pprofMux создаёт отдельный набор обработчиков HTTP для профилирования,
+// чтобы запросы профилей обслуживались отдельно от запросов к службе KV.
 func pprofMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/debug/pprof/", pprof.Index)

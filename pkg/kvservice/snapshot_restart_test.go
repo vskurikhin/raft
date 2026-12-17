@@ -11,12 +11,15 @@ import (
 	"github.com/vskurikhin/raft/pkg/api"
 )
 
-// TestStage4RestartAfterSnapshot — преемник D TestCommandDataRestartAfterSnapshot
-// (матрица «Снимок и restart»): кластер на FileStorage/FileSnapshot пишет
-// команды, снимок со сжатием журнала, перезапуск всех узлов; снимок плюс
-// v3-суффикс восстанавливаются, команды в суффиксе строго декодируются;
-// следующие записи и смена лидера работают; сырые байты вне KVC1 дают
-// errCorruptCommand в future без ошибки Raft.
+// TestStage4RestartAfterSnapshot проверяет восстановление трёх узлов
+// после создания снимков, сокращения журнала и перезапуска. Узлы используют
+// FileStorage с журналом версии 4 и FileSnapshot. Тест проверяет наличие
+// записей после границы снимка, декодирование команд, значения всех
+// записанных ключей и репликацию изменений после смены лидера.
+//
+// Если данные команды нарушают формат KVC1, Raft всё равно фиксирует
+// запись. Тест ожидает nil от ApplyFuture.Error и проверяет через
+// errors.Is, что ApplyFuture.Response возвращает ошибку errCorruptCommand.
 func TestStage4RestartAfterSnapshot(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	const (

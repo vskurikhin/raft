@@ -16,7 +16,7 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// protocolFailureSeam возвращает ошибку на одной реальной файловой фазе.
+// protocolFailureSeam имитирует ошибку при выполнении выбранной файловой операции.
 func protocolFailureSeam(base writeSeam, phase string) writeSeam {
 	fail := func(name string) error {
 		if name != phase {

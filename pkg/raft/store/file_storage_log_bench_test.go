@@ -7,20 +7,18 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// logBenchValueSize — размер Data одной записи, соответствующий KV-значению
-// value128; тип Data и размер одинаковы во всех точках замера.
+// logBenchValueSize — размер Data одной записи во всех точках
+// замера: 128 байт.
 const logBenchValueSize = 128
 
-// logBenchCompactionEvery — период уплотнения в установившемся режиме:
-// примерно каждые 3000 добавлений полная замена журнала. Уплотнение входит
-// в измеряемый путь установившегося режима, а не в подготовку.
+// logBenchCompactionEvery задаёт порог в 3000 добавленных записей.
+// Начиная с итерации, на которой достигнут порог, журнал целиком
+// перезаписывается на каждой итерации.
 const logBenchCompactionEvery = 3000
 
-// logBenchBatch — переиспользуемый набор записей: Data выделяется один раз,
-// а индекс и содержимое обновляются на месте. Контракт LogStorage читает
-// Data синхронно и не удерживает ссылок, поэтому повторное использование
-// буфера не искажает измеряемый путь и убирает разовые аллокации
-// приспособления из B/op.
+// logBenchBatch хранит записи с заранее выделенными буферами Data.
+// После возврата StoreLogEntries буферы можно заполнять заново.
+// Память для них выделяется до начала замера и не учитывается в B/op.
 type logBenchBatch struct {
 	entries []contract.LogEntry
 }
@@ -61,11 +59,10 @@ type benchLogDeltas struct {
 	ScalarWrites int64
 }
 
-// reportLogDeltas выводит измеренные счётчики на операцию. Счётчики пути
-// скалярных ключей (scalarWrites/op и длительности синхронизаций) даны
-// раздельно: реализация не публикует отдельные счётчики синхронизаций
-// журнала, поэтому число пакетов журнала наблюдается через результат
-// операции (batches/op), а объём — через journalBytes/op.
+// reportLogDeltas выводит средние значения за одну операцию.
+// batches/op и journalBytes/op показывают число записанных пакетов
+// и объём записи журнала в байтах, scalarWrites/op — число записей
+// отдельных ключей.
 func reportLogDeltas(b *testing.B, delta benchLogDeltas) {
 	perOp := func(value float64) float64 { return value / float64(b.N) }
 	b.ReportMetric(perOp(float64(delta.Batches)), "batches/op")
@@ -73,10 +70,12 @@ func reportLogDeltas(b *testing.B, delta benchLogDeltas) {
 	b.ReportMetric(perOp(float64(delta.ScalarWrites)), "scalarWrites/op")
 }
 
-// BenchmarkLogAppend измеряет обычное добавление N записей к журналу длины L
-// на полном пути хранилища. Подготовка (создание базового журнала) вынесена
-// до таймера; уплотнение каждые ~3000 добавлений входит в установившийся
-// режим. Ожидание механики — один пакет на операцию.
+// BenchmarkLogAppend измеряет добавление N записей за вызов
+// StoreLogEntries. Начальный журнал длиной L создаётся до замера.
+// Как только число добавленных записей достигает 3000, в этой и каждой
+// следующей итерации измеряется также время чтения и полной перезаписи
+// журнала. В batches/op и journalBytes/op входят только результаты
+// StoreLogEntries.
 func BenchmarkLogAppend(b *testing.B) {
 	for _, length := range []int{128, 1280, 4096} {
 		for _, add := range []int{1, 8, 64} {
@@ -110,8 +109,8 @@ func benchLogAppendCase(b *testing.B, length, add int) {
 	reportLogDeltas(b, diffStorageStats(before, readStorageStats(fs), batches, written))
 }
 
-// compactLogBench выполняет уплотнение установившегося режима: читает
-// сохранённый журнал и публикует его полной заменой.
+// compactLogBench читает весь журнал через LoadLog и записывает
+// те же записи одним пакетом через RewriteLog. Число записей сохраняется.
 func compactLogBench(b *testing.B, fs *FileStorage) {
 	b.Helper()
 	entries, err := fs.LoadLog()
@@ -121,9 +120,9 @@ func compactLogBench(b *testing.B, fs *FileStorage) {
 	fs.RewriteLog(entries)
 }
 
-// BenchmarkLogConflict измеряет конфликтную замену хвоста: суффикс из
-// k записей заменяется новыми данными. Ожидание механики — атомарная замена
-// файла с синхронизацией файла и каталога.
+// BenchmarkLogConflict измеряет замену последних k записей журнала
+// записями с другими данными. Замена включает синхронизацию нового
+// файла и каталога с диском.
 func BenchmarkLogConflict(b *testing.B) {
 	for _, length := range []int{128, 1280, 4096} {
 		for _, replace := range []int{1, 8, 64} {
@@ -203,8 +202,8 @@ func BenchmarkLogRewriteConfig(b *testing.B) {
 	b.StopTimer()
 }
 
-// BenchmarkLogNoop измеряет логический no-op: повторную запись уже
-// сохранённого суффикса. Ожидание механики — нулевой ввод-вывод.
+// BenchmarkLogNoop измеряет повторную передачу уже сохранённых записей
+// в StoreLogEntries и проверяет, что Writes и BytesWritten равны нулю.
 func BenchmarkLogNoop(b *testing.B) {
 	fs := NewFileStorage(b.TempDir())
 	fs.RewriteLog(newLogBenchBatch(128).fill(0, 0))
@@ -225,7 +224,8 @@ func BenchmarkLogNoop(b *testing.B) {
 	reportLogDeltas(b, diffStorageStats(before, readStorageStats(fs), 0, 0))
 }
 
-// BenchmarkLogLoad измеряет восстановление журнала длины L.
+// BenchmarkLogLoad измеряет декодирование и копирование L записей
+// из памяти через LoadLog. Хранилище открывается до начала замера.
 func BenchmarkLogLoad(b *testing.B) {
 	for _, length := range []int{128, 1280, 4096} {
 		b.Run(fmt.Sprintf("L%d", length), func(b *testing.B) {
@@ -248,7 +248,8 @@ func BenchmarkLogLoad(b *testing.B) {
 	}
 }
 
-// storageStats — счётчики записи, читаемые из хранилища.
+// storageStats содержит число записей через Set и суммарное время
+// синхронизации файлов и каталога в наносекундах.
 type storageStats struct {
 	Writes     int
 	FileSyncNs int64
@@ -261,8 +262,8 @@ func readStorageStats(fs *FileStorage) storageStats {
 	return storageStats{Writes: writes, FileSyncNs: fileSync, DirSyncNs: dirSync}
 }
 
-// diffStorageStats вычитает счётчики до окна из счётчиков после окна и
-// переносит число пакетов и байт, возвращённых операциями.
+// diffStorageStats объединяет прирост счётчика записей через Set
+// с числом пакетов и объёмом данных, записанных в журнал за время замера.
 func diffStorageStats(before, after storageStats, batches, written uint64) benchLogDeltas {
 	return benchLogDeltas{
 		Batches:      batches,

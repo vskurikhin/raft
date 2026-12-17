@@ -16,10 +16,10 @@ import (
 	"github.com/vskurikhin/raft/pkg/api"
 )
 
-// TestCorruptCommandApplyFutureAndHTTP проверяет, что повреждённые байты
-// KVC1, поданные через Apply, фиксируются без ошибки Raft, возвращают
-// errCorruptCommand в Response, не меняют DataStore, следующая валидная
-// команда применяется, а HTTP-операции продолжают работать.
+// TestCorruptCommandApplyFutureAndHTTP проверяет, что Raft фиксирует
+// повреждённую команду KVC1 без ошибки, а Response возвращает ошибку,
+// распознаваемую через errors.Is как errCorruptCommand. Затем тест
+// проверяет применение корректной команды, запись и чтение по HTTP.
 func TestCorruptCommandApplyFutureAndHTTP(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -84,9 +84,9 @@ func TestCorruptCommandApplyFutureAndHTTP(t *testing.T) {
 	}
 }
 
-// TestApplyBatchBadThenGood проверяет, что ApplyBatch обрабатывает
-// повреждённую запись как результат errCorruptCommand, а следующая запись
-// в том же batch применяется.
+// TestApplyBatchBadThenGood проверяет, что ApplyBatch возвращает
+// errCorruptCommand для повреждённой записи и применяет следующую
+// команду из той же группы.
 func TestApplyBatchBadThenGood(t *testing.T) {
 	kvs := &KVService{ds: NewDataStore()}
 	corrupt := []byte("KVC1\x01\x02\x00\x00broken-payload")
@@ -119,8 +119,8 @@ func TestApplyBatchBadThenGood(t *testing.T) {
 	}
 }
 
-// TestApplyCopyOwnership проверяет, что после возврата Apply изменение
-// клиентского буфера не затрагивает FSM/журнал.
+// TestApplyCopyOwnership проверяет, что в DataStore попадает исходное
+// значение, даже если клиент изменил буфер сразу после возврата Apply.
 func TestApplyCopyOwnership(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -143,14 +143,15 @@ func TestApplyCopyOwnership(t *testing.T) {
 	}
 }
 
-// TestCorruptCommandLogsOnLeaderAndFollower проверяет при AC2, что
-// безусловная строка "kvservice: corrupt command index=... term=... reason=..."
-// появляется при trace=0 на каждом узле, применившем повреждённую запись:
-// лидер и оба ведомых пишут строку с верными индексом, термом записи и
-// причиной декодера, без payload. Повреждение — защитный сценарий:
-// производственный инвариант «одна сборка на кластер» исключает посторонние
-// байты в зафиксированной записи; соседний реалистичный сценарий HTTP→valid
-// KVC1 проверяется TestCorruptCommandApplyFutureAndHTTP.
+// TestCorruptCommandLogsOnLeaderAndFollower проверяет, что в общем журнале
+// трёх узлов сообщение с индексом, термом и причиной ошибки декодирования
+// встречается ровно три раза. Тест также проверяет, что в журнале нет
+// контрольной строки из повреждённой команды и что все узлы применили
+// следующую команду.
+//
+// Тест намеренно передаёт повреждённые данные прямо в Apply. При обычной
+// работе все узлы используют одну сборку, а KVService кодирует команды
+// через EncodeCommand до передачи в Raft.
 func TestCorruptCommandLogsOnLeaderAndFollower(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -214,9 +215,8 @@ func TestCorruptCommandLogsOnLeaderAndFollower(t *testing.T) {
 	}
 }
 
-// waitForHTTPReady ждёт, пока /verifyleader/ начнёт отвечать.
-// Прокси отключён, чтобы запросы к 127.0.0.1 не уходили во внешний
-// посредник, настроенный в окружении CI/разработки.
+// waitForHTTPReady ждёт ответа HTTP 200 на прямой запрос GET /verifyleader/.
+// Статус лидерства в теле ответа не проверяется.
 func waitForHTTPReady(t *testing.T, addr string) {
 	t.Helper()
 	client := &http.Client{
@@ -237,7 +237,8 @@ func waitForHTTPReady(t *testing.T, addr string) {
 	t.Fatalf("HTTP not ready at %s", addr)
 }
 
-// httpPut отправляет HTTP PUT и возвращает структурированный ответ.
+// httpPut выполняет операцию записи (POST /put/) и возвращает
+// структурированный ответ.
 func httpPut(t *testing.T, addr, key, value string) api.PutResponse {
 	t.Helper()
 	body, _ := json.Marshal(api.PutRequest{Key: key, Value: value})
@@ -253,7 +254,8 @@ func httpPut(t *testing.T, addr, key, value string) api.PutResponse {
 	return pr
 }
 
-// httpGet отправляет HTTP GET и возвращает структурированный ответ.
+// httpGet выполняет операцию чтения (POST /get/) и возвращает
+// структурированный ответ.
 func httpGet(t *testing.T, addr, key string) api.GetResponse {
 	t.Helper()
 	body, _ := json.Marshal(api.GetRequest{Key: key})
@@ -269,9 +271,8 @@ func httpGet(t *testing.T, addr, key string) api.GetResponse {
 	return gr
 }
 
-// httpRequest выполняет HTTP-запрос к KVService.
-// Прокси отключён, чтобы запросы к 127.0.0.1 не уходили во внешний
-// посредник, настроенный в окружении CI/разработки.
+// httpRequest отправляет HTTP-запрос напрямую в KVService независимо
+// от настроек прокси-сервера в окружении. Вызывающий код закрывает тело ответа.
 func httpRequest(t *testing.T, addr, method, path string, body []byte) *http.Response {
 	t.Helper()
 	client := &http.Client{

@@ -12,7 +12,7 @@ import (
 )
 
 // Граница снимка уже зафиксирована; запись 3 ещё не зафиксирована.
-// Объект снимка подготовлен до WAL и не меняется в этих проверках store.
+// Объект снимка подготовлен до записи журнала и не меняется в этих проверках.
 func recoverySnapshotState() (contract.PersistentState, []contract.LogEntry) {
 	state := contract.PersistentState{
 		CurrentTerm: 3, VotedFor: 2, LastSnapshotIndex: 1, LastSnapshotTerm: 1,
@@ -55,7 +55,9 @@ func recoveryPacket(t *testing.T, kind byte, state contract.PersistentState, ent
 	return packet
 }
 
-// Все поля ожидаемого X заданы независимо от декодера и загрузчика.
+// logRecoveryChoice выводит исходное состояние и журнал (X0),
+// их новые значения (X1) и ожидаемый результат восстановления.
+// Тест задаёт эти данные независимо от декодера и загрузчика журнала.
 func logRecoveryChoice(t *testing.T, point string, success bool, old, next, got contract.PersistentState, oldLog, nextLog, gotLog []contract.LogEntry) {
 	t.Helper()
 	t.Logf("point=%s persistence_success=%t external_reply=not_applicable X0=(%+v,%+v) X1=(%+v,%+v) recovered=(%+v,%+v)", point, success, old, oldLog, next, nextLog, got, gotLog)

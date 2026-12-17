@@ -133,7 +133,7 @@ func encodeAtomicHeader() []byte {
 	return header[:]
 }
 
-//nolint:gocritic // Копия значения отделяет метаданные вызывающего от рабочего состояния.
+//nolint:gocritic // Кодируем копию состояния, не изменяя элементы общего среза ConfigServers.
 func encodeAtomicPacket(kind byte, state contract.PersistentState, entries []encodedLogEntry) ([]byte, error) {
 	var config bytes.Buffer
 	if state.SnapshotID != "" {

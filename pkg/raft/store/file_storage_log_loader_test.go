@@ -13,18 +13,18 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// v1LogFixtureHex — зафиксированные байты журнала версии 1: кадр L2 с
-// payload — gob-представлением среза записей (Data "hello" и nil). Байты
-// записаны напрямую, а не пересобираются в тесте: представление фикстуры
-// должно быть неизменным независимо от порядка регистраций gob.
+// v1LogFixtureHex содержит шестнадцатеричную запись кадра журнала
+// версии 1. Данные кадра — срез из двух записей в формате gob.
+// Поле Data первой записи содержит строку "hello", второй — nil.
+// Заранее заданные байты позволяют воспроизвести
+// старый формат независимо от порядка регистрации типов в gob.
 const v1LogFixtureHex = "524146545053540000010000000000000000006e95328e220dff8302" +
 	"0102ff840001ff8200003dff810301010a6c6f67456e747279563101ff820001" +
 	"040105496e64657801040001045465726d010400010454797065010400010444" +
 	"617461011000000021ff840002010201020206737472696e670c07000568656c" +
 	"6c6f0001040102010200"
 
-// v1LogFrame возвращает реальные байты журнала версии 1 из фикстуры. Такие
-// байты обязана отвергать сборка версии 3.
+// v1LogFrame восстанавливает байты журнала версии 1 из v1LogFixtureHex.
 func v1LogFrame(t *testing.T) []byte {
 	t.Helper()
 	raw, err := hex.DecodeString(v1LogFixtureHex)
@@ -36,7 +36,7 @@ func v1LogFrame(t *testing.T) []byte {
 
 // rawLogPacket собирает структурно корректный пакет с произвольными байтами
 // Data: контрольные суммы и длины согласованы, содержимое Data может быть
-// недекодируемой. Нужен для проверки отложенного декодирования.
+// недекодируемым. Нужен для проверки отложенного декодирования.
 func rawLogPacket(t *testing.T, data ...[]byte) []byte {
 	t.Helper()
 	var body []byte
@@ -79,9 +79,9 @@ func TestLoadAllLogV3WithScalarV1(t *testing.T) {
 	}
 }
 
-// TestLoadAllRejectsLogV1 проверяет, что журнал версии 1 отвергается
-// загрузчиком версии 3 до запуска протокола: старой сборке и новой
-// соответствуют несовместимые форматы одной роли файла.
+// TestLoadAllRejectsLogV1 проверяет, что журнал версии 1 отклоняется
+// текущим загрузчиком до запуска протокола: старый и новый форматы
+// файла журнала несовместимы.
 func TestLoadAllRejectsLogV1(t *testing.T) {
 	dir := t.TempDir()
 	writeDatFile(t, dir, _logFileName, v1LogFrame(t))
@@ -95,9 +95,8 @@ func TestLoadAllRejectsLogV1(t *testing.T) {
 	}
 }
 
-// TestV1LogFixtureSHA записи версии 1: байты фикстуры побайтово
-// зафиксированы хешем SHA-256 и отвергаются загрузчиком версии 3. Хеш
-// предназначен для сверки в отчётах о долговечности.
+// TestV1LogFixtureSHA сверяет контрольную сумму SHA-256 образца журнала
+// версии 1 с эталоном и проверяет, что loadAll отклоняет этот образец.
 func TestV1LogFixtureSHA(t *testing.T) {
 	raw := v1LogFrame(t)
 	sum := sha256.Sum256(raw)
@@ -129,9 +128,9 @@ func TestLoadAllRejectsScalarV3(t *testing.T) {
 	}
 }
 
-// TestLoadLogDefersDataDecode проверяет, что загрузка каталога проверяет
-// только структуру: недекодируемая Data не мешает открытию и возвращается
-// ошибкой из LoadLog после того, как потребитель зарегистрировал типы.
+// TestLoadLogDefersDataDecode проверяет отложенное декодирование Data
+// в журнале версии 3. Пакет с неподдерживаемой версией Data проходит
+// структурную проверку в loadAll, а LoadLog возвращает ошибку.
 func TestLoadLogDefersDataDecode(t *testing.T) {
 	dir := t.TempDir()
 	header := encodeLogFileHeader()
@@ -220,9 +219,10 @@ func TestLoadAllRejectsIndexDiscontinuity(t *testing.T) {
 	}
 }
 
-// TestStoreLogEntriesNormalizesTail проверяет однократную нормализацию
-// незавершённого хвоста до следующей записи: логический no-op всё равно
-// нормализует файл и учитывает расход, повторный no-op уже не пишет.
+// TestStoreLogEntriesNormalizesTail проверяет удаление неполного пакета
+// при передаче пустого среза за последней записью журнала. Первый вызов
+// переписывает файл и учитывает записанные байты. Повторный вызов
+// возвращает нулевые счётчики.
 func TestStoreLogEntriesNormalizesTail(t *testing.T) {
 	dir := t.TempDir()
 	base := []contract.LogEntry{
@@ -328,8 +328,8 @@ func TestFileStorageSetLogFatal(t *testing.T) {
 	}
 }
 
-// TestMapStorageReservedLogKey проверяет зарезервированный ключ в
-// реализации в памяти: Get возвращает отсутствие, Set завершает процесс.
+// TestMapStorageReservedLogKey проверяет, что в новом MapStorage
+// вызов Get("log") возвращает (nil, false), а LoadLog — ErrLogNotFound.
 func TestMapStorageReservedLogKey(t *testing.T) {
 	ms := NewMapStorage()
 	if _, ok := ms.Get(_logKey); ok {
@@ -340,8 +340,8 @@ func TestMapStorageReservedLogKey(t *testing.T) {
 	}
 }
 
-// TestMapStorageSetLogFatal проверяет немедленное завершение прямого Set
-// зарезервированного ключа в реализации в памяти.
+// TestMapStorageSetLogFatal проверяет, что вызов Set с ключом "log"
+// в MapStorage завершает дочерний процесс с ошибкой.
 func TestMapStorageSetLogFatal(t *testing.T) {
 	if os.Getenv("MAP_LOG_RESERVED_HELPER") == "1" {
 		NewMapStorage().Set(_logKey, []byte("value"))

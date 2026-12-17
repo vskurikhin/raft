@@ -1,5 +1,5 @@
-// Package reset_test — test контракта трассировки pkg/kvservice:
-// сценарий вывода по умолчанию (stderr-путь).
+// Package reset_test проверяет вывод трассировки KVService
+// в стандартный журнал при пустом поле LogFile.
 package reset_test
 
 import (
@@ -18,18 +18,17 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// buf — синхронизированный приёмник стандартного логгера: запись
-// ведётся из HTTP-горутины через log.Default(), чтение — из теста.
+// buf принимает сообщения стандартного журнала через log.Default().
+// ServeHTTP записывает сообщение о запуске до старта горутины,
+// которая обслуживает HTTP-запросы.
 var buf syncBuffer
 
-// traceLevel — порог трассировки бинарника. Задаётся явно: эмиттер
-// сценария (kvs.ServeHTTP) печатается под гейтом _traceKV > 0,
-// а TraceConfig{} означает выключенную трассировку.
+// traceLevel задаёт положительный уровень трассировки, чтобы ServeHTTP
+// вывел сообщение о запуске сервера.
 const traceLevel = 1
 
-// TestMain выполняет log.SetOutput ДО конфигурации (безопасно в
-// выделенном бинарнике) и единственную успешную конфигурацию
-// трассировки процесса: SetTrace с пустым LogFile.
+// TestMain перенаправляет стандартный журнал в buf, затем включает
+// трассировку с пустым полем LogFile и запускает тесты.
 func TestMain(m *testing.M) {
 	log.SetOutput(&buf)
 	if err := kvservice.SetTrace(kvservice.TraceConfig{Level: traceLevel}); err != nil {
@@ -66,7 +65,7 @@ func TestTraceReset(t *testing.T) {
 	}
 }
 
-// newTestService создаёт KVService с хранилищем во временном каталоге
+// newTestService создаёт KVService с хранилищем в памяти (MapStorage)
 // и останавливает его в t.Cleanup.
 func newTestService(t *testing.T) *kvservice.KVService {
 	t.Helper()
@@ -94,8 +93,8 @@ func newTestService(t *testing.T) *kvservice.KVService {
 	return kvs
 }
 
-// syncBuffer — потокобезопасный буфер для перехвата вывода
-// стандартного логгера.
+// syncBuffer позволяет безопасно записывать и читать сообщения
+// стандартного журнала из разных горутин.
 type syncBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer

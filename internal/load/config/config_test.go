@@ -14,8 +14,8 @@ func withArgs(t *testing.T, args ...string) {
 	os.Args = append([]string{"loadkv"}, args...)
 }
 
-// TestParseFlagsDefaults проверяет значения по умолчанию, в том числе для
-// флагов конкурентности, длительности и размера значения.
+// TestParseFlagsDefaults проверяет значения по умолчанию всех флагов
+// и пустой список соседей.
 func TestParseFlagsDefaults(t *testing.T) {
 	withArgs(t)
 
@@ -53,7 +53,8 @@ func TestParseFlagsDefaults(t *testing.T) {
 	}
 }
 
-// TestParseFlagsExplicit проверяет разбор явно заданных значений всех флагов.
+// TestParseFlagsExplicit проверяет разбор явно заданных значений флагов,
+// включая список адресов соседей.
 func TestParseFlagsExplicit(t *testing.T) {
 	withArgs(t,
 		"-concurrency", "64",

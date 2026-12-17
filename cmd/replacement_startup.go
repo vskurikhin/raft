@@ -11,6 +11,10 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/store"
 )
 
+// replacementMarker хранит в формате JSON версию отметки, состояние
+// замены, контрольную сумму манифеста и идентификатор нового узла.
+// Состояние определяет, требуется ли первый запуск в режиме обслуживания.
+//
 //nolint:tagliatelle // Отметка сохраняет точные имена полей Go.
 type replacementMarker struct {
 	Version        int    `json:"Version"`

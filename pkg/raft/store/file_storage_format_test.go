@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// readDatFile читает сырые байты файла данных ключа.
+// readDatFile читает файл ключа целиком, включая заголовок кадра.
 func readDatFile(t *testing.T, dir, key string) []byte {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(dir, key+_dataFileSuffix))
@@ -29,10 +29,10 @@ func mustHex(t *testing.T, s string) []byte {
 	return b
 }
 
-// TestFileStorageFrame_GoldenVectors проверяет побайтовое представление
-// кадра: magic, version, reserved, длину payload, контрольную сумму
-// CRC-32C и сами байты payload. Векторы зафиксированы заранее, включая
-// пустой payload, и не вычисляются из реализации.
+// TestFileStorageFrame_GoldenVectors сравнивает кадр с заранее
+// заданными байтами. Проверка охватывает сигнатуру, версию, резервное
+// поле, длину данных, контрольную сумму CRC-32C и сами данные,
+// в том числе пустое значение.
 func TestFileStorageFrame_GoldenVectors(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -92,9 +92,9 @@ func TestFileStorageFrame_GoldenVectors(t *testing.T) {
 	}
 }
 
-// TestFileStorageFrame_PayloadBytesEqualArgument проверяет, что байты
-// payload на диске побайтово совпадают с аргументом Set, а заголовок
-// занимает ровно 24 байта.
+// TestFileStorageFrame_PayloadBytesEqualArgument проверяет сигнатуру
+// кадра и побайтовое совпадение данных после заголовка со значением,
+// переданным в Set.
 func TestFileStorageFrame_PayloadBytesEqualArgument(t *testing.T) {
 	dir := t.TempDir()
 	fs := NewFileStorage(dir)
@@ -111,9 +111,9 @@ func TestFileStorageFrame_PayloadBytesEqualArgument(t *testing.T) {
 	}
 }
 
-// TestFileStorageFrame_LengthFieldBigEndian проверяет разбор полей
-// заголовка записанного кадра: version, reserved и длину большой порядок
-// байт.
+// TestFileStorageFrame_LengthFieldBigEndian проверяет версию, нулевое
+// резервное поле и длину данных в заголовке кадра. Тест читает числа
+// старшим байтом вперёд с помощью binary.BigEndian.
 func TestFileStorageFrame_LengthFieldBigEndian(t *testing.T) {
 	dir := t.TempDir()
 	fs := NewFileStorage(dir)
@@ -135,9 +135,9 @@ func TestFileStorageFrame_LengthFieldBigEndian(t *testing.T) {
 	}
 }
 
-// TestFileStorageFrame_EmptyPayloadRoundtrip проверяет круговой путь для
-// пустого значения: кадр состоит из одного заголовка, а загрузчик
-// возвращает пустой, но присутствующий ключ.
+// TestFileStorageFrame_EmptyPayloadRoundtrip проверяет, что файл
+// пустого значения содержит только заголовок. После повторного открытия
+// хранилища Get находит ключ и возвращает значение нулевой длины.
 func TestFileStorageFrame_EmptyPayloadRoundtrip(t *testing.T) {
 	dir := t.TempDir()
 	fs := NewFileStorage(dir)

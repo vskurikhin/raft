@@ -1,4 +1,5 @@
-// Package kvservice KV-сервис на основе Raft — основной файл реализации.
+// Package kvservice реализует хранилище пар «ключ — значение» на основе Raft.
+// Сервис применяет команды к машине состояний и обслуживает HTTP-запросы.
 package kvservice
 
 import (
@@ -19,32 +20,24 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// _traceKV — порог детализации отладочных сообщений KV-сервиса (traceLogf).
-// Сообщение выводится, если _traceKV > 0. Значение задаётся полем
-// TraceConfig.Level единственного успешного вызова SetTrace, по
-// умолчанию 0. Изменяется только до старта горутин.
+// _traceKV задаёт уровень трассировки KVService.
+// При положительном значении traceLogf выводит сообщения.
+// По умолчанию трассировка выключена.
 var _traceKV = 0
 
-// _traceLogger — логгер отладочных сообщений KV-сервиса (traceLogf).
-// По умолчанию выводит в стандартный логгер (stderr). Перенаправляется
-// в файл функцией SetTrace.
+// _traceLogger направляет сообщения traceLogf в стандартный журнал
+// или в файл, указанный при вызове SetTrace.
 var _traceLogger = log.Default()
 
-// _traceConfigured — контракт set-once для конфигурации трассировки:
-// успешная настройка допускается только один раз на процесс.
-// Флаг переходит в true исключительно при успехе SetTrace;
-// ошибки I/O игнорируются с точки зрения флага — повторная
-// попытка конфигурации остаётся допустимой.
+// _traceConfigured показывает, завершился ли SetTrace успешно.
+// После ошибки открытия файла настройку можно повторить.
 var _traceConfigured atomic.Bool
 
-// _traceCMCreated — флаг set-once: гарантирует, что KVService
-// создаётся не более одного раза за время жизни процесса.
-// Флаг устанавливается конструкторами New и NewKVService.
+// _traceCMCreated показывает, началось ли создание первого KVService.
+// С этого момента SetTrace возвращает ошибку.
 var _traceCMCreated atomic.Bool
 
-// TraceConfig — параметры трассировки KV-сервиса, передаваемые SetTrace.
-// Тип является простым носителем значений: у него нет методов и он не
-// подразумевает расширения поведением.
+// TraceConfig задаёт уровень трассировки KVService и путь к файлу журнала.
 type TraceConfig struct {
 	// Level — порог детализации: трассировка KV-сервиса печатается,
 	// если Level > 0. Level == 0 означает, что трассировка выключена;
@@ -57,14 +50,14 @@ type TraceConfig struct {
 	LogFile string
 }
 
-// SetTrace конфигурирует трассировку KV-сервиса (traceLogf): порог
-// детализации cfg.Level и назначение вывода cfg.LogFile.
-// Пустой cfg.LogFile — вывод в стандартный логгер;
-// иначе файл открывается в режиме добавления и создаётся при необходимости.
-// Значение cfg.Level == 0 выключает трассировку и не подменяется значением
-// по умолчанию.
+// SetTrace настраивает трассировку KVService. Трассировка включена
+// при cfg.Level > 0. Если cfg.LogFile пуст, сообщения выводятся
+// в стандартный журнал. Иначе файл открывается для добавления
+// и создаётся при необходимости.
 //
-// SetTrace — единственная точка конфигурации трассировки пакета.
+// Настроить трассировку можно один раз за время работы процесса,
+// до первого вызова New или NewKVService. После ошибки открытия файла
+// вызов можно повторить.
 func SetTrace(cfg TraceConfig) error {
 	if _traceConfigured.Load() || _traceCMCreated.Load() {
 		return errors.New(
@@ -89,14 +82,13 @@ func SetTrace(cfg TraceConfig) error {
 	return nil
 }
 
-// _requestTimeout — таймаут для Apply-операций (PUT, CAS, DELETE, GET).
-// Если за это время не удалось отправить команду в applyCh лидера,
-// возвращается contract.ErrEnqueueTimeout.
+// _requestTimeout ограничивает время ожидания отправки команды
+// в канал applyCh лидера. По истечении этого времени
+// ApplyFuture.Error возвращает contract.ErrEnqueueTimeout.
 const _requestTimeout = 10 * time.Second
 
-// _httpShutdownTimeout — тайм-аут плавной остановки HTTP-сервера
-// сервиса: ожидание завершения обработчиков в Shutdown; по истечении
-// слушатель закрывается принудительно.
+// _httpShutdownTimeout ограничивает время ожидания завершения
+// активных HTTP-запросов при остановке сервера.
 const _httpShutdownTimeout = 200 * time.Millisecond
 
 type KVService struct {
@@ -139,23 +131,20 @@ type KVService struct {
 
 var _ raft.BatchingFSM = (*KVService)(nil)
 
-// Config — конфигурация для создания нового KVService.
-// Встраивает raft.Config и добавляет HTTPAddress — адрес,
-// на котором сервис будет принимать HTTP-запросы клиентов.
+// Config объединяет параметры Raft и адрес HTTP-сервера.
+// Чтобы использовать HTTPAddress, передайте его явно в ServeHTTP.
 type Config struct {
 	raft.Config
 
 	HTTPAddress string
 }
 
-// New создаёт новый экземпляр KVService с заданной конфигурацией cfg,
-// хранилищем storage и каналом уведомления readyChan.
-// cfg содержит параметры Raft-сервера
-// (идентификатор, список узлов, RPC-адрес) и HTTP-адрес для REST API сервиса.
+// New создаёт KVService, записывает его в cfg.Fsm и запускает сервер Raft
+// с параметрами cfg.Config. Перед восстановлением состояния Raft
+// выбирает режим хранения с учётом RequireAtomicStorage.
+// Закрытие readyChan разрешает узлу начать выборы.
 //
-// KVService реализует raft.FSM: зафиксированные записи журнала применяются
-// непосредственно к DataStore через метод Apply.
-// RequireAtomicStorage передаётся Raft до восстановления и запуска CM.
+// Для запуска HTTP-сервера вызовите ServeHTTP с нужным адресом.
 func New(cfg *Config, readyChan <-chan any) *KVService {
 	// Контракт трассировки: SetTrace должен быть вызван
 	// строго до создания первого сервиса. Флаг гарантирует
@@ -181,18 +170,15 @@ func New(cfg *Config, readyChan <-chan any) *KVService {
 	return kvs
 }
 
-// NewKVService создаёт новый экземпляр KVService.
-// RequireAtomicStorage остаётся false для совместимости прежних поставщиков.
+// NewKVService создаёт KVService с TCP-транспортом и запускает сервер Raft.
+// При ошибке создания транспорта процесс завершается. По умолчанию
+// RequireAtomicStorage равен false.
 //
-//   - address - адрес, который будет слушать Raft сервер; используется
-//     для создания TCP-транспорта.
-//   - id — идентификатор данного сервиса в кластере Raft.
-//   - peerIds — идентификаторы остальных узлов Raft в кластере.
-//   - storage — реализация интерфейса raft.LogStorage, используемая сервисом
-//     для долговременного хранения и сохранения своего состояния.
-//   - readyChan — канал уведомления, который должен быть закрыт после того,
-//     как кластер Raft будет готов к работе
-//     (все узлы запущены и соединены друг с другом).
+//   - address задаёт адрес TCP-транспорта Raft.
+//   - id задаёт идентификатор узла, peerIds — идентификаторы соседей.
+//   - storage хранит состояние и журнал Raft.
+//   - readyChan следует закрыть после запуска и соединения узлов,
+//     чтобы разрешить начало выборов.
 func NewKVService(address string, id int, peerIds []int, storage raft.LogStorage, readyChan <-chan any) *KVService {
 	transport, err := transp.NewTCPTransport(address, transp.TCPTimeouts{}, 0)
 	if err != nil {
@@ -209,13 +195,14 @@ func NewKVService(address string, id int, peerIds []int, storage raft.LogStorage
 	)
 }
 
-// Apply реализует raft.FSM. Вызывается Raft'ом для каждой зафиксированной
-// записи журнала. Команда применяется к DataStore, результат сохраняется
-// в полях ResultValue/ResultFound команды и возвращается в future клиента.
-// Байты команды, восстановленные из журнала, строго декодируются; при
-// ошибке каждый узел безусловно записывает строку в стандартный журнал,
-// результатом записи становится ошибка errCorruptCommand, DataStore не
-// меняется и FSM продолжает работу со следующей записи.
+// Apply декодирует команду из записи LogCommand, применяет её к DataStore
+// и возвращает Command с заполненными полями ResultValue и ResultFound.
+// Для записей других типов метод возвращает nil.
+//
+// При ошибке декодирования, в том числе при неизвестном виде команды,
+// Apply записывает индекс, терм и причину ошибки в стандартный журнал.
+// Метод оставляет DataStore без изменений и возвращает ошибку,
+// которую можно проверить с помощью errors.Is(err, errCorruptCommand).
 func (kvs *KVService) Apply(entry *raft.LogEntry) any {
 	// Не-командные записи не доходят до FSM; проверка остаётся защитной.
 	if entry.Type != raft.LogCommand {
@@ -255,8 +242,8 @@ func (kvs *KVService) Snapshot() (raft.FSMSnapshot, error) {
 	return &kvSnapshot{data: data}, nil
 }
 
-// Restore реализует raft.FSM.Restore.
-// Восстанавливает состояние DataStore из снимка.
+// Restore читает снимок целиком из reader и восстанавливает DataStore.
+// Метод закрывает reader при любом исходе.
 func (kvs *KVService) Restore(reader io.ReadCloser) error {
 	defer func() { _ = reader.Close() }()
 	data, err := io.ReadAll(reader)
@@ -278,11 +265,9 @@ func (s *kvSnapshot) Persist(sink raft.SnapshotSink) error {
 
 func (s *kvSnapshot) Release() {}
 
-// ApplyBatch реализует интерфейс raft.BatchingFSM. Вызывается Raft'ом
-// для группового применения зафиксированных записей журнала. Каждая запись
-// применяется к DataStore через Apply, результат (Command с заполненными
-// полями ResultValue/ResultFound) возвращается в срезе ответов для
-// сопоставления с соответствующими future клиентов.
+// ApplyBatch вызывает Apply для каждой записи по порядку и возвращает
+// по одному результату на запись. Ошибка одной команды не прерывает
+// обработку следующих.
 func (kvs *KVService) ApplyBatch(logs []*raft.LogEntry) []any {
 	results := make([]any, 0, len(logs))
 	for _, l := range logs {
@@ -298,17 +283,14 @@ func (kvs *KVService) IsLeader() bool {
 	return kvs.rs.IsLeader()
 }
 
-// ServeHTTP запускает HTTP-сервер, предоставляющий REST API KV-сервиса
-// на указанном TCP-адресе. Метод не блокирует выполнение: слушатель
-// открывается синхронно (поэтому фактический порт известен сразу после
-// возврата — см. GetHTTPListenAddr, в том числе при address == ":0"),
-// а обслуживание запускается в отдельной горутине.
+// ServeHTTP открывает TCP-порт по адресу address и запускает обслуживание
+// HTTP-запросов в отдельной горутине. Фактический адрес сразу доступен
+// через GetHTTPListenAddr, в том числе при address == ":0".
 //
-// Ошибка открытия слушателя возвращается вызывающему; ошибка Serve
-// (кроме штатного http.ErrServerClosed) доставляется через ServeErr()
-// log.Fatal из горутины недопустим.
-//
-// Для корректной остановки сервера вызовите метод Shutdown.
+// При ошибке открытия порта вызов можно повторить. После успешного
+// запуска повторный вызов возвращает ошибку. Ошибки работающего сервера
+// поступают в канал, который возвращает ServeErr. Для остановки вызовите
+// Shutdown.
 func (kvs *KVService) ServeHTTP(address string) error {
 	if kvs.srv != nil {
 		return fmt.Errorf("kvservice %d: ServeHTTP called with existing server", kvs.id)
@@ -345,8 +327,8 @@ func (kvs *KVService) ServeHTTP(address string) error {
 	return nil
 }
 
-// GetHTTPListenAddr возвращает фактический адрес слушателя HTTP-сервера
-// (актуально при address == ":0"). Пустая строка — ServeHTTP не вызывался.
+// GetHTTPListenAddr возвращает адрес, на котором ServeHTTP открыл
+// TCP-порт. До первого успешного запуска возвращает пустую строку.
 func (kvs *KVService) GetHTTPListenAddr() string {
 	if kvs.ln == nil {
 		return ""
@@ -354,20 +336,17 @@ func (kvs *KVService) GetHTTPListenAddr() string {
 	return kvs.ln.Addr().String()
 }
 
-// ServeErr возвращает канал ошибок HTTP-сервера. Канал закрывается
-// после завершения Serve; штатное завершение (http.ErrServerClosed)
-// ошибкой не считается и в канал не отправляется.
+// ServeErr возвращает канал ошибок HTTP-сервера. После завершения Serve
+// канал закрывается. Штатная остановка (http.ErrServerClosed) проходит
+// без отправки ошибки в канал.
 func (kvs *KVService) ServeErr() <-chan error {
 	return kvs.serveErrCh
 }
 
-// Shutdown корректно завершает работу сервиса: останавливает RPC-сервер
-// Raft и основной HTTP-сервер. Метод возвращает управление только после
-// полного завершения процедуры остановки.
-// Идемпотентен — повторные вызовы безопасны и возвращают nil.
-//
-// Примечание: перед вызовом Shutdown необходимо вызвать
-// DisconnectFromRaftPeers для всех узлов кластера.
+// Shutdown останавливает сервер Raft, затем прекращает приём новых
+// HTTP-соединений и ждёт завершения активных запросов до 200 мс.
+// После истечения этого времени обработчики могут продолжать работу.
+// Остановка выполняется один раз. Все вызовы возвращают nil.
 func (kvs *KVService) Shutdown() error {
 	kvs.shutdownOnce.Do(func() {
 		kvs.traceLogf("shutting down Raft server")
@@ -388,11 +367,9 @@ func (kvs *KVService) Shutdown() error {
 	return nil
 }
 
-// ToggleHTTPResponsesEnabled управляет тем, будет ли этот сервис отправлять
-// HTTP-ответы клиентам. В обычном режиме работы эта возможность всегда
-// включена. Для целей тестирования и отладки этот метод можно вызвать
-// со значением false; в этом случае сервис не будет отвечать клиентам
-// по HTTP.
+// ToggleHTTPResponsesEnabled включает или отключает запись JSON через
+// sendHTTPResponse в тестах. При отключении клиент может получить HTTP 200
+// с пустым телом. Вызовы http.Error по-прежнему отправляют ошибки.
 func (kvs *KVService) ToggleHTTPResponsesEnabled(enable bool) {
 	kvs.httpResponsesEnabled.Store(enable)
 }
@@ -422,9 +399,9 @@ func (kvs *KVService) sendHTTPResponse(w http.ResponseWriter, v any) {
 	}
 }
 
-// applyCommand проверяет команду до Apply, кодирует её один раз и
-// передаёт в Raft готовые байты. Ошибка проверки возвращается клиенту
-// ответом 400, и тогда результат false: Apply не вызывается.
+// applyCommand кодирует команду и передаёт её в Raft через Apply.
+// При ошибке кодирования отправляет клиенту HTTP 400 и возвращает
+// (nil, false). Значение true означает, что метод Apply был вызван.
 func (kvs *KVService) applyCommand(w http.ResponseWriter, cmd *Command) (raft.ApplyFuture, bool) {
 	data, err := EncodeCommand(*cmd)
 	if err != nil {
@@ -696,7 +673,8 @@ func (kvs *KVService) handlePut(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-// traceLogf выводит отладочное сообщение, если _traceKV > 0.
+// traceLogf выводит отладочное сообщение с префиксом [kv <id>]
+// в _traceLogger, если _traceKV > 0.
 func (kvs *KVService) traceLogf(format string, args ...any) {
 	if _traceKV > 0 {
 		format = fmt.Sprintf("[kv %d] ", kvs.id) + format

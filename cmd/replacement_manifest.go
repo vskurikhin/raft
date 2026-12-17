@@ -19,8 +19,10 @@ import (
 
 const replacementUnknownRevision = "unknown"
 
-// Инвентарь поступает отдельно от копии; его утверждения проверяет оператор.
-// ConfigAddress может отличаться от RPCAddress у начального состава.
+// replacementMember описывает узел в инвентарном файле JSON.
+// ConfigAddress — адрес из конфигурации кластера, RPCAddress — адрес
+// для RPC. У исходных узлов они могут различаться, у нового узла должны
+// совпадать. Directory содержит абсолютный путь к данным на машине Host.
 //
 //nolint:tagliatelle // Файл инвентаря сохраняет точные имена полей Go.
 type replacementMember struct {
@@ -31,6 +33,13 @@ type replacementMember struct {
 	Directory     string `json:"Directory"`
 }
 
+// replacementInventory содержит сведения оператора для проверки замены узла.
+// Файл JSON поступает отдельно от копии данных. ManifestSHA256 связывает
+// его с манифестом, Members описывает зафиксированный состав кластера,
+// UsedIDs перечисляет ранее использованные идентификаторы, а RetiredID
+// указывает на выбывающий узел. Оператор подтверждает остановку источника,
+// проверку кворума и исключительное использование каталогов.
+//
 //nolint:tagliatelle // Файл инвентаря сохраняет точные имена полей Go.
 type replacementInventory struct {
 	ManifestSHA256 string              `json:"ManifestSHA256"`

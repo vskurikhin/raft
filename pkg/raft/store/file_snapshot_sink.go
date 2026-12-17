@@ -11,8 +11,9 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// FileSnapshotSink пишет во временный каталог. Порядок блокировок:
-// mutex приёмника, затем mutex хранилища; обратного порядка нет.
+// FileSnapshotSink записывает снимок во временный каталог.
+// При публикации Close захватывает сначала мьютекс приёмника,
+// затем мьютекс хранилища.
 type FileSnapshotSink struct {
 	mu        sync.Mutex
 	store     *FileSnapshot
@@ -45,8 +46,11 @@ func (s *FileSnapshotSink) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// Close закрепляет файлы, их имена, затем имя опубликованного каталога.
-// Управляемый режим сохраняет все прежние снимки до явной очистки.
+// Close синхронизирует с диском файлы снимка и временный каталог,
+// затем публикует снимок, переименовывая каталог. Если синхронизация
+// родительского каталога или очистка завершится ошибкой, снимок уже
+// может быть виден в List и Open.
+// В управляемом режиме прежние снимки сохраняются до вызова ReapSnapshots.
 func (s *FileSnapshotSink) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -130,8 +134,9 @@ func (s *FileSnapshotSink) writeMeta() error {
 	return errors.Join(err, s.ops.closeFile(fh))
 }
 
-// Cancel удаляет только собственный неопубликованный каталог.
-// После неуспешного Close выполняется очистка с сохранением первой ошибки.
+// Cancel удаляет временный каталог снимка. Если Close завершился ошибкой
+// до переименования каталога, Cancel возвращает её вместе с ошибками очистки.
+// После переименования Cancel возвращает результат Close и не удаляет снимок.
 func (s *FileSnapshotSink) Cancel() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

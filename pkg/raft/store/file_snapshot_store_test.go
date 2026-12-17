@@ -93,8 +93,8 @@ func TestFileSnapshot_RoundTrip(t *testing.T) {
 	}
 }
 
-// TestFileSnapshot_SurvivesRestart проверяет, что новый экземпляр стора
-// на той же директории видит ранее записанные снимки.
+// TestFileSnapshot_SurvivesRestart проверяет, что новый экземпляр хранилища
+// в том же каталоге видит ранее записанные снимки.
 func TestFileSnapshot_SurvivesRestart(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -131,8 +131,8 @@ func TestFileSnapshot_SurvivesRestart(t *testing.T) {
 	}
 }
 
-// TestFileSnapshot_Cancel проверяет, что Cancel удаляет временную
-// директорию и не затрагивает ранее созданные снимки.
+// TestFileSnapshot_Cancel проверяет, что Cancel удаляет временный
+// каталог и не затрагивает ранее созданные снимки.
 func TestFileSnapshot_Cancel(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -197,7 +197,7 @@ func TestFileSnapshot_InvisibleBeforeClose(t *testing.T) {
 }
 
 // TestFileSnapshot_DetectsCorruption проверяет, что порча state.bin
-// детектируется CRC32 при Open.
+// обнаруживается контрольной суммой CRC-32 при Open.
 func TestFileSnapshot_DetectsCorruption(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -254,7 +254,7 @@ func TestFileSnapshot_Retain(t *testing.T) {
 	}
 }
 
-// TestFileSnapshot_InvalidRetain проверяет валидацию retain в конструкторе.
+// TestFileSnapshot_InvalidRetain проверяет, что конструктор отклоняет retain меньше одного.
 func TestFileSnapshot_InvalidRetain(t *testing.T) {
 	if _, err := NewFileSnapshot(t.TempDir(), 0); err == nil {
 		t.Fatal("NewFileSnapshot with retain=0: want error, got nil")
@@ -265,7 +265,7 @@ func TestFileSnapshot_InvalidRetain(t *testing.T) {
 }
 
 // TestFileSnapshot_ListSortedByMeta проверяет сортировку List
-// по (Term, Index) в порядке убывания, а не по имени директории.
+// по (Term, Index) в порядке убывания, а не по имени каталога.
 func TestFileSnapshot_ListSortedByMeta(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -296,10 +296,9 @@ func TestFileSnapshot_ListSortedByMeta(t *testing.T) {
 	}
 }
 
-// TestFileSnapshot_CreateNameCollision — детерминированный тест коллизии
-// имени временной директории (ревью MEDIUM-1): существующая <name>.tmp
-// заставляет Create завершиться ошибкой os.IsExist вместо молчаливого
-// переиспользования каталога.
+// TestFileSnapshot_CreateNameCollision проверяет ошибку createAt,
+// когда временный каталог уже существует. В этом случае errors.Is
+// должен распознать fs.ErrExist.
 func TestFileSnapshot_CreateNameCollision(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 

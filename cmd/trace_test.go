@@ -28,9 +28,8 @@ const traceSubprocessShutdown = 10 * time.Second
 // traceSubprocessPoll — интервал опроса готовности HTTP-порта.
 const traceSubprocessPoll = 20 * time.Millisecond
 
-// traceStderr — потокобезопасный приёмник потока ошибок дочернего
-// процесса: os/exec пишет из отдельной горутины, тест читает при
-// диагностике.
+// traceStderr позволяет тесту читать сообщения об ошибках дочернего
+// процесса, пока os/exec записывает их из другой горутины.
 type traceStderr struct {
 	mu sync.Mutex
 	b  bytes.Buffer
@@ -50,8 +49,9 @@ func (s *traceStderr) String() string {
 	return s.b.String()
 }
 
-// TestTraceSigtermShutdownLegacyHelper проверяет общий жизненный цикл в
-// legacy-профиле: HTTP, SIGTERM, код возврата 0 и конечную строку CM.Stop.
+// TestTraceSigtermShutdownLegacyHelper запускает узел без требования
+// атомарного хранения, дожидается ответа HTTP и отправляет SIGTERM.
+// Проверяет код выхода 0 и наличие CM.Stop в последней строке трассировки.
 func TestTraceSigtermShutdownLegacyHelper(t *testing.T) {
 	binary, err := os.Executable()
 	if err != nil {
@@ -140,8 +140,8 @@ func checkTraceSigtermShutdown(t *testing.T, binary string, legacy bool) {
 	}
 }
 
-// freeTCPAddr возвращает свободный адрес 127.0.0.1: случайный порт,
-// слушатель немедленно закрывается.
+// freeTCPAddr возвращает адрес 127.0.0.1 с портом, выделенным системой.
+// Перед возвратом порт освобождается.
 func freeTCPAddr(t *testing.T) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

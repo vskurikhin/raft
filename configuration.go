@@ -25,7 +25,8 @@ type configurationChangeRequest struct {
 	serverAddress ServerAddress
 }
 
-// configurations — пара committed+latest с индексами.
+// configurations хранит последнюю зафиксированную и последнюю известную
+// конфигурации кластера с индексами соответствующих записей журнала.
 type configurations struct {
 	committed      Configuration
 	committedIndex int
@@ -54,7 +55,8 @@ func DecodeConfiguration(data []byte) (Configuration, error) {
 	return c, nil
 }
 
-// checkConfiguration проверяет конфигурацию на корректность.
+// checkConfiguration проверяет наличие голосующих узлов, уникальность
+// идентификаторов и адресов. Пустые адреса недопустимы.
 func checkConfiguration(cfg Configuration) error {
 	if len(cfg.ConfigServers) == 0 {
 		return errors.New("raft: configuration has no servers")
@@ -160,7 +162,7 @@ func nextConfiguration(current Configuration, _ int, req configurationChangeRequ
 	return result, nil
 }
 
-// voterIDs возвращает список ID голосующих из конфигурации.
+// voterIDs возвращает идентификаторы голосующих узлов конфигурации.
 func voterIDs(cfg Configuration) []int {
 	var ids []int
 	for _, s := range cfg.ConfigServers {

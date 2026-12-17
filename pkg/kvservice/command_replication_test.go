@@ -13,14 +13,15 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/store"
 )
 
-// TestStage4BytesOutliveFutureAcrossStepDown — преемник D
-// TestCommandDataOutlivesFutureAcrossStepDown (матрица «Смена лидера/отказ»):
-// живой кластер из трёх узлов. Команда фиксируется лидером L и ведомым F1,
-// пока F2 отрезан; ответ HTTP получен, future завершён. После сборки мусора L
-// изолируется; F1 становится лидером и передаёт F2 запись, восстановленную из
-// журнала; неподтверждённая запись изолированного L при шаге вниз
-// переписывается. Байты записи на диске всех узлов остаются побайтово равны
-// единственному кодированию команды.
+// TestStage4BytesOutliveFutureAcrossStepDown проверяет сохранность байтов
+// зафиксированной команды после ответа по HTTP, сборки мусора и смены лидера.
+// Тест сверяет данные записи в журналах всех трёх узлов с результатом
+// EncodeCommand. Журналы хранятся в памяти (MapStorage).
+//
+// Новый лидер передаёт команду ранее изолированному ведомому. Попытка
+// записать другую команду на прежнем лидере завершается с ErrLeadershipLost
+// или ErrNotLeader. После восстановления связи ключ этой команды должен
+// отсутствовать в журнале и хранилище данных прежнего лидера.
 func TestStage4BytesOutliveFutureAcrossStepDown(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	const (
@@ -102,8 +103,8 @@ func logHasKey(ms *store.MapStorage, key string) bool {
 	return false
 }
 
-// logHasCommandBytes сообщает, что журнал узла содержит запись LogCommand,
-// побайтово равную want.
+// logHasCommandBytes проверяет, есть ли в журнале запись LogCommand,
+// у которой поле Data побайтово совпадает с want.
 func logHasCommandBytes(ms *store.MapStorage, want []byte) bool {
 	entries, err := ms.LoadLog()
 	if err != nil {

@@ -35,7 +35,7 @@ func newSingleNodeKVService(t *testing.T) *KVService {
 }
 
 // newThreeNodeKVCluster создаёт три KVService, соединённых друг с другом,
-// и возвращает узлы с их хранилищами.
+// и возвращает узлы, их хранилища, канал уведомления и функцию очистки.
 func newThreeNodeKVCluster(t *testing.T) ([]*KVService, []*store.MapStorage, chan any, func()) {
 	t.Helper()
 	n := 3
@@ -115,7 +115,8 @@ func waitForKVLeader(t *testing.T, nodes []*KVService) int {
 	return -1
 }
 
-// waitFor опрашивает cond до успеха или истечения бюджета.
+// waitFor повторяет проверку, пока cond не вернёт true.
+// Если через 15 секунд условие всё ещё не выполнено, тест завершается с ошибкой.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
@@ -180,7 +181,8 @@ func postJSON(t *testing.T, handler http.HandlerFunc, path string, req, resp any
 	}
 }
 
-// putOK выполняет PUT через обработчик узла и требует успешного ответа.
+// putOK вызывает handlePut с запросом POST /put/ и возвращает ответ.
+// Для успеха требуются код HTTP 200 и статус api.StatusOK в теле ответа.
 func putOK(t *testing.T, kvs *KVService, key, value string) api.PutResponse {
 	t.Helper()
 	var resp api.PutResponse

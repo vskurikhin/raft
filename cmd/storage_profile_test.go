@@ -31,7 +31,8 @@ func legacyProcessEnv() []string {
 	return append(env, legacyProcessMarker+"=1")
 }
 
-// Проверка выполняется до запуска узла; разбор CLI и trace init уже завершены.
+// runLegacyProcess проверяет каталог данных и локальные адреса HTTP и RPC,
+// затем запускает тестовый узел без требования атомарного хранения.
 func runLegacyProcess() {
 	required := map[string]string{"data-dir": "", "http-addr": "", "rpc-addr": ""}
 	for i, arg := range os.Args[1:] {
@@ -60,7 +61,9 @@ func runLegacyProcess() {
 	mainUsing(func() error { return runUsing(legacyStarter) })
 }
 
-// Единственная горутина владеет Wait; cleanup всегда дожидается её завершения.
+// waitForProcess вызывает Wait в отдельной горутине и возвращает
+// канал результата. При завершении теста останавливает ещё работающий
+// процесс и дожидается возврата из Wait.
 func waitForProcess(t *testing.T, proc *exec.Cmd) <-chan error {
 	t.Helper()
 	done := make(chan error, 1)
