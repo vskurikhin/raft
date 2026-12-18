@@ -50,8 +50,11 @@ func crashDuring(fn func()) (crashed bool) {
 	return false
 }
 
-// M18 проверяется на уровне хранилища: активная ссылка задаётся тестом,
-// связывающей операции журнала здесь ещё нет.
+// TestFileSnapshotModelPublicationCrashes моделирует сбои при публикации
+// снимка. Прежний снимок должен оставаться доступным. Если новый снимок
+// виден, он должен читаться целиком. После синхронизации родительского
+// каталога новый снимок должен быть виден. Все доступные после первого
+// сбоя снимки должны оставаться доступными и после второго.
 func TestFileSnapshotModelPublicationCrashes(t *testing.T) {
 	trace := newSnapshotMedium()
 	s := mediumStore(t, trace, 1)
@@ -103,7 +106,10 @@ func TestFileSnapshotModelPublicationCrashes(t *testing.T) {
 	}
 }
 
-// M19: подготовленные объекты не вытесняют выбранный активный ID.
+// TestFileSnapshotModelPreparedRetention проверяет, что активный снимок
+// остаётся доступным после публикации более новых снимков, сбоя, очистки
+// и повторного сбоя. После ReapSnapshots число снимков в List должно
+// соответствовать заданному пределу в один или два снимка.
 func TestFileSnapshotModelPreparedRetention(t *testing.T) {
 	for _, retain := range []int{1, 2} {
 		t.Run(fmt.Sprint(retain), func(t *testing.T) {

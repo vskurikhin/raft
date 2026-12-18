@@ -7,8 +7,9 @@ import (
 	"path/filepath"
 )
 
-// WAL и снимки используют одни inode и записи каталогов. Адаптер добавляет
-// к модели снимков только операции файлов журнала, включая замену имени.
+// transitionFile добавляет к snapshotHandle методы ReadAt и WriteAt
+// для работы с журналом. Журнал и снимки хранятся в разных файлах
+// одной модели файловой системы.
 type transitionFile struct{ *snapshotHandle }
 
 func (f *transitionFile) WriteAt(p []byte, off int64) (int, error) {
@@ -110,8 +111,10 @@ func transitionRead(m *snapshotMedium) readSeam {
 	}
 }
 
-// Исходы незакреплённых имён WAL и снимков выбираются независимо;
-// Sync каталога никогда не закрепляет данные файлов.
+// transitionCrash моделирует сбой. Параметр walName определяет, сохранится
+// ли несинхронизированное переименование журнала, а snapshotNames —
+// переименования и удаления снимков. Синхронизация каталога сохраняет
+// имена, а синхронизация самого файла — его содержимое.
 func transitionCrash(m *snapshotMedium, snapshotNames, walName bool) {
 	for _, r := range m.renames {
 		persist := snapshotNames

@@ -55,7 +55,9 @@ func defaultSnapshotFileOps() snapshotFileOps {
 	}
 }
 
-// snapshotWriter делает видимыми фактические записи буфера и кодека.
+// snapshotWriter записывает данные в snapshotFile через подменяемую
+// функцию. Если она вернула число байт, отличное от запрошенного,
+// и не сообщила об ошибке, Write возвращает io.ErrShortWrite.
 type snapshotWriter struct {
 	file  snapshotFile
 	write func(snapshotFile, []byte) (int, error)

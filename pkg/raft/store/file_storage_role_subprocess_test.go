@@ -12,17 +12,15 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// _stage3LogSHA — SHA-256 реальных байтов журнала предыдущего этапа
-// (testdata/stage3/node-1/log.dat) и скалярного файла того же набора. Хеши
-// фиксируют приспособление для сверки в отчётах о совместимости ролей.
+// _stage3LogSHA и _stage3CurrentSHA — контрольные суммы SHA-256 файлов
+// log.dat и currentTerm.dat соответственно из каталога testdata/stage3/node-1.
 const (
 	_stage3LogSHA     = "cfc868b849a9f2c9d1d20eeed696f1fa6fb258372dcc806fb52dfceef3188bc1"
 	_stage3CurrentSHA = "f4779b4450a12749c45b1e6f6b78b3de515966bc0165eb0057e16c6f50b30da2"
 )
 
-// TestStage3FixtureSHA проверяет, что реальные байты предыдущего этапа не
-// изменились: хеши зафиксированы, синтетическое пересоставление приспособления
-// не заменяет подлинные байты.
+// TestStage3FixtureSHA сверяет контрольные суммы SHA-256 обоих тестовых
+// файлов с эталонными значениями.
 func TestStage3FixtureSHA(t *testing.T) {
 	files := map[string]string{
 		"log.dat":         _stage3LogSHA,
@@ -40,13 +38,10 @@ func TestStage3FixtureSHA(t *testing.T) {
 	}
 }
 
-// TestRoleVersionMismatchSubprocess подтверждает фактическим выводом
-// дочернего процесса разделение версий по ролям файлов: пакетный журнал
-// версии 3, помещённый в скалярную роль, отвергается скалярным читателем
-// («unsupported frame version 3»), а реальные байты журнала предыдущего
-// этапа отвергаются загрузчиком журнала («unsupported log version 1»).
-// Каждый случай выполняется в отдельном временном каталоге: рабочие данные и
-// прошлые результаты не затрагиваются.
+// TestRoleVersionMismatchSubprocess проверяет сообщения об ошибках
+// NewFileStorage в дочернем процессе. Журнал версии 3 в currentTerm.dat
+// вызывает ошибку «unsupported frame version 3», а кадр версии 1
+// в log.dat — «unsupported log version 1».
 func TestRoleVersionMismatchSubprocess(t *testing.T) {
 	if os.Getenv("STORE_ROLE_HELPER") == "1" {
 		NewFileStorage(os.Getenv("STORE_ROLE_DIR"))
@@ -82,9 +77,9 @@ func TestRoleVersionMismatchSubprocess(t *testing.T) {
 	})
 }
 
-// runStoreRoleHelper запускает публичный конструктор хранилища в дочернем
-// процессе и возвращает объединённый вывод: log.Fatalf не перехватывается в
-// том же процессе, а сообщение обязано быть фактическим.
+// runStoreRoleHelper запускает NewFileStorage в дочернем процессе,
+// ожидает завершения с ошибкой и объединяет стандартный вывод
+// с сообщениями из потока ошибок.
 func runStoreRoleHelper(t *testing.T, dir string) string {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestRoleVersionMismatchSubprocess$")

@@ -15,8 +15,14 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// InspectRecoverySource строго читает существующий v4 набор без нормализации.
-// Вызывающий обязан исключить других писателей на всё время проверки.
+// InspectRecoverySource читает из dir данные для восстановления, не изменяя
+// файлы. На время проверки вызывающий должен исключить запись в хранилище.
+//
+// Требуется полный журнал версии 4 без оборванного последнего пакета.
+// Функция проверяет конфигурации в журнале и, если выбран снимок,
+// его содержимое и соответствие метаданных состоянию из журнала.
+// При повторном чтении она сверяет состояние, записи журнала
+// и контрольные суммы SHA-256 файлов.
 func InspectRecoverySource(dir string) (contract.RecoverySet, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
@@ -126,14 +132,21 @@ func recoveryHash(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// ReadRecoverySet доступен только после полной остановки владельца хранилища.
-// Метод не вызывает LoadState и не выполняет запись или Sync источника.
+// ReadRecoverySet возвращает результат InspectRecoverySource для каталога
+// хранилища. Вызывайте метод только после полной остановки владельца
+// хранилища. Метод не изменяет и не синхронизирует файлы.
 func (fs *FileStorage) ReadRecoverySet() (contract.RecoverySet, error) {
 	return InspectRecoverySource(fs.dir)
 }
 
-// PublishRecoveryManifest сохраняет отдельное свидетельство рядом с источником.
-// Существующий файл не перезаписывается; успех следует после Sync родителя.
+// PublishRecoveryManifest записывает data в новый файл рядом с каталогом
+// данных. К абсолютному пути каталога добавляются «.recovery-»,
+// шестнадцатеричная запись SHA-256 от requestID и расширение «.json».
+//
+// Метод возвращает путь после записи, синхронизации и закрытия файла,
+// а также синхронизации родительского каталога. Если после создания файла
+// произошла ошибка, он может остаться неполным. Повторный вызов с тем же
+// requestID не перезапишет существующий файл.
 func (fs *FileStorage) PublishRecoveryManifest(requestID string, data []byte) (string, error) {
 	dir, err := filepath.Abs(fs.dir)
 	if err != nil {

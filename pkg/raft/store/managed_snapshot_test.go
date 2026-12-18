@@ -265,7 +265,9 @@ func TestManagedSnapshotEnableBeforeCreate(t *testing.T) {
 	}
 }
 
-// Подмены работают поверх настоящих временных файлов, без общего setter.
+// TestFileSnapshotOperationErrors поочерёдно имитирует сбои файловых
+// операций во временном каталоге. Последующие вызовы Close и Cancel должны
+// возвращать первую ошибку, а прежний снимок должен оставаться доступным.
 func TestFileSnapshotOperationErrors(t *testing.T) {
 	for _, phase := range []string{"write", "short-write", "sync-state", "close-state", "create-meta", "write-meta", "sync-meta", "close-meta", "sync-tmp", "rename", "sync-parent", "remove", "cancel-sync"} {
 		t.Run(phase, func(t *testing.T) {

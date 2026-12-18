@@ -9,8 +9,9 @@ import (
 	"github.com/vskurikhin/raft"
 )
 
-// TestInmemSnapshot_CreateAndList проверяет создание снимка и получение
-// списка. Create должен перезаписывать предыдущий снимок.
+// TestInmemSnapshot_CreateAndList проверяет, что после Close каждого
+// из двух приёмников List возвращает метаданные только последнего
+// опубликованного снимка.
 func TestInmemSnapshot_CreateAndList(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -112,7 +113,8 @@ func TestInmemSnapshot_Open(t *testing.T) {
 	}
 }
 
-// TestInmemSnapshot_ListEmpty проверяет, что пустой store возвращает nil.
+// TestInmemSnapshot_ListEmpty проверяет, что до публикации первого снимка
+// List возвращает список нулевой длины.
 func TestInmemSnapshot_ListEmpty(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -302,8 +304,8 @@ func TestInmemStore_CancelKeepsPrevious(t *testing.T) {
 	}
 }
 
-// TestInmemStore_CloseIdempotent проверяет, что повторный Close не падает
-// и не создаёт дубликатов в List.
+// TestInmemStore_CloseIdempotent проверяет, что повторный Close возвращает
+// nil и в списке снимков остаётся одна запись.
 func TestInmemStore_CloseIdempotent(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 

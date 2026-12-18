@@ -16,9 +16,13 @@ type memorySnapshot struct {
 	data []byte
 }
 
-// InmemSnapshot — тестовое хранилище; не переживает рестарт процесса.
-// В обычном режиме хранит последний снимок, в управляемом — все
-// опубликованные объекты до явной очистки с retain=1.
+// InmemSnapshot хранит снимки в памяти. При перезапуске процесса они теряются.
+// В обычном режиме только приёмник из последнего вызова Create может
+// опубликовать снимок. До вызова Close прежний снимок остаётся доступным.
+// При отмене записи через Cancel прежний снимок сохраняется.
+//
+// В управляемом режиме приёмники независимы, а опубликованные снимки
+// хранятся до явной очистки методом ReapSnapshots.
 type InmemSnapshot struct {
 	mu        sync.Mutex
 	managed   bool
@@ -33,7 +37,9 @@ func NewInmemSnapshot() *InmemSnapshot {
 	return &InmemSnapshot{pending: make(map[string]*InmemSnapshotSink), published: make(map[string]memorySnapshot)}
 }
 
-// EnableManagedRetention вызывается до первого Create и необратим.
+// EnableManagedRetention включает управляемое хранение снимков.
+// Включить его можно только до первого Create. Повторный вызов после
+// включения возвращает nil. Отключить этот режим нельзя.
 func (s *InmemSnapshot) EnableManagedRetention() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -101,7 +107,10 @@ func (s *InmemSnapshot) Open(id string) (*contract.SnapshotMeta, io.ReadCloser, 
 	return cloneMeta(&snapshot.meta), io.NopCloser(bytes.NewReader(bytes.Clone(snapshot.data))), nil
 }
 
-// ReapSnapshots сохраняет активный объект, а без ссылки — самый новый.
+// ReapSnapshots в управляемом режиме удаляет все опубликованные снимки,
+// кроме указанного в activeID. При пустом activeID остаётся новейший снимок
+// по терму, затем по индексу и идентификатору. Если режим не включён
+// или указанный снимок отсутствует, метод возвращает ошибку.
 func (s *InmemSnapshot) ReapSnapshots(activeID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

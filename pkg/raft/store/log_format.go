@@ -67,10 +67,10 @@ const (
 	// logBatchHeaderSize — размер заголовка пакета.
 	logBatchHeaderSize = 32
 
-	// logEntryHeaderSize — служебная часть одной записи без Data.
+	// logEntryHeaderSize — размер служебных полей записи без Data.
 	logEntryHeaderSize = 32
 
-	// logFooterSize — завершающая часть пакета: CRC и маркер.
+	// logFooterSize — размер завершающего блока пакета с CRC и маркером конца.
 	logFooterSize = 12
 
 	// logFileVersion — версия формата журнала.
@@ -79,19 +79,21 @@ const (
 	// logDataVersion — версия представления Data внутри записи.
 	logDataVersion byte = 1
 
-	// logDataHeaderSize — версия и тег перед payload Data.
+	// logDataHeaderSize — размер заголовка Data в байтах. Первый байт
+	// задаёт версию, второй — тег.
 	logDataHeaderSize = 2
 )
 
 // Теги Data версии 1. Теги 0 и 4 зарезервированы и не поддерживаются.
 const (
-	// logDataTagNilBytes — nil []byte.
+	// logDataTagNilBytes обозначает срез со значением nil.
 	logDataTagNilBytes byte = 1
 
-	// logDataTagBytes — не-nil []byte.
+	// logDataTagBytes обозначает срез, отличный от nil. Для LogCommand
+	// этот тег допустим только при нулевой длине среза.
 	logDataTagBytes byte = 2
 
-	// logDataTagCommand — непустые байты команды записи LogCommand.
+	// logDataTagCommand обозначает непустые данные команды LogCommand.
 	logDataTagCommand byte = 3
 )
 
@@ -112,33 +114,28 @@ var (
 	// тип записи и недекодируемая Data.
 	errLogCorrupt = errors.New("log corruption")
 
-	// errLogIncomplete — ошибка, сигнализирующая об обрыве пакета:
-	// объём данных в файле меньше, чем заявлено в заголовке пакета.
-	// Допустима только для последнего пакета при условии, что до него
-	// был успешно прочитан минимум один целый базовый пакет.
-	// Позволяет отличать частичный хвост от повреждённых/неполных основных пакетов.
+	// errLogIncomplete означает, что пакет оборвался в заголовке, теле
+	// или завершающем блоке. В конце файла такой обрыв допустим,
+	// если перед ним есть хотя бы один полный пакет.
 	errLogIncomplete = errors.New("incomplete log batch")
 )
 
-// logPacketClass — классификация разбора одного пакета.
+// logPacketClass обозначает результат разбора одного пакета.
 type logPacketClass int
 
 const (
 	// logPacketComplete — пакет разобран и проверен целиком.
 	logPacketComplete logPacketClass = iota
 
-	// logPacketIncompleteTail — пакет оборван; годный префикс кончается на
-	// его начале.
+	// logPacketIncompleteTail обозначает обрыв пакета в конце файла.
 	logPacketIncompleteTail
 
-	// logPacketCorrupt — полный, но неверный пакет либо недопустимое
-	// сочетание полей.
+	// logPacketCorrupt обозначает нарушение формата пакета.
 	logPacketCorrupt
 )
 
-// logEntryRaw — запись после структурной проверки пакета: числовые поля
-// разобраны, Data оставлена в закодированном виде. data ссылается на
-// исходный буфер файла и годна только в пределах его времени жизни.
+// logEntryRaw хранит разобранные служебные поля записи. Срез data
+// ссылается на закодированные байты Data в исходном буфере файла.
 type logEntryRaw struct {
 	index int
 	term  int
@@ -174,8 +171,8 @@ func encodeLogFileHeader() [logFileHeaderSize]byte {
 	return header
 }
 
-// encodeLogBatch собирает один полный пакет: заголовок, тело записей и
-// footer. Валидация записей выполняется до выделения и кодирования Data.
+// encodeLogBatch проверяет записи до кодирования Data и собирает пакет
+// из заголовка, тела с записями и завершающего блока.
 func encodeLogBatch(entries []contract.LogEntry) ([]byte, error) {
 	encoded, err := encodeLogEntries(entries)
 	if err != nil {
@@ -184,8 +181,8 @@ func encodeLogBatch(entries []contract.LogEntry) ([]byte, error) {
 	return encodeLogBatchEncoded(encoded), nil
 }
 
-// encodeLogFile собирает новый файл журнала: заголовок и один пакет. Пустой
-// набор записей даёт валидный пустой журнал из заголовка и пустого пакета.
+// encodeLogFile собирает файл журнала из заголовка и одного пакета.
+// Если записей нет, за заголовком следует пустой пакет.
 func encodeLogFile(entries []contract.LogEntry) ([]byte, error) {
 	encoded, err := encodeLogEntries(entries)
 	if err != nil {
@@ -194,9 +191,8 @@ func encodeLogFile(entries []contract.LogEntry) ([]byte, error) {
 	return encodeLogFileEncoded(encoded), nil
 }
 
-// encodedLogEntry — запись журнала с уже закодированной Data. Кэш
-// реализаций хранит такое представление и переиспользует его при
-// пересборке пакета без повторного кодирования Data.
+// encodedLogEntry хранит запись журнала с закодированным полем Data.
+// При повторной сборке пакета хранилище использует готовые байты из кэша.
 type encodedLogEntry struct {
 	index int
 	term  int
@@ -204,8 +200,8 @@ type encodedLogEntry struct {
 	data  []byte
 }
 
-// encodeLogEntries проверяет записи и кодирует Data каждой из них с учётом
-// типа записи. Валидация выполняется до выделения и кодирования.
+// encodeLogEntries сначала проверяет все записи, затем выделяет память
+// для результата и кодирует поле Data с учётом типа каждой записи.
 func encodeLogEntries(entries []contract.LogEntry) ([]encodedLogEntry, error) {
 	if err := checkLogEntries(entries); err != nil {
 		return nil, err
@@ -264,8 +260,8 @@ func encodeLogBatchHeader(bodyLength, entryCount uint64) [logBatchHeaderSize]byt
 	return header
 }
 
-// encodeLogBodyEncoded собирает тело пакета из записей с готовой Data:
-// для каждой записи служебные поля и уже закодированная Data.
+// encodeLogBodyEncoded собирает тело пакета. Для каждой записи за 32 байтами
+// служебных полей следуют закодированные байты Data.
 func encodeLogBodyEncoded(entries []encodedLogEntry) []byte {
 	size := 0
 	for i := range entries {
@@ -286,8 +282,8 @@ func encodeLogBodyEncoded(entries []encodedLogEntry) []byte {
 	return body
 }
 
-// encodeLogFooter собирает footer пакета: CRC всего заголовка пакета и тела,
-// затем маркер конца.
+// encodeLogFooter собирает завершающий блок пакета. Первые 4 байта
+// содержат CRC-32C всего заголовка и тела, следующие 8 — маркер конца.
 func encodeLogFooter(header, body []byte) [logFooterSize]byte {
 	var footer [logFooterSize]byte
 	sum := crc32.Checksum(header, _crc32c)
@@ -297,10 +293,10 @@ func encodeLogFooter(header, body []byte) [logFooterSize]byte {
 	return footer
 }
 
-// encodeLogData кодирует одну Data канонически по типу записи: nil — тег 1;
-// непустые байты LogCommand — тег 3; остальные не-nil байты (в том числе
-// пустые и байты не-команд) — тег 2. Отдельного кодирования полей и
-// обёрток нет: запись хранит уже готовые байты.
+// encodeLogData выбирает тег поля Data по значению и типу записи.
+// Для nil используется тег 1, для непустой команды LogCommand — тег 3.
+// Остальные срезы, включая пустой срез, отличный от nil, получают тег 2.
+// За версией и тегом следуют исходные байты без дополнительного кодирования.
 func encodeLogData(typ contract.LogType, data []byte) []byte {
 	switch {
 	case data == nil:
@@ -312,7 +308,7 @@ func encodeLogData(typ contract.LogType, data []byte) []byte {
 	}
 }
 
-// logDataFrame собирает Data из версии, тега и копии payload.
+// logDataFrame записывает в новый срез версию Data, тег и копию данных.
 func logDataFrame(tag byte, payload []byte) []byte {
 	data := make([]byte, logDataHeaderSize+len(payload))
 	data[0] = logDataVersion
@@ -321,11 +317,14 @@ func logDataFrame(tag byte, payload []byte) []byte {
 	return data
 }
 
-// decodeLogData декодирует одну Data с учётом типа записи. Теги 1 и 2
-// возвращают собственную копию: тег 1 — nil срез, тег 2 — не-nil копию
-// payload. Неизвестная версия, зарезервированные теги 0 и 4, лишние байты
-// у тега 1, пустой тег 3, тег 3 вне LogCommand и неканонический непустой
-// тег 2 у LogCommand — повреждение.
+// decodeLogData восстанавливает поле Data версии 1. Тег 1 без последующих
+// байтов означает nil. Для тегов 2 и 3 функция копирует данные в отдельный
+// срез, который даже при нулевой длине отличен от nil. В записи LogCommand
+// тег 2 допустим только для пустого среза. Тег 3 допустим только для
+// непустой команды LogCommand.
+//
+// При неполном заголовке, неизвестной версии, другом теге (включая 0 и 4)
+// или нарушении этих правил функция возвращает ошибку errLogCorrupt.
 func decodeLogData(typ contract.LogType, data []byte) ([]byte, error) {
 	if len(data) < logDataHeaderSize {
 		return nil, fmt.Errorf("decode log Data: %w: Data is %d bytes, shorter than the %d-byte header",
@@ -360,7 +359,8 @@ func decodeLogData(typ contract.LogType, data []byte) ([]byte, error) {
 	}
 }
 
-// cloneBytes возвращает не-nil копию: пустой срез остаётся пустым, а не nil.
+// cloneBytes копирует данные в новый срез. При нулевой длине результат
+// остаётся пустым срезом, отличным от nil.
 func cloneBytes(payload []byte) []byte {
 	out := make([]byte, len(payload))
 	copy(out, payload)
@@ -389,13 +389,15 @@ func checkLogEntries(entries []contract.LogEntry) error {
 	return nil
 }
 
-// scanLogFile структурно разбирает всё содержимое файла журнала, не
-// декодируя Data: проверяются заголовок файла, заголовки и footer
-// пакетов, контрольные суммы, длины, число записей, тип, зарезервированные
-// поля, непрерывность индексов и полнота пакета. Ошибка возвращается при
-// повреждении; неполный последний пакет после целой базы отбрасывается
-// целиком и отмечается в результате. Неполный первый пакет и файл без
-// пакета — повреждение.
+// scanLogFile проверяет структуру журнала версии 3 без декодирования Data.
+// Проверяются заголовок файла, заголовки и завершающие блоки пакетов,
+// контрольные суммы, длины, число записей, служебные поля и непрерывность
+// индексов. Первый пакет обязателен, и только он может быть пустым.
+//
+// После хотя бы одного полного пакета функция допускает обрыв последнего.
+// Она отбрасывает оборванный пакет целиком, устанавливает tail и записывает
+// смещение начала пакета в validEnd. При нарушении формата функция
+// возвращает ошибку errLogCorrupt.
 func scanLogFile(data []byte) (logFileScan, error) {
 	if len(data) < logFileHeaderSize {
 		return logFileScan{}, fmt.Errorf("%w: file header is shorter than %d bytes",
@@ -445,10 +447,11 @@ func scanLogFile(data []byte) (logFileScan, error) {
 	return scan, nil
 }
 
-// checkLogIndexes проверяет непрерывность индексов записей пакета: первый
-// индекс любой (≥0), каждый следующий ровно на единицу больше. lastIndex и
-// hasIndex описывают последнюю индекс-запись, встреченную в файле до этого
-// пакета. Возвращает обновлённое состояние.
+// checkLogIndexes проверяет непрерывность индексов внутри пакета
+// и на границе с предыдущим пакетом. При hasIndex == true первая запись
+// должна иметь индекс lastIndex + 1. Иначе отсчёт начинается с первого
+// индекса, уже проверенного в checkLogEntryFields. Функция возвращает
+// последний индекс и признак наличия записей.
 func checkLogIndexes(entries []logEntryRaw, lastIndex int, hasIndex bool) (int, bool, error) {
 	for i := range entries {
 		if hasIndex && entries[i].index != lastIndex+1 {
@@ -487,9 +490,9 @@ func decodeLogFile(data []byte) ([]contract.LogEntry, int, error) {
 	return entries, scan.validEnd, nil
 }
 
-// decodeLogPacket разбирает один пакет в начале data и возвращает класс
-// результата. complete требует валидных записей и размера; incompleteTail
-// означает обрыв по концу файла; corrupt — полный, но неверный пакет.
+// decodeLogPacket разбирает первый пакет в data. При успехе возвращает
+// записи, размер пакета и logPacketComplete. При обрыве возвращает
+// logPacketIncompleteTail, при нарушении формата — logPacketCorrupt.
 func decodeLogPacket(data []byte) ([]logEntryRaw, int, logPacketClass) {
 	entries, size, err := parseLogPacket(data)
 	switch {
@@ -502,15 +505,11 @@ func decodeLogPacket(data []byte) ([]logEntryRaw, int, logPacketClass) {
 	}
 }
 
-// parseLogPacket выполняет структурный разбор пакета: сначала полностью валидирует заголовок,
-// затем (при достаточном объёме данных) разбирает тело и footer.
-//
-// Критическое разграничение ошибок:
-//   - неверная контрольная сумма заголовка трактуется как повреждение данных (необработанный кейс),
-//     а не как обрыв потока;
-//   - errLogIncomplete сигнализирует строго о нехватке байт после валидного заголовка.
-//
-// Такой подход позволяет отличать повреждённые пакеты от естественного хвоста файла.
+// parseLogPacket проверяет заголовок и размеры пакета, затем завершающий
+// блок и структуру записей. Если заголовок короче 32 байт, функция возвращает
+// errLogIncomplete. Та же ошибка возникает, если заголовок и размеры верны,
+// но не хватает байтов тела или 12-байтового завершающего блока.
+// Неверная CRC заголовка означает повреждение даже при завышенной длине тела.
 func parseLogPacket(data []byte) ([]logEntryRaw, int, error) {
 	if len(data) < logBatchHeaderSize {
 		return nil, 0, errLogIncomplete
@@ -584,16 +583,10 @@ func checkLogBatchHeader(header []byte) error {
 	return nil
 }
 
-// checkLogBatchSizes выполняет валидацию размеров батча ДО любых преобразований в int
-// и до выделения памяти, чтобы исключить переполнение и некорректные операции.
-//
-// «Предел платформы» здесь — это math.MaxInt для текущей архитектуры (int32/int64).
-// Проверки гарантируют, что:
-//   - суммарный объём пакета (заголовок + тело + footer) ≤ math.MaxInt;
-//   - число записей ≤ math.MaxInt, чтобы безопасно использовать его в индексах и слайсах.
-//
-// Это защищает от паник при аллокации и обеспечивает предсказуемую работу
-// на любой поддерживаемой архитектуре.
+// checkLogBatchSizes проверяет размеры перед преобразованием в int.
+// Полный размер пакета (32 байта заголовка, тело и 12 байт завершающего
+// блока) и число записей не должны превышать math.MaxInt. В теле должно
+// быть не менее 32 байт на служебные поля каждой заявленной записи.
 func checkLogBatchSizes(bodyLength, entryCount uint64) error {
 	if bodyLength > uint64(math.MaxInt)-logBatchHeaderSize-logFooterSize {
 		return fmt.Errorf("%w: batch body length %d exceeds platform limit",
@@ -610,8 +603,8 @@ func checkLogBatchSizes(bodyLength, entryCount uint64) error {
 	return nil
 }
 
-// checkLogFooter проверяет CRC всего заголовка пакета вместе с телом и
-// маркер конца пакета.
+// checkLogFooter сверяет CRC-32C заголовка и тела с контрольной суммой
+// в завершающем блоке пакета и проверяет маркер конца.
 func checkLogFooter(header, body, footer []byte) error {
 	want := binary.BigEndian.Uint32(footer[0:4])
 	sum := crc32.Checksum(header, _crc32c)
@@ -625,9 +618,9 @@ func checkLogFooter(header, body, footer []byte) error {
 	return nil
 }
 
-// parseLogBody разбирает тело пакета: ровно entryCount записей, каждая со
-// служебными полями и Data объявленной длины. Индексы и типы проверяются до
-// возврата записей; лишние или недостающие байты тела — повреждение.
+// parseLogBody разбирает ровно entryCount записей, проверяет служебные
+// поля каждой записи и выделяет в теле пакета срез Data указанной длины.
+// Лишние или недостающие байты означают повреждение пакета.
 func parseLogBody(body []byte, entryCount uint64) ([]logEntryRaw, error) {
 	entries := make([]logEntryRaw, 0, entryCount)
 	offset := 0
@@ -663,9 +656,9 @@ func parseLogBody(body []byte, entryCount uint64) ([]logEntryRaw, error) {
 	return entries, nil
 }
 
-// checkLogEntryFields проверяет служебные поля записи: неотрицательные и
-// представимые int индекс и терм, известный тип и нулевое зарезервированное
-// поле.
+// checkLogEntryFields проверяет, что индекс и терм лежат в диапазоне
+// от 0 до math.MaxInt, тип записи известен, а все зарезервированные байты
+// равны нулю.
 func checkLogEntryFields(index, term int64, logType contract.LogType, reserved []byte) error {
 	if index < 0 || index > math.MaxInt {
 		return fmt.Errorf("%w: invalid entry index %d", errLogCorrupt, index)

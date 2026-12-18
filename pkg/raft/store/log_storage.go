@@ -12,10 +12,10 @@ import (
 // Для свежего узла требуется выполнить RewriteLog.
 var errLogMissing = errors.New("log missing: initial persistence requires RewriteLog")
 
-// logCache — кодированное представление сохранённого журнала: записи, их
-// индексы и размер принятого файла. Наполняется при загрузке каталога и
-// обновляется только после успешной операции; незавершённый хвост в кэш не
-// входит. Поле защищено мьютексом реализации.
+// logCache хранит закодированные записи журнала и смещение конца
+// последнего полного пакета. Если последний пакет оборван, в кэше
+// сохраняется признак обрыва, а записи этого пакета отбрасываются.
+// При совместном доступе кэш защищён мьютексом хранилища.
 type logCache struct {
 	// exists отличает отсутствующий журнал от созданного пустого.
 	exists bool
@@ -33,8 +33,9 @@ type logCache struct {
 	tail bool
 }
 
-// firstIndex возвращает индекс первой записи журнала. Для пустого журнала
-// значение не определено без проверки empty.
+// firstIndex возвращает индекс первой записи или 0, если записей нет.
+// Ноль допустим и как индекс, поэтому для проверки пустоты существующего
+// журнала служит empty.
 func (c *logCache) firstIndex() int {
 	if len(c.entries) == 0 {
 		return 0
@@ -42,7 +43,7 @@ func (c *logCache) firstIndex() int {
 	return c.entries[0].index
 }
 
-// lastIndex возвращает индекс последней записи; для пустого журнала — −1.
+// lastIndex возвращает индекс последней записи или −1, если записей нет.
 func (c *logCache) lastIndex() int {
 	if len(c.entries) == 0 {
 		return -1
@@ -55,10 +56,8 @@ func (c *logCache) empty() bool {
 	return c.exists && len(c.entries) == 0
 }
 
-// encodedSuffixEqual сообщает, что предложенные кодированные записи
-// побайтово совпадают с сохранённым суффиксом от позиции keep: индексы,
-// термы, типы и Data равны. Отсутствие логического изменения с теми же
-// байтами даёт no-op без ввода-вывода.
+// encodedSuffixEqual сравнивает entries с суффиксом existing[keep:].
+// Должны совпадать число записей, их индексы, термы, типы и все байты Data.
 func encodedSuffixEqual(existing []encodedLogEntry, keep int, entries []encodedLogEntry) bool {
 	if len(existing)-keep != len(entries) {
 		return false
@@ -74,9 +73,11 @@ func encodedSuffixEqual(existing []encodedLogEntry, keep int, entries []encodedL
 	return true
 }
 
-// checkStoreRange проверяет допустимость замены суффикса от fromIndex по
-// контракту: абсолютные границы, выравнивание на fromIndex и отсутствие
-// выхода за last+1. Записи уже закодированы и проверены на непрерывность.
+// checkStoreRange проверяет начальный индекс замены суффикса.
+// Для пустого журнала допустим любой неотрицательный fromIndex, для
+// непустого — от первого индекса до последнего плюс один включительно.
+// Если переданы записи, индекс первой должен равняться fromIndex.
+// Непрерывность индексов проверяется до вызова.
 func checkStoreRange(cache *logCache, fromIndex int, entries []encodedLogEntry) error {
 	if fromIndex < 0 {
 		return fmt.Errorf("invalid fromIndex %d: log index must be non-negative", fromIndex)
@@ -100,9 +101,9 @@ func checkStoreRange(cache *logCache, fromIndex int, entries []encodedLogEntry) 
 	return nil
 }
 
-// decodeCachedEntries декодирует независимый граф значений для LoadLog:
-// каждая Data читается заново, поэтому результат не делит изменяемые
-// значения с кэшем и с предыдущими вызовами.
+// decodeCachedEntries создаёт новый срез записей и заново декодирует Data.
+// Поэтому изменения результата LoadLog или LoadState не затрагивают кэш
+// и результаты других вызовов.
 func decodeCachedEntries(entries []encodedLogEntry) ([]contract.LogEntry, error) {
 	out := make([]contract.LogEntry, len(entries))
 	for i := range entries {
