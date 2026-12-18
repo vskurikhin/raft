@@ -1,7 +1,6 @@
-// Package redirect_test — test контракта трассировки pkg/raft:
-// сценарий перенаправления в файл;
-// ровно один успешный вызов SetTrace на процесс;
-// любой повторный вызов — ошибка контракта.
+// Package redirect_test проверяет запись трассировки в файл. После ошибки
+// открытия файла вызов SetTrace можно повторить. После успешной настройки
+// или создания первого ConsensusModule вызов SetTrace возвращает ошибку.
 package redirect_test
 
 import (
@@ -18,12 +17,11 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// traceLevel — порог трассировки бинарника. Задаётся явно: эмиттер
-// сценария (cm.Stop) печатает на уровне 0 и виден только при Level > 0,
-// а TraceConfig{} означает выключенную трассировку.
+// traceLevel задаёт порог трассировки для теста. Сообщение cm.Stop
+// имеет уровень 0 и выводится при положительном значении Level.
 const traceLevel = 1
 
-// traceTimeout — предельное время ожидания Flush/Shutdown в сценарии.
+// traceTimeout ограничивает время ожидания FlushTrace и ShutdownTrace.
 const traceTimeout = 2 * time.Second
 
 func TestTraceRedirect(t *testing.T) {

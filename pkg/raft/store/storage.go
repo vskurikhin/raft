@@ -8,10 +8,9 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// MapStorage — простая реализация хранилища в памяти; предназначена для
-// тестирования. Скалярные ключи хранятся с копированием на входе и выходе;
-// журнал представлен собственными кодированными записями, разделяющими
-// семантику LogStorage без модели диска и дисковых отказов.
+// MapStorage — хранилище в памяти для тестов. Оно копирует значения
+// при записи и чтении, хранит записи журнала в закодированном виде
+// и не моделирует дисковые операции и их сбои.
 type MapStorage struct {
 	// Режим и постоянные метаданные защищены mu.
 	atomic bool
@@ -40,10 +39,12 @@ func NewMapStorage() *MapStorage {
 	}
 }
 
-// Get возвращает защитную копию значения ключа. Зарезервированный ключ
-// журнала возвращает отсутствие.
+// Get возвращает копию значения и признак наличия ключа. Для отсутствующего
+// ключа и зарезервированного ключа "log" возвращает nil и false.
+// В атомарном режиме значения ключей состояния Raft кодируются заново
+// в формате gob при каждом чтении.
 //
-//nolint:gocritic // log.Fatalf завершает процесс до возврата.
+//nolint:gocritic // При log.Fatalf отложенный вызов Unlock не выполняется.
 func (ms *MapStorage) Get(key string) ([]byte, bool) {
 	if key == _logKey {
 		return nil, false
@@ -61,10 +62,13 @@ func (ms *MapStorage) Get(key string) ([]byte, bool) {
 	return slices.Clone(v), found
 }
 
-// Set сохраняет копию значения ключа. Прямая запись зарезервированного
-// ключа журнала завершается немедленно: журнал пишут операции LogStorage.
+// Set сохраняет копию значения по ключу. Попытка записи по ключу "log"
+// завершает процесс через log.Fatalf. В атомарном режиме это ограничение
+// действует и для ключей currentTerm, votedFor, lastSnapshotIndex
+// и lastSnapshotTerm. Для сохранения состояния и журнала в этом режиме
+// используйте StoreState.
 //
-//nolint:gocritic // log.Fatalf завершает процесс до возврата.
+//nolint:gocritic // При log.Fatalf отложенный вызов Unlock не выполняется.
 func (ms *MapStorage) Set(key string, value []byte) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
@@ -82,10 +86,12 @@ func (ms *MapStorage) HasData() bool {
 	return len(ms.m) > 0 || ms.logExists
 }
 
-// StoreLogEntries реализует LogStorage: та же логическая замена суффикса,
-// без ввода-вывода. Результат всегда нулевой: диска у хранилища нет.
+// StoreLogEntries заменяет суффикс существующего журнала с индекса fromIndex.
+// Если entries пуст, метод удаляет этот суффикс. При успехе Writes
+// и BytesWritten равны нулю. В атомарном режиме вызов завершает процесс,
+// поэтому для изменения журнала используйте StoreState.
 //
-//nolint:gocritic // log.Fatalf завершает процесс: отложенное снятие на пути ошибки не наблюдаемо
+//nolint:gocritic // При log.Fatalf отложенный вызов Unlock не выполняется.
 func (ms *MapStorage) StoreLogEntries(fromIndex int, entries []contract.LogEntry) contract.LogWriteResult {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
@@ -95,10 +101,12 @@ func (ms *MapStorage) StoreLogEntries(fromIndex int, entries []contract.LogEntry
 	return contract.LogWriteResult{}
 }
 
-// RewriteLog реализует LogStorage: полная замена журнала, включая создание
-// пустого.
+// RewriteLog создаёт журнал или полностью заменяет его содержимое.
+// Если entries пуст, журнал будет пустым. При успехе Writes и BytesWritten
+// равны нулю. В атомарном режиме вызов завершает процесс, поэтому для
+// замены журнала используйте StoreState.
 //
-//nolint:gocritic // log.Fatalf завершает процесс: отложенное снятие на пути ошибки не наблюдаемо
+//nolint:gocritic // При log.Fatalf отложенный вызов Unlock не выполняется.
 func (ms *MapStorage) RewriteLog(entries []contract.LogEntry) contract.LogWriteResult {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
@@ -108,15 +116,17 @@ func (ms *MapStorage) RewriteLog(entries []contract.LogEntry) contract.LogWriteR
 	return contract.LogWriteResult{}
 }
 
-// LoadLog реализует LogStorage: возвращает независимый граф записей.
+// LoadLog возвращает независимую копию записей журнала, включая данные
+// каждой записи. Если журнал ещё не создан, метод возвращает ошибку
+// contract.ErrLogNotFound.
 func (ms *MapStorage) LoadLog() ([]contract.LogEntry, error) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
 	return ms.loadLogLocked()
 }
 
-// storeLogEntriesLocked выполняет замену суффикса под ms.mu. Требует
-// удержания ms.mu.
+// storeLogEntriesLocked заменяет суффикс журнала начиная с индекса fromIndex.
+// Требует удержания ms.mu.
 func (ms *MapStorage) storeLogEntriesLocked(fromIndex int, entries []contract.LogEntry) error {
 	if ms.atomic {
 		return errAtomicWrite
@@ -147,8 +157,8 @@ func (ms *MapStorage) storeLogEntriesLocked(fromIndex int, entries []contract.Lo
 	return nil
 }
 
-// rewriteLogLocked выполняет полную замену журнала под ms.mu. Требует
-// удержания ms.mu.
+// rewriteLogLocked создаёт журнал или заменяет его целиком.
+// Требует удержания ms.mu.
 func (ms *MapStorage) rewriteLogLocked(entries []contract.LogEntry) error {
 	if ms.atomic {
 		return errAtomicWrite
@@ -162,8 +172,8 @@ func (ms *MapStorage) rewriteLogLocked(entries []contract.LogEntry) error {
 	return nil
 }
 
-// loadLogLocked возвращает независимый граф записей. Требует удержания
-// ms.mu.
+// loadLogLocked возвращает независимую копию записей журнала.
+// Требует удержания ms.mu.
 func (ms *MapStorage) loadLogLocked() ([]contract.LogEntry, error) {
 	if !ms.logExists {
 		return nil, contract.ErrLogNotFound

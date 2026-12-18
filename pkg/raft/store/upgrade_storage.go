@@ -38,9 +38,10 @@ type upgradeManifest struct {
 	Inventory     []string                 `json:"Inventory"`
 }
 
-// UpgradeFileStorageV3 преобразует остановленное файловое хранилище в v4.
-// Вызывающий обеспечивает отсутствие других писателей и независимую полную
-// резервную копию. nil выбирает файловые снимки из того же каталога.
+// UpgradeFileStorageV3 переводит файловое хранилище с версии 3 на версию 4.
+// До вызова остановите кластер и создайте независимую полную резервную копию.
+// На время обновления исключите параллельную запись в хранилище.
+// При snapshots == nil функция читает снимки из каталога <dir>/snapshots.
 func UpgradeFileStorageV3(dir string, snapshots contract.SnapshotStore) error {
 	return upgradeFileStorageV3(dir, snapshots, defaultWriteSeam())
 }

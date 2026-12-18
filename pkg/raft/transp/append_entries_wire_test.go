@@ -10,8 +10,8 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// wireRoundTrip прогоняет аргументы AppendEntries через сетевое
-// представление и возвращает восстановленный публичный запрос.
+// wireRoundTrip кодирует сетевое представление AppendEntries в формате gob,
+// декодирует его и возвращает восстановленный запрос.
 func wireRoundTrip(t *testing.T, args contract.AppendEntriesArgs) *contract.AppendEntriesArgs {
 	t.Helper()
 	wire := appendEntriesToWire(&args)
@@ -35,8 +35,8 @@ func wireRoundTrip(t *testing.T, args contract.AppendEntriesArgs) *contract.Appe
 	return restored
 }
 
-// requireSameEntryData сравнивает байты записей с различением nil и
-// непустого пустого среза.
+// requireSameEntryData сравнивает число записей, их индексы, термы, типы
+// и данные. Значения nil и []byte{} в поле Data считаются разными.
 func requireSameEntryData(t *testing.T, got, want []contract.LogEntry) {
 	t.Helper()
 	if len(got) != len(want) {
@@ -52,9 +52,10 @@ func requireSameEntryData(t *testing.T, got, want []contract.LogEntry) {
 	}
 }
 
-// TestAppendEntriesWireRoundTripNilEmptyBytes: nil, непустой пустой и
-// непустой срезы Data проходят круговой путь без потери различия; байты
-// получателя не делят память с входом.
+// TestAppendEntriesWireRoundTripNilEmptyBytes сверяет поля запроса
+// после кодирования и декодирования в формате gob. Для Data проверяются
+// три случая — nil, пустой срез []byte{} и непустой срез. Изменение
+// исходных байтов не должно влиять на восстановленные данные и наоборот.
 func TestAppendEntriesWireRoundTripNilEmptyBytes(t *testing.T) {
 	source := []byte{1, 2, 3}
 	args := contract.AppendEntriesArgs{
@@ -93,8 +94,9 @@ func TestAppendEntriesWireRoundTripNilEmptyBytes(t *testing.T) {
 	}
 }
 
-// TestAppendEntriesWireEmptyEntriesHeartbeat: пустой Entries (heartbeat)
-// проходит круговой путь и остаётся пустым.
+// TestAppendEntriesWireEmptyEntriesHeartbeat проверяет, что после кодирования
+// и декодирования пульса список Entries остаётся пустым, а значения Term
+// и LeaderCommit сохраняются.
 func TestAppendEntriesWireEmptyEntriesHeartbeat(t *testing.T) {
 	args := contract.AppendEntriesArgs{
 		Term:         7,
@@ -113,9 +115,9 @@ func TestAppendEntriesWireEmptyEntriesHeartbeat(t *testing.T) {
 	}
 }
 
-// TestAppendEntriesWireRejectsVersionAndPresence: нулевая и неизвестная
-// версия, противоречивый признак присутствия Data — ошибка сетевого
-// представления.
+// TestAppendEntriesWireRejectsVersionAndPresence проверяет, что декодер
+// отклоняет запросы с нулевой или неизвестной версией, а также с непустыми
+// данными при DataPresent == false.
 func TestAppendEntriesWireRejectsVersionAndPresence(t *testing.T) {
 	valid := appendEntriesToWire(&contract.AppendEntriesArgs{
 		Term: 1, Entries: []contract.LogEntry{{Index: 1, Term: 1, Data: []byte("x")}},
@@ -140,10 +142,10 @@ func TestAppendEntriesWireRejectsVersionAndPresence(t *testing.T) {
 	}
 }
 
-// TestTCPHandleCommandRejectsOldAppendEntriesArgs: прежняя метка
-// AppendEntriesArgs распознаётся в обеих формах (value и pointer), но
-// отвергается ошибкой из handleCommand до обработчиков: соединение
-// закрывается, обычный ответ не отправляется.
+// TestTCPHandleCommandRejectsOldAppendEntriesArgs передаёт AppendEntriesArgs
+// в прежнем формате как значение и как указатель. В обоих случаях тест
+// ожидает ошибку при декодировании ответа в rpcError. Причину ошибки
+// тест не проверяет.
 func TestTCPHandleCommandRejectsOldAppendEntriesArgs(t *testing.T) {
 	cases := []struct {
 		name string
@@ -174,9 +176,8 @@ func TestTCPHandleCommandRejectsOldAppendEntriesArgs(t *testing.T) {
 	}
 }
 
-// TestTCPAppendEntriesHeartbeatFastPath: корректное DTO конвертируется до
-// heartbeat fast-path — при зарегистрированном обработчике пульс
-// обслуживается им и не попадает в consumerCh.
+// TestTCPAppendEntriesHeartbeatFastPath проверяет, что транспорт передаёт
+// пульс напрямую зарегистрированному обработчику, минуя канал consumerCh.
 func TestTCPAppendEntriesHeartbeatFastPath(t *testing.T) {
 	server, client, cleanup := newWireTestPair(t)
 	defer cleanup()
@@ -207,7 +208,7 @@ func TestTCPAppendEntriesHeartbeatFastPath(t *testing.T) {
 	}
 }
 
-// dialWireTest открывает прямое TCP-соединение к транспорту.
+// dialWireTest открывает TCP-соединение по адресу addr.
 func dialWireTest(t *testing.T, addr string) net.Conn {
 	t.Helper()
 	conn, err := net.Dial("tcp", addr)
@@ -217,7 +218,8 @@ func dialWireTest(t *testing.T, addr string) net.Conn {
 	return conn
 }
 
-// newWireTestPair создаёт пару транспортов с одним соседом.
+// newWireTestPair создаёт сервер и клиент TCP, регистрирует на клиенте
+// адрес сервера под номером 1 и возвращает функцию закрытия обоих транспортов.
 func newWireTestPair(t *testing.T) (*TCPTransport, *TCPTransport, func()) {
 	t.Helper()
 	server, err := NewTCPTransport("127.0.0.1:0", TCPTimeouts{}, 0)
