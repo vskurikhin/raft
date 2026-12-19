@@ -9,18 +9,20 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// transportPairFactory создаёт пару соединённых транспортов (client, server, cleanup)
-// для параметризованных contract-тестов.
+// transportPairFactory — тип функции, которая возвращает два связанных
+// транспорта и функцию их закрытия для общих проверок интерфейса Transport.
 type transportPairFactory func(t *testing.T) (contract.Transport, contract.Transport, func())
 
-// newInmemTransportPair — фабрика для InmemTransport.
+// newInmemTransportPair создаёт пару транспортов в памяти для проверки
+// интерфейса Transport.
 func newInmemTransportPair(t *testing.T) (contract.Transport, contract.Transport, func()) {
 	t.Helper()
 	t1, t2, cleanup := newInmemPair(t)
 	return t1, t2, cleanup
 }
 
-// newTCPTransportPair — фабрика для TCPTransport.
+// newTCPTransportPair создаёт пару транспортов TCP для проверки
+// интерфейса Transport.
 func newTCPTransportPair(t *testing.T) (contract.Transport, contract.Transport, func()) {
 	t.Helper()
 	timeouts := uniformTCPTimeouts(time.Second)
@@ -41,8 +43,9 @@ func newTCPTransportPair(t *testing.T) (contract.Transport, contract.Transport, 
 	}
 }
 
-// runTransportHandler запускает обработчик RPC на переданном транспорте.
-// Возвращает функцию остановки.
+// runTransportHandler запускает обработчик AppendEntries и RequestVote
+// и возвращает функцию его остановки. При consume == false обработчик
+// не запускается, а возвращённая функция ничего не делает.
 func runTransportHandler(t *testing.T, trans contract.Transport, consume bool) func() {
 	t.Helper()
 	if !consume {
