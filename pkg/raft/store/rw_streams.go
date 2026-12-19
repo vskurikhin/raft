@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,30 +12,32 @@ import (
 // открытия файла.
 type entryType int
 
-// entry — запись каталога: имя и тип без следования симлинкам.
+// entry хранит имя и тип записи каталога. Для символической ссылки
+// указывается тип самой ссылки.
 type entry struct {
 	name string
 	typ  entryType
 }
 
 const (
-	// entryRegular — обычный файл: единственный тип, который загрузчик
-	// открывает и валидирует.
+	// entryRegular обозначает обычный файл. Только такие файлы загрузчик
+	// открывает для чтения данных.
 	entryRegular entryType = iota
 
 	// entryDir — каталог: при загрузке пропускается.
 	entryDir
 
-	// entrySymlink — симлинк: (Storage симлинков не создаёт).
+	// entrySymlink обозначает символическую ссылку. Если проверка типа
+	// файла данных выявляет ссылку, загрузчик возвращает ошибку до открытия.
 	entrySymlink
 
-	// entryOther — FIFO, сокет, устройство и прочее: отказ старта до
-	// открытия (открытие FIFO без писателя заблокировало бы навсегда).
+	// entryOther обозначает именованный канал, сокет, устройство или другой
+	// специальный файл. Загрузчик отклоняет их до открытия, поскольку открытие
+	// именованного канала для чтения может заблокировать загрузку.
 	entryOther
 )
 
-// String возвращает человекочитаемое имя типа записи для сообщений об
-// отказе старта.
+// String возвращает название типа записи для сообщения об ошибке загрузки.
 func (t entryType) String() string {
 	switch t {
 	case entryRegular:
@@ -48,20 +51,13 @@ func (t entryType) String() string {
 	}
 }
 
-// writeSeam — неизменяемый набор подменяемых операций для записи кадра.
-// Инициализируется один раз в конструкторе FileStorage и остаётся постоянным
-// в течение жизненного цикла экземпляра — поэтому не нуждается в синхронизации.
-// Все операции выполняются строго под fs.mu, что гарантирует согласованность
-// с остальным состоянием хранилища.
-// Добавление новых операций требует отдельного архитектурного решения.
+// writeSeam объединяет подменяемые операции записи отдельных ключей
+// и журнала. Каждый экземпляр FileStorage получает свой набор функций
+// при создании. Методы записи хранилища вызывают их под блокировкой fs.mu.
 //
-// Операции над файлами получают уже собранный полный путь (createTmp —
-// временного файла, rename — исходного и конечного): так сохраняется
-// прежний профиль выделения памяти и не требуется повторное
-// соединение частей пути на каждом изменённом Set.
-// Каталог dir передаётся отдельно — он нужен тестовым реализациям,
-// чтобы отличать хранилища; реализация по умолчанию использует переданные
-// пути напрямую.
+// createTmp и rename получают готовые пути. Отдельный параметр dir
+// позволяет различать хранилища в тестах. Для openLog каталог и имя
+// файла передаются отдельно.
 type writeSeam struct {
 	createTmp    func(dir, name string) (writeAtFile, error)
 	writeHeader  func(f writeAtFile, h []byte) error
@@ -81,8 +77,10 @@ type writeSeam struct {
 	writeLog func(f writeAtFile, b []byte, off int64) error
 }
 
-// readSeam — закрытый набор операций чтения каталога и файлов данных.
-// Правила владения и вызова те же, что у набора операций записи writeSeam.
+// readSeam объединяет подменяемые операции чтения каталога, файлов ключей
+// и журнала для одного экземпляра FileStorage. При создании хранилища
+// loadAll читает данные без блокировки fs.mu до передачи экземпляра
+// вызывающему коду.
 type readSeam struct {
 	readDir     func(dir string) ([]entry, error)
 	lstat       func(dir, name string) (entryType, error)
@@ -92,7 +90,7 @@ type readSeam struct {
 	closeRead   func(f readFile) error
 }
 
-// defaultWriteSeam возвращает реализации операций записи поверх os-функций.
+// defaultWriteSeam возвращает функции записи, использующие пакет os.
 func defaultWriteSeam() writeSeam {
 	return writeSeam{
 		createTmp:    createTmpFile,
@@ -101,13 +99,13 @@ func defaultWriteSeam() writeSeam {
 		syncFile:     syncFileHandle,
 		closeFile:    closeFileHandle,
 		rename:       renameFile,
-		syncDir:      syncDir,
+		syncDir:      syncStorageDir,
 		openLog:      openLogFile,
 		writeLog:     writeLogAt,
 	}
 }
 
-// defaultReadSeam возвращает реализации операций чтения поверх os-функций.
+// defaultReadSeam возвращает функции чтения, использующие пакет os.
 func defaultReadSeam() readSeam {
 	return readSeam{
 		readDir:     readDirEntries,
@@ -131,14 +129,14 @@ func writeHeaderAt(f writeAtFile, h []byte) error {
 	return writeAllAt(f, h, 0)
 }
 
-// writePayloadAt пишет payload сразу за заголовком. Короткая запись —
-// ошибка.
+// writePayloadAt записывает данные кадра сразу за заголовком.
+// Неполная запись приводит к ошибке.
 func writePayloadAt(f writeAtFile, p []byte) error {
 	return writeAllAt(f, p, _headerSize)
 }
 
-// writeAllAt выполняет запись по смещению и превращает короткую запись в
-// ошибку: частичный кадр не должен выглядеть успешным.
+// writeAllAt записывает данные по смещению off и возвращает ошибку,
+// если WriteAt записал только часть данных.
 func writeAllAt(f writeAtFile, b []byte, off int64) error {
 	n, err := f.WriteAt(b, off)
 	if err != nil {
@@ -174,9 +172,8 @@ func renameFile(_, from, to string) error {
 	return os.Rename(from, to)
 }
 
-// openLogFile открывает опубликованный журнал для обычного добавления и
-// возвращает дескриптор вместе с размером файла из fstat.
-// Дескриптор не хранится между вызовами: он закрывается в том же стеке операции.
+// openLogFile открывает журнал для добавления пакета и возвращает
+// дескриптор и размер файла по данным Stat. Закрыть файл должен вызывающий.
 func openLogFile(dir, name string) (writeAtFile, int64, error) {
 	f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR, 0o600)
 	if err != nil {
@@ -196,8 +193,8 @@ func writeLogAt(f writeAtFile, b []byte, off int64) error {
 	return writeAllAt(f, b, off)
 }
 
-// readDirEntries возвращает имена и типы записей каталога без следования
-// симлинкам.
+// readDirEntries возвращает имена и типы записей каталога, не переходя
+// по символическим ссылкам.
 func readDirEntries(dir string) ([]entry, error) {
 	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
@@ -210,7 +207,8 @@ func readDirEntries(dir string) ([]entry, error) {
 	return entries, nil
 }
 
-// lstatEntryType возвращает тип записи без следования симлинкам.
+// lstatEntryType определяет тип записи каталога без перехода
+// по символической ссылке.
 func lstatEntryType(dir, name string) (entryType, error) {
 	info, err := os.Lstat(filepath.Join(dir, name))
 	if err != nil {
@@ -235,9 +233,9 @@ func entryTypeOf(mode os.FileMode) entryType {
 	}
 }
 
-// openRegularFile открывает обычный файл и возвращает его размер из fstat
-// уже открытого дескриптора: размер и дескриптор относятся к одному
-// состоянию файла, гонка lstat/open исключена.
+// openRegularFile открывает файл и получает его размер вызовом Stat
+// для открытого дескриптора. Между проверкой типа через Lstat и вызовом
+// Open по тому же пути может появиться другой файл.
 func openRegularFile(dir, name string) (readFile, int64, error) {
 	f, err := os.Open(filepath.Join(dir, name))
 	if err != nil {
@@ -251,9 +249,8 @@ func openRegularFile(dir, name string) (readFile, int64, error) {
 	return f, info.Size(), nil
 }
 
-// readAllAt читает ровно n байт payload сразу за заголовком (off=24).
-// Короткое чтение — ошибка: кадр обязан содержать ровно length байт
-// payload.
+// readAllAt читает n байт данных кадра сразу за 24-байтовым заголовком.
+// Если прочитано меньше байт, функция возвращает ошибку.
 func readAllAt(f readFile, n int) ([]byte, error) {
 	buf := make([]byte, n)
 	got, err := f.ReadAt(buf, _headerSize)
@@ -275,9 +272,8 @@ func closeReadFile(f readFile) error {
 	return file.Close()
 }
 
-// readWholeAt читает файл журнала целиком от нулевого смещения: пакетный
-// формат проверяется по всему содержимому, поэтому размер файла и его байты
-// обязаны относиться к одному состоянию. Не полное чтение — ошибка.
+// readWholeAt читает size байт журнала с начала файла. При отрицательном
+// размере или неполном чтении функция возвращает ошибку.
 func readWholeAt(f readFile, size int64) ([]byte, error) {
 	if size < 0 {
 		return nil, fmt.Errorf("negative log file size %d", size)
@@ -294,4 +290,31 @@ func readWholeAt(f readFile, size int64) ([]byte, error) {
 		return nil, fmt.Errorf("short log read: %d of %d bytes: %w", n, size, err)
 	}
 	return buf, nil
+}
+
+// storageParents возвращает список абсолютных путей от каталога dir
+// до корня файловой системы включительно.
+func storageParents(dir string) ([]string, error) {
+	path, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	var parents []string
+	for {
+		parents = append(parents, path)
+		parent := filepath.Dir(path)
+		if parent == path {
+			return parents, nil
+		}
+		path = parent
+	}
+}
+
+// syncStorageDir синхронизирует каталог и закрывает его, объединяя ошибки операций.
+func syncStorageDir(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
 }

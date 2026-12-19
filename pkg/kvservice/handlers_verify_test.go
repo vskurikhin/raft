@@ -7,8 +7,9 @@ import (
 	"testing"
 )
 
-// verifyLeaderCallsIn возвращает число вызовов VerifyLeader в теле функции
-// с именем name из файла kvservice.go.
+// verifyLeaderCallsIn подсчитывает обращения к VerifyLeader в теле
+// функции name в файле kvservice.go. При обходе синтаксического дерева
+// учитываются и обращения к методу без вызова.
 func verifyLeaderCallsIn(t *testing.T, name string) int {
 	t.Helper()
 
@@ -40,14 +41,9 @@ func verifyLeaderCallsIn(t *testing.T, name string) int {
 	return calls
 }
 
-// TestWriteHandlersDoNotVerifyLeader — AC-3: запись не выполняет
-// предваряющего кворумного раунда подтверждения лидерства. Фиксация
-// команды сама доказывает лидерство, а ограничение ущерба при потере
-// кворума обеспечивает шаг лидера вниз в консенсус-модуле.
-//
-// Проверка структурная: тип поля rs — конкретный *raft.Server, подставить
-// счётчик вызовов в тесте пакета нельзя, а изменять корневой пакет raft
-// в этой задаче запрещено.
+// TestWriteHandlersDoNotVerifyLeader проверяет, что в телах handlePut,
+// handleCAS, handleDelete и handleGet нет прямых обращений к VerifyLeader.
+// Эти обработчики передают команды через журнал Raft.
 func TestWriteHandlersDoNotVerifyLeader(t *testing.T) {
 	for _, name := range []string{"handlePut", "handleCAS", "handleDelete", "handleGet"} {
 		if got := verifyLeaderCallsIn(t, name); got != 0 {
@@ -56,10 +52,9 @@ func TestWriteHandlersDoNotVerifyLeader(t *testing.T) {
 	}
 }
 
-// TestReadHandlersStillVerifyLeader — контроль от вырождения предыдущей
-// проверки: консенсусный handleGet переведён в список записи (Э4);
-// слабое чтение — handleWeakGet. Подтверждение лидерства сохраняется
-// только для ручки слабого чтения и отдельной ручки VerifyLeader.
+// TestReadHandlersStillVerifyLeader проверяет, что в теле каждого
+// из обработчиков handleVerifyLeader и handleWeakGet есть хотя бы одно
+// прямое обращение к VerifyLeader.
 func TestReadHandlersStillVerifyLeader(t *testing.T) {
 	for _, name := range []string{"handleVerifyLeader", "handleWeakGet"} {
 		if got := verifyLeaderCallsIn(t, name); got == 0 {

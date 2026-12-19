@@ -1,5 +1,5 @@
-// Package redirect_test — test контракта трассировки pkg/kvservice:
-// сценарий перенаправления в файл.
+// Package redirect_test — тест контракта трассировки пакета kvservice:
+// перенаправление вывода в файл.
 package redirect_test
 
 import (
@@ -89,7 +89,7 @@ func TestTraceRedirect(t *testing.T) {
 	}
 }
 
-// newTestService создаёт KVService с хранилищем во временном каталоге
+// newTestService создаёт KVService с хранилищем в памяти (MapStorage)
 // и останавливает его в t.Cleanup.
 func newTestService(t *testing.T) *kvservice.KVService {
 	t.Helper()

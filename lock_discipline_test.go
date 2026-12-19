@@ -9,21 +9,13 @@ import (
 	"testing"
 )
 
-// TestLockOwnershipDiscipline проверяет по исходному коду пакета дисциплину
-// владения блокировкой: блокировка снимается в той же функции, где была взята.
-// Нарушением считается функция, которая снимает блокировку, ни разу её не
-// взяв, либо берёт, ни разу не сняв.
+// TestLockOwnershipDiscipline выявляет функции и методы, в которых
+// мьютекс mu только захватывают или только освобождают. Тест проверяет
+// исходные файлы пакета, кроме тестовых.
 //
-// Чего проверка НЕ делает:
-//   - не проверяет симметричность регионов внутри одной функции: пропущенное
-//     снятие на одной из нескольких ветвей она не увидит. Частично это
-//     закрыто свойством самого кода: отложенный сброс флага активной горутины
-//     репликации сам захватывает cm.mu, а нерекурсивный мьютекс превращает
-//     выход с удерживаемой блокировкой в немедленный дедлок;
-//   - не проверяет корректность самой синхронизации;
-//   - не видит захватов через промежуточную переменную (m := &cm.mu;
-//     m.Lock()) — такой формы в пакете нет, и её появление само по себе
-//     нарушает стиль.
+// Проверка не сравнивает число захватов и освобождений, не различает
+// отдельные мьютексы и ветви выполнения и не учитывает обращения
+// через промежуточную переменную.
 func TestLockOwnershipDiscipline(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -56,9 +48,9 @@ func TestLockOwnershipDiscipline(t *testing.T) {
 	}
 }
 
-// countMutexCalls считает захваты и снятия мьютекса в теле функции. Обход
-// дерева учитывает вызовы внутри defer, внутри литералов функций и внутри
-// вложенных блоков.
+// countMutexCalls подсчитывает вызовы методов захвата и освобождения
+// у полей mu, включая вызовы в defer и вложенных функциях.
+// TryLock и TryRLock учитываются независимо от результата.
 func countMutexCalls(body *ast.BlockStmt) (locks, unlocks int) {
 	ast.Inspect(body, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
@@ -70,7 +62,8 @@ func countMutexCalls(body *ast.BlockStmt) (locks, unlocks int) {
 			return true
 		}
 		switch {
-		case strings.HasSuffix(name, ".mu.Lock"), strings.HasSuffix(name, ".mu.RLock"):
+		case strings.HasSuffix(name, ".mu.Lock"), strings.HasSuffix(name, ".mu.RLock"),
+			strings.HasSuffix(name, ".mu.TryLock"), strings.HasSuffix(name, ".mu.TryRLock"):
 			locks++
 		case strings.HasSuffix(name, ".mu.Unlock"), strings.HasSuffix(name, ".mu.RUnlock"):
 			unlocks++
@@ -80,8 +73,30 @@ func countMutexCalls(body *ast.BlockStmt) (locks, unlocks int) {
 	return locks, unlocks
 }
 
-// identifierChain восстанавливает текстовый вид вызываемого (cm.mu.Lock).
-// Выражения, не сводящиеся к цепочке идентификаторов, отбрасываются.
+func TestCountMutexCallsTryLock(t *testing.T) {
+	for _, tc := range []struct {
+		body           string
+		locks, unlocks int
+	}{
+		{"for !cm.mu.TryLock() {} ; defer cm.mu.Unlock()", 1, 1},
+		{"if cm.mu.TryRLock() { cm.mu.RUnlock() }", 1, 1},
+		{"cm.mu.TryLock()", 1, 0},
+		{"cm.mu.Unlock()", 0, 1},
+	} {
+		parsed, err := parser.ParseFile(token.NewFileSet(), "case.go", "package test;func check(){"+tc.body+"}", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fn := parsed.Decls[0].(*ast.FuncDecl)
+		locks, unlocks := countMutexCalls(fn.Body)
+		if locks != tc.locks || unlocks != tc.unlocks {
+			t.Fatalf("body=%q locks=%d unlocks=%d", tc.body, locks, unlocks)
+		}
+	}
+}
+
+// identifierChain возвращает имя или цепочку имён через точку,
+// например cm.mu.Lock. Для других выражений возвращает пустую строку и false.
 func identifierChain(expr ast.Expr) (string, bool) {
 	switch e := expr.(type) {
 	case *ast.Ident:

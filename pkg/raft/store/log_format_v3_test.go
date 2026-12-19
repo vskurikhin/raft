@@ -19,10 +19,9 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// v2LogFixtureHex — реальные байты журнала версии 2, записанные сборкой C
-// (7e27a06, публичный FileStorage.RewriteLog): noop с nil, LogCommand с
-// []byte("cmd") и конфигурация []byte{1, 2}. Новая сборка обязана их
-// отвергать.
+// v2LogFixtureHex — шестнадцатеричное представление журнала версии 2,
+// созданного методом FileStorage.RewriteLog. В журнале три записи —
+// LogNoop с nil, LogCommand с []byte("cmd") и LogConfiguration с []byte{1, 2}.
 const v2LogFixtureHex = "52414654505354000002001800000000000000005a43f8c8524c4232" +
 	"0000000000000000000000fd0000000000000003b32577f30000000000000000" +
 	"0000000000000000000000000100000000000000000000000000002a257f0301" +
@@ -35,10 +34,11 @@ const v2LogFixtureHex = "52414654505354000002001800000000000000005a43f8c8524c423
 	"1000000012ff8001075b5d75696e74380a0400020102000dad9936524c434d49" +
 	"543200"
 
-// v2LogFixtureSHA — SHA-256 байтов v2LogFixtureHex.
+// v2LogFixtureSHA — контрольная сумма SHA-256 файла журнала версии 2.
 const v2LogFixtureSHA = "bae917fd6db5705ea0d64b93342ac848fd0c53ee59650c791ee3b4e82d1770f2"
 
-// v2LogFrame возвращает реальные байты журнала версии 2 из фикстуры.
+// v2LogFrame декодирует v2LogFixtureHex, сверяет контрольную сумму SHA-256
+// и возвращает байты журнала версии 2.
 func v2LogFrame(t *testing.T) []byte {
 	t.Helper()
 	raw, err := hex.DecodeString(v2LogFixtureHex)
@@ -52,8 +52,8 @@ func v2LogFrame(t *testing.T) []byte {
 	return raw
 }
 
-// Зарезервированные теги Data версии 1, отвергаемые декодером: 0 — nil
-// interface исторического формата, 4 — gob-обёртка произвольных типов.
+// Декодер Data версии 1 отклоняет зарезервированные теги прежнего формата.
+// Тег 0 обозначал интерфейс со значением nil, тег 4 — значение в формате gob.
 const (
 	reservedTagNil byte = 0
 	reservedTagGob byte = 4
@@ -78,8 +78,8 @@ type logDataTagCase struct {
 	want []byte
 }
 
-// logDataTagCases покрывает поддерживаемые теги, включая различие
-// nil/empty и одинаковые байты под разными типами записи.
+// logDataTagCases охватывает все поддерживаемые теги, различие между nil
+// и пустым срезом, а также одинаковые данные в записях разных типов.
 func logDataTagCases() []logDataTagCase {
 	return []logDataTagCase{
 		{"nil []byte у команды", contract.LogCommand, nil, logDataTagNilBytes, nil},
@@ -102,8 +102,9 @@ func requireSameData(t *testing.T, got, want []byte) {
 	}
 }
 
-// TestLogDataTagsRoundTrip: каждый тег кодируется канонически и читается
-// тем же значением; nil []byte и пустой []byte различаются во всех путях.
+// TestLogDataTagsRoundTrip проверяет выбор тега при кодировании
+// и восстановление значения Data с сохранением различия между nil
+// и пустым срезом.
 func TestLogDataTagsRoundTrip(t *testing.T) {
 	for _, tc := range logDataTagCases() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -120,8 +121,8 @@ func TestLogDataTagsRoundTrip(t *testing.T) {
 	}
 }
 
-// TestLogDataBytesAreOwned: байтовые теги не делят память ни с входом
-// кодировщика, ни с буфером, из которого читает декодер.
+// TestLogDataBytesAreOwned проверяет, что изменение исходного среза
+// или результата декодирования не затрагивает закодированные байты Data.
 func TestLogDataBytesAreOwned(t *testing.T) {
 	for _, typ := range []contract.LogType{contract.LogCommand, contract.LogConfiguration} {
 		source := []byte{1, 2, 3}
@@ -145,10 +146,10 @@ func TestLogDataBytesAreOwned(t *testing.T) {
 	}
 }
 
-// TestLogDataDecodeRejects: неизвестные версия и тег, зарезервированные
-// теги 0 и 4, лишние байты у тега 1, пустой тег 3, тег 3 вне LogCommand,
-// неканонический непустой тег 2 у LogCommand, обрезанная Data — ошибка без
-// значения, а не nil-команда.
+// TestLogDataDecodeRejects проверяет, что при нарушении формата Data
+// декодер возвращает nil и ошибку. Тест охватывает неполный заголовок,
+// неизвестную версию, неизвестные и зарезервированные теги и недопустимые
+// сочетания тега, длины данных и типа записи.
 func TestLogDataDecodeRejects(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -186,10 +187,10 @@ func TestLogDataDecodeRejects(t *testing.T) {
 	}
 }
 
-// TestLogCommandBytesSkipGob: штатная запись непустых байтов команды идёт
-// тегом 3 без кодирования полей — при добавлении, повторе суффикса,
-// замене суффикса и полной перезаписи в FileStorage и MapStorage. Байты
-// Data кадра равны исходным байтам команды.
+// TestLogCommandBytesSkipGob сверяет поле Data после RewriteLog в FileStorage
+// и MapStorage. За версией 1 и тегом 3 должны следовать исходные байты команды.
+// Для FileStorage тест также проверяет, что повтор суффикса обходится без
+// записи на диск, а его замена требует одной записи.
 func TestLogCommandBytesSkipGob(t *testing.T) {
 	first := []contract.LogEntry{
 		{Index: 1, Term: 1, Type: contract.LogCommand, Data: []byte("c1")},
@@ -231,8 +232,8 @@ func TestLogCommandBytesSkipGob(t *testing.T) {
 	}
 }
 
-// newTestFileStorage открывает хранилище в dir штатными функциями
-// ввода-вывода без log.Fatalf при загрузке.
+// newTestFileStorage открывает хранилище в dir и завершает тест,
+// если loadAll возвращает ошибку.
 func newTestFileStorage(t *testing.T, dir string) *FileStorage {
 	t.Helper()
 	fs := newFileStorage(dir, defaultWriteSeam(), defaultReadSeam())
@@ -252,9 +253,9 @@ func tagSetEntries() []contract.LogEntry {
 	return entries
 }
 
-// TestFileAndMapStorageSameTags: один набор записей со всеми тегами даёт в
-// FileStorage и MapStorage одинаковое кодированное представление и
-// одинаковый результат LoadLog, в том числе после переоткрытия файла.
+// TestFileAndMapStorageSameTags сравнивает кодирование всех поддерживаемых
+// тегов Data в FileStorage и MapStorage. Результат LoadLog сверяется
+// с исходными записями, в том числе после повторного открытия FileStorage.
 func TestFileAndMapStorageSameTags(t *testing.T) {
 	entries := tagSetEntries()
 	cases := logDataTagCases()
@@ -298,8 +299,8 @@ func TestFileAndMapStorageSameTags(t *testing.T) {
 	}
 }
 
-// TestRestoredCommandBytesAreStable: восстановленные из журнала байты
-// команды при повторном кодировании дают побайтово ту же Data.
+// TestRestoredCommandBytesAreStable проверяет, что декодирование и повторное
+// кодирование команды сохраняют поле Data с точностью до байта.
 func TestRestoredCommandBytesAreStable(t *testing.T) {
 	live := encodeLogData(contract.LogCommand, []byte("KVC1\x01\x02-same"))
 	restored, err := decodeLogData(contract.LogCommand, live)
@@ -312,7 +313,7 @@ func TestRestoredCommandBytesAreStable(t *testing.T) {
 	}
 }
 
-// fileState — содержимое и время изменения файла журнала.
+// fileState хранит контрольную сумму SHA-256, время изменения и размер файла.
 type fileState struct {
 	sum   [sha256.Size]byte
 	mtime int64
@@ -332,10 +333,10 @@ func readFileState(t *testing.T, path string) fileState {
 	return fileState{sum: sha256.Sum256(raw), mtime: info.ModTime().UnixNano(), size: info.Size()}
 }
 
-// TestRestartedSuffixIsNoop (AC4): ведомый с целым журналом получает
-// от перезапущенного лидера тот же суффикс уже как восстановленные []byte:
-// Writes=0, BytesWritten=0, файл не изменён. Реальное изменение байта,
-// терма или типа записи совпадением не считается и переписывает журнал.
+// TestRestartedSuffixIsNoop проверяет повторную передачу совпадающего
+// суффикса после перезапуска лидера. Если в журнале ведомого нет обрыва,
+// файл остаётся прежним, а Writes и BytesWritten равны нулю. Изменение
+// байта команды, терма или типа записи приводит к перезаписи журнала.
 func TestRestartedSuffixIsNoop(t *testing.T) {
 	live := []contract.LogEntry{
 		{Index: 0, Term: 0, Type: contract.LogNoop, Data: nil},
@@ -416,8 +417,8 @@ func TestRestartedSuffixIsNoop(t *testing.T) {
 	}
 }
 
-// TestEncodedSuffixEqualDetectsEveryField: точное сравнение суффикса
-// различает индекс, терм, тип и каждый байт Data.
+// TestEncodedSuffixEqualDetectsEveryField проверяет, что при сравнении
+// суффиксов учитываются индекс, терм, тип записи и байты Data.
 func TestEncodedSuffixEqualDetectsEveryField(t *testing.T) {
 	base, err := encodeLogEntries([]contract.LogEntry{
 		{Index: 5, Term: 2, Type: contract.LogCommand, Data: []byte("abc")},
@@ -445,9 +446,9 @@ func TestEncodedSuffixEqualDetectsEveryField(t *testing.T) {
 	}
 }
 
-// TestMapStorageLogMemoryIsIndependent: MapStorage не делит память с
-// записанными и загруженными срезами; LoadLog→StoreLogEntries оставляет
-// журнал прежним.
+// TestMapStorageLogMemoryIsIndependent проверяет, что изменение исходных
+// или прочитанных срезов не затрагивает журнал MapStorage. Повторное
+// сохранение записей из LoadLog оставляет журнал без изменений.
 func TestMapStorageLogMemoryIsIndependent(t *testing.T) {
 	source := []byte("command")
 	ms := NewMapStorage()
@@ -470,9 +471,9 @@ func TestMapStorageLogMemoryIsIndependent(t *testing.T) {
 	}
 }
 
-// TestLoadAllRejectsLogV2Unchanged (AC1): реальный журнал версии 2 сборки C
-// отвергается до применения записей; файл не изменяется ни по байтам, ни
-// по времени изменения.
+// TestLoadAllRejectsLogV2Unchanged проверяет, что loadAll отклоняет журнал
+// версии 2 без загрузки записей в кэш. Контрольная сумма SHA-256, размер
+// и время изменения файла должны остаться прежними.
 func TestLoadAllRejectsLogV2Unchanged(t *testing.T) {
 	dir := t.TempDir()
 	writeDatFile(t, dir, _logFileName, v2LogFrame(t))
@@ -495,8 +496,10 @@ func TestLoadAllRejectsLogV2Unchanged(t *testing.T) {
 	}
 }
 
-// TestLoadAllRejectsUnknownLogVersions: версии 0, 1, 2, 4 и 0xffff с
-// целой CRC заголовка отвергаются; поддерживается только 3.
+// TestLoadAllRejectsUnknownLogVersions проверяет, что decodeLogFile
+// для формата версии 3 отклоняет заголовки с версиями 0, 1, 2, 4 и 0xffff
+// даже после пересчёта CRC. Журнал версии 4 в FileStorage разбирает
+// отдельная функция scanAtomicFile.
 func TestLoadAllRejectsUnknownLogVersions(t *testing.T) {
 	file := mustEncodeFile(t, []contract.LogEntry{{Index: 0, Term: 0, Type: contract.LogNoop}})
 	for _, version := range []uint16{0, 1, 2, 4, 0xffff} {
@@ -511,8 +514,8 @@ func TestLoadAllRejectsUnknownLogVersions(t *testing.T) {
 	}
 }
 
-// TestLogV2BatchInV3FileRejected: пакет с сигнатурой и маркером версии 2
-// после заголовка версии 3 — повреждение, а не fallback к старому формату.
+// TestLogV2BatchInV3FileRejected проверяет, что decodeLogFile считает
+// файл повреждённым, если за заголовком версии 3 следует пакет версии 2.
 func TestLogV2BatchInV3FileRejected(t *testing.T) {
 	v2 := v2LogFrame(t)
 	header := encodeLogFileHeader()
@@ -521,8 +524,9 @@ func TestLogV2BatchInV3FileRejected(t *testing.T) {
 	requireCorruption(t, err)
 }
 
-// TestNewFileStorageFatalOnLogV2: публичный конструктор на журнале версии 2
-// завершает процесс с сообщением о версии и не изменяет файл.
+// TestNewFileStorageFatalOnLogV2 проверяет, что при открытии журнала версии 2
+// NewFileStorage завершает процесс с сообщением о версии и сохраняет файл
+// без изменений.
 func TestNewFileStorageFatalOnLogV2(t *testing.T) {
 	if os.Getenv("STORE_LOG_V2_HELPER") == "1" {
 		NewFileStorage(os.Getenv("STORE_LOG_V2_DIR"))
@@ -547,8 +551,8 @@ func TestNewFileStorageFatalOnLogV2(t *testing.T) {
 	}
 }
 
-// rawLogFile собирает файл версии 3 из одного пакета с записями заданного
-// типа и произвольной Data; CRC согласованы.
+// rawLogFile собирает файл версии 3 с одним пакетом, записями заданного
+// типа и произвольным содержимым Data. Все контрольные суммы верны.
 func rawLogFile(t *testing.T, typ contract.LogType, data ...[]byte) []byte {
 	t.Helper()
 	var body []byte
@@ -560,10 +564,10 @@ func rawLogFile(t *testing.T, typ contract.LogType, data ...[]byte) []byte {
 	return append(header[:], buildLogPacket(t, body, uint64(len(data)))...)
 }
 
-// TestLoadLogRejectsBadDataTags (AC5): структурно целый пакет с Data,
-// нарушающей теги, открывается (Data декодируется отложенно), но LoadLog
-// возвращает ошибку повреждения и ни одной записи; неизвестное значение не
-// превращается в nil-команду. Включая зарезервированные теги 0 и 4.
+// TestLoadLogRejectsBadDataTags проверяет отложенное декодирование Data
+// в журнале версии 3. Если структура пакета верна, хранилище открывается
+// даже при повреждённом поле Data. В этом случае LoadLog возвращает
+// ошибку errLogCorrupt без записей, в том числе для тегов 0 и 4.
 func TestLoadLogRejectsBadDataTags(t *testing.T) {
 	cases := []struct {
 		name string
@@ -599,8 +603,8 @@ func TestLoadLogRejectsBadDataTags(t *testing.T) {
 	}
 }
 
-// TestLogV3CorruptTagByteFailsCRC: порча байта тега в записанном файле без
-// пересчёта CRC отвергается при загрузке как повреждение пакета.
+// TestLogV3CorruptTagByteFailsCRC проверяет, что изменение тега без
+// пересчёта CRC приводит к ошибке повреждения пакета уже при загрузке файла.
 func TestLogV3CorruptTagByteFailsCRC(t *testing.T) {
 	dir := t.TempDir()
 	fs := newTestFileStorage(t, dir)

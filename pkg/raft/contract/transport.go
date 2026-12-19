@@ -5,21 +5,25 @@ import (
 	"io"
 )
 
-// ErrNotImplemented возвращается для RPC-методов, которые ещё не реализованы
-// (TimeoutNow, InstallSnapshot, AppendEntriesPipeline).
+// ErrNotImplemented означает, что реализация не поддерживает операцию.
+// Оба транспорта возвращают эту ошибку при вызове AppendEntriesPipeline,
+// а CommitChannelFSM — при вызовах Snapshot и Restore.
 var ErrNotImplemented = errors.New("raft: not implemented")
 
-// ErrNotReachable возвращается при попытке отправки RPC узлу, который не подключён
-// или отключён от данного транспорта.
+// ErrNotReachable означает, что во внутрипроцессном транспорте нет
+// подключения к соседу. Если TCP-транспорту неизвестен адрес соседа,
+// он возвращает отдельную ошибку с идентификатором узла.
 var ErrNotReachable = errors.New("raft: peer not reachable")
 
-// TimeoutNowRequest — RPC-запрос от лидера узлу-цели с требованием
-// немедленно начать выборы (без PreVote).
+// TimeoutNowRequest — запрос лидера к выбранному ведомому при передаче
+// лидерства. Ведомый должен сразу начать выборы без предварительного
+// голосования.
 type TimeoutNowRequest struct {
 	RPCHeader
 }
 
-// TimeoutNowResponse — ответ на TimeoutNowRequest.
+// TimeoutNowResponse сообщает терм узла и указывает, начал ли он
+// выборы по запросу TimeoutNow.
 type TimeoutNowResponse struct {
 	RPCHeader
 
@@ -27,7 +31,13 @@ type TimeoutNowResponse struct {
 	Term    int
 }
 
-// InstallSnapshotRequest — запрос на установку снимка от лидера.
+// InstallSnapshotRequest содержит терм и идентификатор лидера,
+// индекс и терм последней записи снимка (LastLogIndex и LastLogTerm).
+// Configuration содержит конфигурацию кластера в формате gob,
+// ConfigIndex — индекс этой конфигурации.
+//
+// Данные снимка передаются отдельным потоком через io.Reader.
+// DataSize задаёт размер потока от 1 байта до 1 ГиБ включительно.
 type InstallSnapshotRequest struct {
 	RPCHeader
 
@@ -44,7 +54,9 @@ func (r *InstallSnapshotRequest) GetRPCHeader() RPCHeader {
 	return r.RPCHeader
 }
 
-// InstallSnapshotResponse — ответ на установку снимка.
+// InstallSnapshotResponse содержит текущий терм получателя и результат
+// установки снимка. Success может быть равен true и без восстановления,
+// если зафиксированные записи уже покрывают границу снимка.
 type InstallSnapshotResponse struct {
 	RPCHeader
 
@@ -59,62 +71,56 @@ func (r *InstallSnapshotResponse) GetRPCHeader() RPCHeader {
 // ServerID — тип для идентификатора (ID) сервера в кластере Raft.
 type ServerID int
 
-// ServerAddress — тип для адреса сервера.
-// Для in-memory транспорта это произвольное имя (например "raft-0").
-// Для TCP транспорта это строка вида "host:port".
+// ServerAddress задаёт адрес узла. Внутрипроцессный транспорт использует
+// произвольное имя, например "raft-0", а TCP-транспорт — адрес вида "host:port".
 type ServerAddress string
 
-// RPCResponse содержит ответ на RPC-вызов: либо Reply, либо Error.
-//
-// Reply — указатель на структуру ответа (*AppendEntriesReply, *RequestVoteReply).
-// Error — транспортная ошибка (ErrRaftShutdown, ErrEnqueueTimeout).
-// Логические ошибки Raft (term above, conflict) приходят в Reply, не в Error.
+// RPCResponse содержит результат обработки RPC. При ошибке поле Reply
+// может быть заполнено вместе с Error, поэтому сначала проверяют Error.
+// При успешном обмене Reply указывает на структуру ответа, в которой
+// узел сообщает, например, об отказе в голосовании или конфликте журналов.
 type RPCResponse struct {
 	Reply any
 	Error error
 }
 
-// RPC — входящий RPC-запрос, полученный через Consumer().
+// RPC представляет входящий запрос. Поле Command содержит указатель
+// на аргументы запроса. По их типу выбирается обработчик. Для
+// InstallSnapshot поле Reader содержит поток данных снимка,
+// для остальных запросов оно равно nil.
 //
-// Command — указатель на структуру аргументов (*AppendEntriesArgs,
-// *RequestVoteArgs и т.д.). Обработчик отправляет по типу Command.
-//
-// Reader — io.Reader для streaming-данных (InstallSnapshot).
-// В текущей реализации не используется.
-//
-// RespChan — одноразовый канал ёмкостью 1. Обработчик ОБЯЗАН отправить
-// ровно одно RPCResponse в RespChan и закрыть/не закрывать канал —
-// отправитель не читает после первого ответа. Неотправленный ответ
-// приведёт к таймауту в serveConn или блокировке отправителя.
+// Для каждого запроса транспорт создаёт канал RespChan с буфером
+// на один ответ. Обработчик отправляет в него ровно один RPCResponse.
+// Транспорт может прекратить ожидание до получения ответа при остановке
+// или истечении лимита времени.
 type RPC struct {
 	Command  any
 	Reader   io.Reader
 	RespChan chan<- RPCResponse
 }
 
-// AppendPipeline — интерфейс для конвейерной отправки AppendEntries.
-// Позволяет отправлять несколько AppendEntries без ожидания ответа,
-// а затем асинхронно читать ответы через Consumer().
-// В текущей реализации возвращает ErrNotImplemented.
+// AppendPipeline позволяет отправить несколько запросов AppendEntries
+// подряд и получить ответы через Consumer. Оба транспорта возвращают
+// ErrNotImplemented при вызове AppendEntriesPipeline.
 type AppendPipeline interface {
 	AppendEntries(AppendEntriesArgs) (AppendEntriesReply, error)
 	Consumer() <-chan RPCResponse
 	Close() error
 }
 
-// Transport — абстракция сетевого уровня Raft.
+// Transport обеспечивает обмен RPC между узлами Raft. Методы можно
+// вызывать из нескольких горутин. Отправитель ждёт ответа или ошибки
+// в пределах времени, которое задаёт реализация транспорта.
 //
-// ConsensusModule использует Transport для отправки RPC запросов узлам
-// и получения входящих RPC через Consumer().
+// Метод Close определён в интерфейсе raft.TransportManager. При остановке
+// транспорта канал входящих запросов Consumer остаётся открытым.
+// Получатель прекращает чтение по собственному сигналу остановки.
 //
-// Контракты:
-//   - Все методы потокобезопасны.
-//   - После Close() все методы возвращают ErrRaftShutdown или транспортную
-//     ошибку (зависит от реализации).
-//   - AppendEntries и RequestVote — блокирующие; таймаут определяется
-//     реализацией (t.timeout).
-//   - Transport не управляет жизненным циклом соединений — Consumer() не
-//     закрывается при Close(). Читатель выходит по shutdownCh.
+// После остановки внутрипроцессный транспорт возвращает ErrRaftShutdown
+// при отправке обычных RPC. TCP-транспорт может вернуть ошибку поиска
+// соседа или сетевого обмена. Consumer и LocalAddr по-прежнему возвращают
+// канал и локальный адрес. SetHeartbeatHandler устанавливает обработчик
+// пульса без возврата ошибки.
 type Transport interface {
 	// Consumer возвращает небуферизированный канал входящих RPC (cap == 0).
 	// ConsensusModule читает из него в горутине runRPCReader.

@@ -3,6 +3,8 @@ package raft
 import (
 	"fmt"
 	"time"
+
+	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
 // applyBatch применяет все LogCommand записи из батча за один вызов
@@ -85,6 +87,7 @@ func (cm *ConsensusModule) processLogs(commitIndex int) {
 	startTimeNow := time.Now()
 	defer func() { cm.latency.processLogs.observe(time.Since(startTimeNow)) }()
 	cm.mu.Lock()
+	commitIndex = min(commitIndex, cm.cmState.commitIndex)
 	if commitIndex <= cm.cmState.lastApplied {
 		cm.mu.Unlock()
 		return
@@ -113,12 +116,15 @@ func (cm *ConsensusModule) processLogs(commitIndex int) {
 //
 // После возврата из применения батча публикует отметку фактически
 // применённого индекса (publishFsmApplied): это единственная точка
-// продвижения cmState.fsmAppliedIndex в штатной работе.
+// продвижения cmState.fsmAppliedIndex при обычном применении.
+// Установка снимка обновляет её в этой же горутине после Restore.
 func (cm *ConsensusModule) runFSM() {
 	batchingFSM, supportsBatch := cm.fsm.(BatchingFSM)
+	barrierIndex := -1
 	for {
 		select {
 		case batch := <-cm.fsmMutateCh:
+			batch = filterSnapshotBatch(batch, barrierIndex)
 			// Замер охватывает только применение батча к FSM:
 			// прежний defer на выходе измерял время жизни горутины.
 			// Наблюдение — атомарная операция, мьютексов не захватывает.
@@ -130,6 +136,10 @@ func (cm *ConsensusModule) runFSM() {
 			}
 			cm.latency.fsmApply.observe(time.Since(start))
 			cm.publishFsmApplied(batch)
+		case req := <-cm.fsmRestoreCh:
+			if cm.handleFsmRestore(req) {
+				barrierIndex = req.meta.Index
+			}
 		case req := <-cm.fsmSnapshotCh:
 			cm.handleFsmSnapshot(req)
 		case <-cm.shutdownCh:
@@ -158,10 +168,10 @@ func (cm *ConsensusModule) publishFsmApplied(batch []*commitTuple) {
 	}
 	batchMax := batch[len(batch)-1].log.Index
 	cm.mu.Lock()
+	defer cm.mu.Unlock()
 	if batchMax > cm.cmState.fsmAppliedIndex {
 		cm.cmState.fsmAppliedIndex = batchMax
 	}
-	cm.mu.Unlock()
 }
 
 // sendBatch собирает под-батч записей журнала от start до end включительно
@@ -181,6 +191,7 @@ func (cm *ConsensusModule) sendBatch(start, end int) {
 		delete(cm.leaderState.inflight, idx)
 		if idx > cm.cmState.lastLogIndex {
 			cm.counters.sendBatchEntrySkipped.Add(1)
+			failSkippedFuture(future)
 			continue
 		}
 		pos := cm.logPositionLocked(idx)
@@ -192,6 +203,7 @@ func (cm *ConsensusModule) sendBatch(start, end int) {
 				)
 			}
 			cm.counters.sendBatchEntrySkipped.Add(1)
+			failSkippedFuture(future)
 			continue
 		}
 		// Защита от применения чужой записи: для idx ниже первого индекса
@@ -205,6 +217,7 @@ func (cm *ConsensusModule) sendBatch(start, end int) {
 				)
 			}
 			cm.counters.sendBatchEntrySkipped.Add(1)
+			failSkippedFuture(future)
 			continue
 		}
 		// Копия значения записи журнала под cm.mu обязательна:
@@ -225,6 +238,11 @@ func (cm *ConsensusModule) sendBatch(start, end int) {
 		select {
 		case cm.fsmMutateCh <- batch:
 		case <-cm.shutdownCh:
+			for _, ct := range batch {
+				if ct.future != nil {
+					ct.future.respond(contract.ErrRaftShutdown)
+				}
+			}
 			return
 		}
 	}

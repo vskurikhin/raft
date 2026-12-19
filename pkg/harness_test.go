@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,76 +27,59 @@ func init() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 }
 
-// Именованные бюджеты и периоды опроса system-харнесса: выводятся из
-// констант протокола, литеральные длительности в ожиданиях запрещены.
+// Интервалы опроса и время ожидания операций на тестовом стенде.
 const (
-	// _pollInterval — период опроса примитивов ожидания (класс _pollInterval
-	// корневого харнесса, 10 мс).
+	// _pollInterval — пауза между проверками готовности сервиса
+	// или наличия единственного лидера.
 	_pollInterval = 10 * time.Millisecond
 
-	// _testReelectionTimeout — база тайм-аута выборов тестовых приспособлений.
-	// Независима от продуктового умолчания raft.DefaultReelectionTimeout:
-	// системные сценарии сохраняют исходный профиль 430 мс независимо от
-	// будущей смены продуктовой базы (TASK-1010-2). Профиль 430/33/20/50 мс
-	// проходит ValidateTiming (430 >= 10·33, 20 <= 43, 50 <= 430).
+	// _testReelectionTimeout задаёт базовый интервал перевыборов на стенде
+	// независимо от значения raft.DefaultReelectionTimeout.
 	_testReelectionTimeout = 430 * time.Millisecond
 
-	// _maxElectionTimeout — максимальный тайм-аут выборов:
-	// 2*_testReelectionTimeout = 860 мс.
+	// _maxElectionTimeout — верхняя граница случайного интервала до выборов.
 	_maxElectionTimeout = 2 * _testReelectionTimeout
 
-	// _maxReplicationBackoff — потолок задержки повторов репликации
-	// (1000 мс). Дублирует не экспортированное значение пакета raft;
-	// при рассинхроне источник истины — raft_cm_replication.go.
+	// _maxReplicationBackoff — верхняя граница задержки между попытками
+	// репликации при периоде пульса 33 мс на стенде.
 	_maxReplicationBackoff = 1000 * time.Millisecond
 
-	// _singleLeaderBudget — бюджет схождения к единственному лидеру:
-	// два worst-case выборов (2*_maxElectionTimeout + раунд Pre-Vote)
-	// плюс задержка step-down призрачного лидера прежнего терма,
-	// ограниченная потолком задержки повторов: 3*860 + 1000 ≈ 3580 мс (3.6 с).
+	// _singleLeaderBudget задаёт время ожидания единственного лидера.
+	// В расчёт входят три максимальных интервала выборов и максимальная
+	// задержка перед повторной попыткой репликации.
 	_singleLeaderBudget = 3*_maxElectionTimeout + _maxReplicationBackoff
 
-	// _serviceReadyBudget — бюджет ожидания готовности перезапущенного
-	// сервиса (подъём HTTP-слушателя и Raft-узла новой инкарнации);
-	// принят равным _singleLeaderBudget: готовность не требует лидера,
-	// поэтому запас относительно worst-case подъёма кратный.
+	// _serviceReadyBudget задаёт время, в течение которого стенд
+	// повторяет проверку готовности сервиса после перезапуска.
 	_serviceReadyBudget = _singleLeaderBudget
 
-	// _serviceProbeTimeout — тайм-аут одного HTTP-пробника готовности
-	// (тот же порядок, что у клиентских запросов харнесса: 1.8 с).
+	// _serviceProbeTimeout ограничивает время одного HTTP-запроса
+	// для проверки готовности сервиса.
 	_serviceProbeTimeout = 1800 * time.Millisecond
 
-	// _clientOpTimeout — тайм-аут контекста клиентских операций Put/Get
-	// (1.8 с); тот же порядок величины, что у пробника
-	// готовности сервиса (_serviceProbeTimeout).
+	// _clientOpTimeout ограничивает время выполнения Put, ConsensusGet,
+	// WeakGet и Delete с учётом повторных запросов.
 	_clientOpTimeout = 1800 * time.Millisecond
 
-	// _clientOpTimeoutCAS — тайм-аут контекста CAS (2.4 с);
-	// увеличенный относительно Put/Get запас.
+	// _clientOpTimeoutCAS ограничивает время выполнения CAS с учётом повторных запросов.
 	_clientOpTimeoutCAS = 2400 * time.Millisecond
 
-	// _clientOpTimeoutProbe — тайм-аут контекста Get-пробников:
-	// проверка отсутствия ключа и одиночный запрос в ожидании
-	// значения (1.5 с).
+	// _clientOpTimeoutProbe ограничивает время одного чтения при проверке
+	// отсутствия ключа или ожидании заданного значения в WaitForKeyValue.
 	_clientOpTimeoutProbe = 1500 * time.Millisecond
 
-	// _clientOpTimeoutShort — короткий дедлайн Get в контроле истечения
-	// тайм-аута клиентом (0.9 с): сервис с отключёнными
-	// ответами не успевает зафиксировать команду за это время.
+	// _clientOpTimeoutShort задаёт срок действия контекста в проверках,
+	// которые ожидают ошибку context.DeadlineExceeded.
 	_clientOpTimeoutShort = 900 * time.Millisecond
 
-	// _waitKeyValueBudget — бюджет схождения значения ключа
-	// в ожидании WaitForKeyValue (2 с).
+	// _waitKeyValueBudget задаёт время, отведённое на повторные чтения
+	// в WaitForKeyValue до заключительной проверки.
 	_waitKeyValueBudget = 2 * time.Second
 )
 
-// Harness Тестовый стенд для системного тестирования kvservice и клиента.
-//
-// Владение состоянием: kvServiceAddrs, connected и
-// alive защищены h.mu — адреса сервисов меняются при рестарте на :0
-// (новый порт), поэтому читатели обязаны брать их под блокировкой.
-// Инвариант границ: h.mu не удерживается через блокирующие
-// операции жизненного цикла (Shutdown сервисов, ConnectToRaftPeer).
+// Harness — стенд для системных тестов службы KV и её клиента.
+// Мьютекс h.mu защищает адреса сервисов и признаки их работы и подключения.
+// Перед остановкой сервиса или подключением к соседям стенд освобождает h.mu.
 type Harness struct {
 	mu sync.Mutex
 
@@ -109,7 +93,8 @@ type Harness struct {
 	// сервисы KV принимают клиентские команды.
 	kvServiceAddrs []string
 
-	storage []*store.MapStorage
+	storage   []*store.MapStorage
+	snapshots []*harnessSnapshots
 
 	t *testing.T
 
@@ -137,6 +122,7 @@ func NewHarness(t *testing.T, n int) *Harness {
 	connected := make([]bool, n)
 	alive := make([]bool, n)
 	storage := make([]*store.MapStorage, n)
+	snapshots := make([]*harnessSnapshots, n)
 
 	// Создать все экземпляры KVService, входящие в этот кластер.
 	for i := range n {
@@ -148,7 +134,8 @@ func NewHarness(t *testing.T, n int) *Harness {
 		}
 
 		storage[i] = store.NewMapStorage()
-		kvss[i] = newKVServiceWithTestProfile(t, i, peerIds, storage[i], ready)
+		snapshots[i] = &harnessSnapshots{InmemSnapshot: store.NewInmemSnapshot()}
+		kvss[i] = newKVServiceWithTestProfile(t, i, peerIds, storage[i], snapshots[i], ready)
 		alive[i] = true
 	}
 
@@ -185,33 +172,39 @@ func NewHarness(t *testing.T, n int) *Harness {
 		connected:      connected,
 		alive:          alive,
 		storage:        storage,
+		snapshots:      snapshots,
 		ctx:            ctx,
 		ctxCancel:      ctxCancel,
 	}
 	return h
 }
 
-// newKVServiceWithTestProfile создаёт KVService на тестовом временном
-// профиле (база перевыборов _testReelectionTimeout), независимо от
-// продуктового умолчания raft.DefaultReelectionTimeout. TCP-транспорт
-// создаётся тем же способом, что в прежней обёртке NewKVService
-// (transp.NewTCPTransport(":0", ...)); ошибка проверяется. Владение
-// транспортом передаётся существующему Server, закрываемому Shutdown.
-func newKVServiceWithTestProfile(t *testing.T, id int, peerIds []int, storage *store.MapStorage, ready chan any) *kvservice.KVService {
+// newKVServiceWithTestProfile создаёт сервис с базовым интервалом выборов
+// _testReelectionTimeout и обязательным атомарным хранением. При каждом
+// создании проверяет, что EnableManagedRetention успешно вызван ровно раз.
+// Порт TCP назначает система. Сервер закрывает транспорт при остановке.
+func newKVServiceWithTestProfile(t *testing.T, id int, peerIds []int, storage *store.MapStorage, snapshots *harnessSnapshots, ready chan any) *kvservice.KVService {
 	t.Helper()
 	transport, err := transp.NewTCPTransport(":0", transp.TCPTimeouts{}, 0)
 	if err != nil {
 		t.Fatalf("newKVServiceWithTestProfile(%d): failed to create TCP transport: %v", id, err)
 	}
-	return kvservice.New(&kvservice.Config{
+	before := snapshots.enabled.Load()
+	kvs := kvservice.New(&kvservice.Config{
 		Config: raft.Config{
-			ReelectionTimeout: _testReelectionTimeout,
-			ServerID:          id,
-			PeerIds:           peerIds,
-			Storage:           storage,
-			Transport:         transport,
+			ReelectionTimeout:    _testReelectionTimeout,
+			ServerID:             id,
+			PeerIds:              peerIds,
+			Storage:              storage,
+			SnapshotStore:        snapshots,
+			RequireAtomicStorage: true,
+			Transport:            transport,
 		},
 	}, ready)
+	if snapshots.enabled.Load() != before+1 {
+		t.Fatal("constructor did not select atomic managed snapshots")
+	}
+	return kvs
 }
 
 func (h *Harness) DisconnectServiceFromPeers(id int) {
@@ -245,9 +238,8 @@ func (h *Harness) ReconnectServiceToPeers(id int) {
 	h.mu.Unlock()
 }
 
-// clientAddr переводит фактический адрес слушателя сервиса
-// (":0" даёт вид "[::]:PORT" — wildcard, непригодный для набора)
-// в адрес "localhost:PORT", по которому обращаются тестовые клиенты.
+// clientAddr возвращает адрес для тестового клиента в формате localhost:порт.
+// Порт берётся из фактического адреса HTTP-сервера.
 func clientAddr(t *testing.T, kvs *kvservice.KVService) string {
 	t.Helper()
 	addr := kvs.GetHTTPListenAddr()
@@ -261,8 +253,7 @@ func clientAddr(t *testing.T, kvs *kvservice.KVService) string {
 	return net.JoinHostPort("localhost", port)
 }
 
-// aliveSnapshot возвращает копию среза alive, снятую под h.mu.
-// Контракт: вызывается БЕЗ удерживаемой h.mu.
+// aliveSnapshot возвращает копию alive. Метод сам захватывает h.mu.
 func (h *Harness) aliveSnapshot() []bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -271,8 +262,7 @@ func (h *Harness) aliveSnapshot() []bool {
 	return out
 }
 
-// connectedSnapshot возвращает копию среза connected, снятую под h.mu.
-// Контракт: вызывается БЕЗ удерживаемой h.mu.
+// connectedSnapshot возвращает копию connected. Метод сам захватывает h.mu.
 func (h *Harness) connectedSnapshot() []bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -281,9 +271,8 @@ func (h *Harness) connectedSnapshot() []bool {
 	return out
 }
 
-// aliveAddrs возвращает копию адресов работающих сервисов, снятую под
-// h.mu. Копия обязательна: срез h.kvServiceAddrs обновляется при
-// рестарте сервиса на новом порту.
+// aliveAddrs возвращает копию адресов работающих сервисов под защитой h.mu.
+// Перезапуск сервиса может изменить его адрес на стенде.
 func (h *Harness) aliveAddrs() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -296,9 +285,8 @@ func (h *Harness) aliveAddrs() []string {
 	return addrs
 }
 
-// CrashService «аварийно завершает» работу сервиса, отключая его от всех
-// соседних узлов, а затем корректно останавливая. Этот экземпляр сервиса
-// больше не будет использоваться.
+// CrashService имитирует сбой сервиса. Стенд отключает узел от соседей
+// и останавливает сервис, сохраняя данные для перезапуска.
 func (h *Harness) CrashService(id int) {
 	tlog("Crash %d", id)
 	h.DisconnectServiceFromPeers(id)
@@ -310,8 +298,8 @@ func (h *Harness) CrashService(id int) {
 	}
 }
 
-// RestartService «перезапускает» сервис, создавая новый экземпляр и
-// подключая его к соседним узлам.
+// RestartService заново создаёт сервис с сохранёнными данными, подключает
+// его к работающим соседям, обновляет адрес и ждёт готовности.
 func (h *Harness) RestartService(id int) {
 	if h.aliveSnapshot()[id] {
 		log.Fatalf("id=%d is alive in RestartService", id)
@@ -325,7 +313,7 @@ func (h *Harness) RestartService(id int) {
 		}
 	}
 	ready := make(chan any)
-	h.kvCluster[id] = newKVServiceWithTestProfile(h.t, id, peerIds, h.storage[id], ready)
+	h.kvCluster[id] = newKVServiceWithTestProfile(h.t, id, peerIds, h.storage[id], h.snapshots[id], ready)
 	// Рестарт на ":0" даёт НОВЫЙ порт: адрес сервиса обязан быть обновлён,
 	// иначе клиенты, собранные из kvServiceAddrs, обращались бы к порту
 	// прежней инкарнации.
@@ -346,24 +334,12 @@ func (h *Harness) RestartService(id int) {
 	h.waitForServiceReady(id)
 }
 
-// waitForServiceReady ждёт готовности перезапущенного сервиса по
-// наблюдаемому признаку R1 ∧ R2 ∧ R3:
+// waitForServiceReady ждёт готовности сервиса после перезапуска.
+// Стенд сверяет порт HTTP с сохранённым адресом, проверяет наличие
+// адреса транспорта Raft и отправляет GET /verifyleader/ напрямую узлу.
 //
-//   - R1: GetHTTPListenAddr() != "" и выведенный из него localhost:<port>
-//     совпадает с h.kvServiceAddrs[id] (адрес инкарнации обновлён);
-//   - R2: GetRaftListenAddr() != nil (слушатель Raft-транспорта открыт);
-//   - R3: GET /verifyleader/ возвращает 200 и тело, декодируемое
-//     в api.StatusResponse со статусом StatusOK либо StatusNotLeader —
-//     обработчик проходит через VerifyLeader, поэтому завершённый
-//     round-trip доказывает и обслуживание HTTP, и отзывчивость
-//     Raft-узла. Оба статуса допустимы: роль узла к готовности
-//     отношения не имеет. Не-готовность — только отказ соединения,
-//     EOF, истечение тайм-аута запроса и нераспознанный статус.
-//
-// Пробник выполняется напрямую через net/http (клиент из одного адреса
-// зацикливается при StatusNotLeader). Контракт НЕ гарантирует, что узел
-// вернулся в кворум или что в кластере есть лидер: для этого служат
-// CheckSingleLeader/WaitForSingleLeader и WaitForKeyValue.
+// Ожидается HTTP 200 и статус StatusOK или StatusNotLeader в теле ответа.
+// Готовность отдельного узла не гарантирует наличия кворума.
 func (h *Harness) waitForServiceReady(id int) {
 	h.t.Helper()
 	deadline := time.Now().Add(_serviceReadyBudget)
@@ -378,9 +354,7 @@ func (h *Harness) waitForServiceReady(id int) {
 		id, _serviceReadyBudget, h.serviceStates())
 }
 
-// serviceReady вычисляет признак готовности R1 ∧ R2 ∧ R3 (см.
-// waitForServiceReady). Не обращается к *testing.T — допустимо в любом
-// контексте.
+// serviceReady проверяет адреса и ответ сервиса по правилам waitForServiceReady.
 func (h *Harness) serviceReady(id int) bool {
 	kvs := h.kvCluster[id]
 
@@ -452,9 +426,8 @@ func (h *Harness) serviceStates() string {
 	return sb.String()
 }
 
-// DisableHTTPResponsesFromService заставляет указанный сервис перестать
-// отвечать на HTTP-запросы клиентов (при этом он продолжит выполнять
-// запрошенные операции).
+// DisableHTTPResponsesFromService отключает отправку ответов в формате JSON.
+// Сервис продолжает обрабатывать запросы.
 func (h *Harness) DisableHTTPResponsesFromService(id int) {
 	tlog("Disabling HTTP responses from %d", id)
 	h.kvCluster[id].ToggleHTTPResponsesEnabled(false)
@@ -487,15 +460,13 @@ func (h *Harness) Shutdown() {
 	}
 }
 
-// NewClient создает нового клиента, который будет обращаться ко всем
-// существующим работающим сервисам.
+// NewClient создаёт клиента со списком адресов работающих сервисов.
 func (h *Harness) NewClient() *kvclient.KVClient {
 	return kvclient.New(h.aliveAddrs())
 }
 
-// NewClientWithRandomAddrsOrder создает нового клиента, который будет
-// обращаться ко всем существующим работающим сервисам, но в случайном
-// порядке адресов.
+// NewClientWithRandomAddrsOrder создаёт клиента со случайным порядком
+// адресов работающих сервисов.
 func (h *Harness) NewClientWithRandomAddrsOrder() *kvclient.KVClient {
 	addrs := h.aliveAddrs()
 	// keep: легитимная рандомизация порядка адресов — предмет теста
@@ -507,10 +478,9 @@ func (h *Harness) NewClientWithRandomAddrsOrder() *kvclient.KVClient {
 	return kvclient.New(addrs)
 }
 
-// NewClientSingleService создает нового клиента, который будет обращаться
-// только к одному сервису (указанному по id). Обратите внимание, что если
-// этот сервис не является лидером, клиент может бесконечно выполнять
-// повторные попытки.
+// NewClientSingleService создаёт клиента с текущим адресом сервиса id.
+// При ответе StatusNotLeader клиент повторяет запрос по этому же адресу,
+// пока действует контекст операции.
 func (h *Harness) NewClientSingleService(id int) *kvclient.KVClient {
 	// Копия, а не срез поверх общего массива: aliasing позволял клиенту
 	// увидеть адрес другой инкарнации после RestartService.
@@ -520,22 +490,17 @@ func (h *Harness) NewClientSingleService(id int) *kvclient.KVClient {
 	return kvclient.New(addrs)
 }
 
-// ServiceAddr возвращает текущий HTTP-адрес сервиса id (под h.mu:
-// адрес меняется при RestartService на ":0").
+// ServiceAddr возвращает текущий HTTP-адрес сервиса id под защитой h.mu.
+// После перезапуска порт может измениться.
 func (h *Harness) ServiceAddr(id int) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.kvServiceAddrs[id]
 }
 
-// CheckSingleLeader проверяет схождение кластера к ровно одному лидеру
-// и возвращает идентификатор этого сервиса. Толерантная форма без термов
-// (термы в публичный API не выведены): множественность лидеров —
-// переходное состояние, изолированный лидер прежнего терма уходит в
-// step-down с задержкой повторов репликации, поэтому фатальный отказ
-// выполняется только по исчерпании именованного бюджета. Утверждение на
-// этом уровне слабее, чем на уровне модульных тестов корневого пакета
-// (Election Safety с термами): расхождение сознательное.
+// CheckSingleLeader ждёт появления единственного лидера среди подключённых
+// сервисов и возвращает его идентификатор. Время ожидания задаёт
+// _singleLeaderBudget.
 func (h *Harness) CheckSingleLeader() int {
 	h.t.Helper()
 	return h.WaitForSingleLeader(_singleLeaderBudget)
@@ -644,15 +609,9 @@ func (h *Harness) TryWeakGetNotFound(c *kvclient.KVClient, key string) error {
 	return nil
 }
 
-// WaitForSingleLeader ждёт, пока среди подключённых сервисов останется
-// ровно один лидер, и возвращает его ID.
-//
-// Окно «два лидера» после переподключения изолированного сервиса не
-// является ошибкой: прежний лидер узнаёт о более высоком терме только
-// с первым дошедшим AppendEntries, доставка которого откладывается
-// задержкой повторов репликации до потолка повторов. Это единственная
-// реализация цикла опроса — CheckSingleLeader выражен через неё
-// с бюджетом по умолчанию.
+// WaitForSingleLeader возвращает идентификатор единственного лидера
+// среди подключённых сервисов. Если лидеров несколько или нет ни одного,
+// метод продолжает опрос. По истечении времени завершает тест с ошибкой.
 func (h *Harness) WaitForSingleLeader(timeout time.Duration) int {
 	h.t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -776,10 +735,8 @@ func (h *Harness) CheckWeakGetNotFound(c *kvclient.KVClient, key string) {
 	}
 }
 
-// CheckGetTimesOut проверяет, что запрос консенсусного чтения ConsensusGet,
-// отправленный через данного клиента, завершится по тайм-ауту при
-// использовании контекста с дедлайном, поскольку клиент не сможет добиться
-// фиксации своей команды сервисом.
+// CheckGetTimesOut с помощью errors.Is проверяет, что ошибка ConsensusGet
+// соответствует context.DeadlineExceeded.
 func (h *Harness) CheckGetTimesOut(c *kvclient.KVClient, key string) {
 	h.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), _clientOpTimeoutShort)
@@ -801,10 +758,8 @@ func (h *Harness) CheckGetTimesOut(c *kvclient.KVClient, key string) {
 	}
 }
 
-// CheckWeakGetTimesOut проверяет, что запрос слабого чтения WeakGet,
-// отправленный через данного клиента, завершится по тайм-ауту при
-// использовании контекста с дедлайном, поскольку клиент не сможет
-// добиться подтверждения лидерства сервисом.
+// CheckWeakGetTimesOut с помощью errors.Is проверяет, что ошибка WeakGet
+// соответствует context.DeadlineExceeded.
 func (h *Harness) CheckWeakGetTimesOut(c *kvclient.KVClient, key string) {
 	h.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), _clientOpTimeoutShort)
@@ -823,10 +778,8 @@ func (h *Harness) CheckWeakGetTimesOut(c *kvclient.KVClient, key string) {
 	}
 }
 
-// CheckDeleteTimesOut проверяет, что запрос Delete, отправленный через
-// данного клиента, завершится по тайм-ауту при использовании контекста
-// с дедлайном, поскольку клиент не сможет добиться фиксации своей команды
-// сервисом.
+// CheckDeleteTimesOut с помощью errors.Is проверяет, что ошибка Delete
+// соответствует context.DeadlineExceeded.
 func (h *Harness) CheckDeleteTimesOut(c *kvclient.KVClient, key string) {
 	h.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), _clientOpTimeoutShort)
@@ -848,9 +801,10 @@ func (h *Harness) CheckDeleteTimesOut(c *kvclient.KVClient, key string) {
 	}
 }
 
-// WaitForKeyValue ждёт, пока ConsensusGet(key) не вернётся с ожидаемым
-// значением expectedValue или до истечения таймаута 2s. При таймауте
-// вызывает h.CheckGet, который завершит тест с Fatal.
+// WaitForKeyValue повторяет сильное чтение, пока оно не вернёт expectedValue
+// без ошибки. В цикле признак наличия ключа не проверяется. Когда время опроса
+// истекает, CheckGet повторно читает ключ, проверяет его наличие и значение
+// и сообщает об ошибке через h.t.Error.
 func (h *Harness) WaitForKeyValue(c *kvclient.KVClient, key, expectedValue string) {
 	h.t.Helper()
 	deadline := time.Now().Add(_waitKeyValueBudget)
@@ -870,4 +824,19 @@ func (h *Harness) WaitForKeyValue(c *kvclient.KVClient, key, expectedValue strin
 func tlog(format string, a ...any) {
 	format = "[TEST] " + format
 	log.Printf(format, a...)
+}
+
+// harnessSnapshots подсчитывает успешные вызовы EnableManagedRetention
+// для хранилища снимков в памяти. Счётчик сохраняется при перезапуске узла.
+type harnessSnapshots struct {
+	*store.InmemSnapshot
+	enabled atomic.Int64
+}
+
+func (s *harnessSnapshots) EnableManagedRetention() error {
+	if err := s.InmemSnapshot.EnableManagedRetention(); err != nil {
+		return err
+	}
+	s.enabled.Add(1)
+	return nil
 }

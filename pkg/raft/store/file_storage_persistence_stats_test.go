@@ -13,10 +13,9 @@ import (
 // -- диска: утверждения касаются только равенства счётчика записей,
 // -- неизменности наблюдений при пропущенном Set и неубывания сумм. --
 
-// TestFileStoragePersistenceStats_RestingMatchesWriteCount проверяет, что на
-// покоящемся экземпляре PersistenceStats возвращает ровно то же число
-// записей, что и существующий WriteCount, а до первой записи суммы нулевые:
-// нулевое наблюдение не подменяется отсутствием возможности.
+// TestFileStoragePersistenceStats_RestingMatchesWriteCount сверяет число
+// записей в PersistenceStats с WriteCount. До первой записи обе суммы
+// длительностей синхронизации равны нулю, после неё обе положительны.
 func TestFileStoragePersistenceStats_RestingMatchesWriteCount(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -46,9 +45,8 @@ func TestFileStoragePersistenceStats_RestingMatchesWriteCount(t *testing.T) {
 	}
 }
 
-// TestFileStoragePersistenceStats_SkippedSetUnchanged проверяет, что Set с
-// тем же значением не выполняет ввода-вывода и не меняет ни записи, ни
-// суммы: наблюдения прибавляются только вместе с writes++.
+// TestFileStoragePersistenceStats_SkippedSetUnchanged проверяет, что повторные
+// вызовы Set с тем же значением не меняют показатели PersistenceStats.
 func TestFileStoragePersistenceStats_SkippedSetUnchanged(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -72,9 +70,8 @@ func TestFileStoragePersistenceStats_SkippedSetUnchanged(t *testing.T) {
 }
 
 // TestFileStoragePersistenceStats_ChangedSetAddsOneWrite проверяет, что
-// каждая фактическая запись увеличивает writes ровно на один, а суммы
-// длительностей Sync не убывают: замеры относятся к завершённому циклу
-// ключа, а не к попытке.
+// каждый вызов Set с новым значением увеличивает счётчик записей на единицу.
+// Суммы длительностей синхронизации файла и каталога не должны убывать.
 func TestFileStoragePersistenceStats_ChangedSetAddsOneWrite(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 

@@ -6,8 +6,7 @@ import (
 	"sync"
 )
 
-// DataStore — простое потокобезопасное хранилище «ключ-значение»,
-// используемое в качестве внутреннего хранилища данных для kvservice.
+// DataStore — потокобезопасное хранилище пар «ключ — значение» для KVService.
 type DataStore struct {
 	mu   sync.Mutex
 	data map[string]string
@@ -19,7 +18,7 @@ func NewDataStore() *DataStore {
 	}
 }
 
-// Snapshot возвращает сериализованное состояние DataStore.
+// Snapshot возвращает снимок всех пар «ключ — значение» в формате gob.
 func (ds *DataStore) Snapshot() ([]byte, error) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
@@ -31,7 +30,8 @@ func (ds *DataStore) Snapshot() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// Restore восстанавливает состояние DataStore из сериализованных данных.
+// Restore заменяет содержимое хранилища данными из снимка в формате gob.
+// Метод очищает хранилище до декодирования. При ошибке прежние данные теряются.
 func (ds *DataStore) Restore(data []byte) error {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
@@ -49,9 +49,8 @@ func (ds *DataStore) Get(key string) (string, bool) {
 	return value, ok
 }
 
-// Put присваивает datastore[key] = value.
-// Возвращает (v, true), если ключ уже существовал в хранилище и его прежнее
-// значение было равно v, либо ("", false) в противном случае.
+// Put записывает value по ключу key. Возвращает прежнее значение
+// и признак существования ключа до записи.
 func (ds *DataStore) Put(key, value string) (string, bool) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()
@@ -61,13 +60,10 @@ func (ds *DataStore) Put(key, value string) (string, bool) {
 	return v, ok
 }
 
-// CAS выполняет атомарную операцию compare-and-swap:
-//
-// Если ключ существует и его текущее значение совпадает с compare,
-// записывается новое значение value, иначе никаких изменений не производится.
-//
-// Возвращаются предыдущее значение ключа и признак того,
-// существовал ли ключ в хранилище.
+// CAS атомарно заменяет значение на value, только если ключ существует
+// и его текущее значение равно compare. Возвращает прежнее значение
+// и признак наличия ключа. Для существующего ключа этот признак равен
+// true даже при несовпадении значений.
 func (ds *DataStore) CAS(key, compare, value string) (string, bool) {
 	ds.mu.Lock()
 	defer ds.mu.Unlock()

@@ -60,6 +60,7 @@ func (s *abortOnWriteStorage) maybeAbort(journal bool) {
 	}
 }
 
+// Эти проверки используют legacy-профиль: атомарный CM пока не допускает снимки.
 // newAbortOnWriteInstallSnapshotCM собирает ведомого с уже установленным
 // снимком (lastSnapshotIndex=10, терм 2, пустой журнал) и хранилищем,
 // прерывающим запись постоянного состояния.
@@ -80,21 +81,27 @@ func runInstallSnapshotUntilAbort(
 	t.Helper()
 	respCh := make(chan RPCResponse, 1)
 	done := make(chan struct{})
+	fsmDone := make(chan struct{})
 	go func() {
-		defer close(done)
+		defer close(fsmDone)
+		defer close(cm.shutdownCh)
 		defer func() {
 			r := recover()
-			if r == nil {
-				return
-			}
 			if err, ok := r.(error); ok && errors.Is(err, errStorageWriteAborted) {
 				return
 			}
-			panic(r)
+			if r != nil {
+				panic(r)
+			}
 		}()
+		cm.runFSM()
+	}()
+	go func() {
+		defer close(done)
 		cm.handleInstallSnapshot(RPC{Command: req, Reader: bytes.NewReader(data), RespChan: respCh}, req)
 	}()
 	<-done
+	<-fsmDone
 
 	resp := <-respCh
 	reply, ok := resp.Reply.(*InstallSnapshotResponse)
@@ -111,9 +118,13 @@ func runInstallSnapshotUntilAbort(
 // означал бы, что лидер перестанет досылать снимок, а ведомый после
 // перезапуска его не найдёт.
 func TestInstallSnapshot_NotSuccessfulBeforePersist(t *testing.T) {
+	t.Log("profile=legacy; atomic snapshot integration is deferred")
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	cm, storage := newAbortOnWriteInstallSnapshotCM()
+	if cm.atomicStorage != nil {
+		t.Fatal("expected legacy snapshot profile")
+	}
 	data := installSnapshotRequestData(t, map[string]string{"k0": "v0"})
 	req := installSnapshotRequest(99, 12, 2, data) // новее имеющегося (10)
 
@@ -134,9 +145,13 @@ func TestInstallSnapshot_NotSuccessfulBeforePersist(t *testing.T) {
 // ложным. Переопределение обеих операций журнала не позволяет
 // promoted-методу обойти управляемую точку отказа.
 func TestInstallSnapshot_NotSuccessfulBeforeJournalPersist(t *testing.T) {
+	t.Log("profile=legacy; atomic snapshot integration is deferred")
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	cm, storage := newAbortOnWriteInstallSnapshotCM()
+	if cm.atomicStorage != nil {
+		t.Fatal("expected legacy snapshot profile")
+	}
 	data := installSnapshotRequestData(t, map[string]string{"k0": "v0"})
 	req := installSnapshotRequest(99, 12, 2, data) // новее имеющегося (10)
 
@@ -155,9 +170,13 @@ func TestInstallSnapshot_NotSuccessfulBeforeJournalPersist(t *testing.T) {
 // же порядка: к моменту, когда ведомый отвечает Success, водяные знаки
 // снимка и уплотнённый журнал уже лежат в хранилище.
 func TestInstallSnapshot_StateDurableOnSuccess(t *testing.T) {
+	t.Log("profile=legacy; atomic snapshot integration is deferred")
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	cm, _ := newInstallSnapshotCM()
+	if cm.atomicStorage != nil {
+		t.Fatal("expected legacy snapshot profile")
+	}
 	storage, ok := cm.storage.(*store.MapStorage)
 	if !ok {
 		t.Fatalf("unexpected storage type %T", cm.storage)

@@ -151,8 +151,8 @@ func TestParseFlagsDefaultAddr(t *testing.T) {
 	}
 }
 
-// TestParseFlagsStatsOutputFalse — явное -stats-output=false доезжает
-// до Values.StatsOutput и не связано с уровнем трассировки.
+// TestParseFlagsStatsOutputFalse проверяет, что -stats-output=false
+// отключает вывод статистики и сохраняет заданный уровень трассировки.
 func TestParseFlagsStatsOutputFalse(t *testing.T) {
 	origArgs := os.Args
 	t.Cleanup(func() { os.Args = origArgs })
@@ -168,8 +168,8 @@ func TestParseFlagsStatsOutputFalse(t *testing.T) {
 	}
 }
 
-// TestParseFlagsStatsOutputDefaultFalse — без флага StatsOutput равен false:
-// умолчание узла не выводит периодическую статистику.
+// TestParseFlagsStatsOutputDefaultFalse проверяет, что по умолчанию
+// вывод статистики отключён.
 func TestParseFlagsStatsOutputDefaultFalse(t *testing.T) {
 	origArgs := os.Args
 	t.Cleanup(func() { os.Args = origArgs })
@@ -182,8 +182,8 @@ func TestParseFlagsStatsOutputDefaultFalse(t *testing.T) {
 	}
 }
 
-// TestParseFlagsStatsOutputTrue — явное -stats-output=true доезжает
-// до Values.StatsOutput.
+// TestParseFlagsStatsOutputTrue проверяет, что -stats-output=true
+// включает вывод статистики.
 func TestParseFlagsStatsOutputTrue(t *testing.T) {
 	origArgs := os.Args
 	t.Cleanup(func() { os.Args = origArgs })
@@ -196,9 +196,8 @@ func TestParseFlagsStatsOutputTrue(t *testing.T) {
 	}
 }
 
-// TestAddStatsOutputFlagRejectsInvalidValue — небулево значение обязано
-// отклоняться штатной ошибкой парсера флагов, без log.Fatal: проверяется
-// регистрация флага на отдельном наборе.
+// TestAddStatsOutputFlagRejectsInvalidValue проверяет, что при разборе
+// флага -stats-output недопустимое значение вызывает ошибку.
 func TestAddStatsOutputFlagRejectsInvalidValue(t *testing.T) {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -406,10 +405,8 @@ func TestParseFlagsMaxPool(t *testing.T) {
 	}
 }
 
-// TestParseFlagsTCPRPCTimeoutDefaults проверяет дефолт флага -tcp-rpc-timeout:
-// без флага поле Values.TCPRPCTimeout равно raft.TCPRPCTimeout (200 мс).
-// Одновременно это защита от рассинхрона дефолта между internal/config
-// и пакетом raft (RISK-023): единый источник — алиас raft.TCPRPCTimeout.
+// TestParseFlagsTCPRPCTimeoutDefaults проверяет, что без флага
+// -tcp-rpc-timeout используется raft.TCPRPCTimeout и он равен 200 мс.
 func TestParseFlagsTCPRPCTimeoutDefaults(t *testing.T) {
 	origArgs := os.Args
 	t.Cleanup(func() { os.Args = origArgs })
@@ -425,12 +422,8 @@ func TestParseFlagsTCPRPCTimeoutDefaults(t *testing.T) {
 	}
 }
 
-// TestParseFlagsTCPRPCTimeout проверяет, что нестандартное значение
-// флага -tcp-rpc-timeout доезжает в поле Values.TCPRPCTimeout.
-// Значение 230 мс выбрано из инвариантов валидации: при умолчании
-// connect 165 мс допустимый диапазон rpc — [165; 235] мс
-// (connect ≤ rpc, сумма ≤ 400, база снимка 310 ≥ rpc),
-// и значение отлично от умолчания 200 мс.
+// TestParseFlagsTCPRPCTimeout проверяет, что значение -tcp-rpc-timeout
+// сохраняется в Values.TCPRPCTimeout.
 func TestParseFlagsTCPRPCTimeout(t *testing.T) {
 	origArgs := os.Args
 	t.Cleanup(func() { os.Args = origArgs })
@@ -446,11 +439,8 @@ func TestParseFlagsTCPRPCTimeout(t *testing.T) {
 	}
 }
 
-// TestParseFlagsTCPTimeoutsDefaults проверяет дефолты трёх флагов
-// тайм-аутов TCP-транспорта: без флагов поля Values равны константам
-// raft.*. Защита от рассинхрона дефолтов между internal/config и
-// пакетом raft (RISK-023). Дефолтный набор проходит инварианты:
-// 165 ≤ 200, 165 + 200 = 365 ≤ 400, 310 ≥ 200.
+// TestParseFlagsTCPTimeoutsDefaults сверяет три значения по умолчанию
+// для TCP с константами пакета raft и проверяет допустимость их сочетания.
 func TestParseFlagsTCPTimeoutsDefaults(t *testing.T) {
 	origArgs := os.Args
 	t.Cleanup(func() { os.Args = origArgs })
@@ -480,8 +470,8 @@ func TestParseFlagsTCPTimeoutsDefaults(t *testing.T) {
 	}
 }
 
-// TestParseFlagsTCPConnectTimeout проверяет, что нестандартное значение
-// флага -tcp-connect-timeout доезжает в поле Values.TCPConnectTimeout.
+// TestParseFlagsTCPConnectTimeout проверяет, что значение -tcp-connect-timeout
+// сохраняется в Values.TCPConnectTimeout.
 func TestParseFlagsTCPConnectTimeout(t *testing.T) {
 	origArgs := os.Args
 	t.Cleanup(func() { os.Args = origArgs })
@@ -497,9 +487,8 @@ func TestParseFlagsTCPConnectTimeout(t *testing.T) {
 	}
 }
 
-// TestParseFlagsInstallSnapshotTimeout проверяет, что нестандартное
-// значение флага -install-snapshot-timeout доезжает в поле
-// Values.InstallSnapshotTimeout.
+// TestParseFlagsInstallSnapshotTimeout проверяет, что значение
+// -install-snapshot-timeout сохраняется в Values.InstallSnapshotTimeout.
 func TestParseFlagsInstallSnapshotTimeout(t *testing.T) {
 	origArgs := os.Args
 	t.Cleanup(func() { os.Args = origArgs })
@@ -515,14 +504,9 @@ func TestParseFlagsInstallSnapshotTimeout(t *testing.T) {
 	}
 }
 
-// TestValidateTransportTimingFlags проверяет чистую функцию валидации
-// трёх флагов тайм-аутов TCP-транспорта: индивидуальные границы и
-// инварианты по фразам требований и значениям.
-// Негативные наборы «ровно одно нарушение» (230/170, 165/300)
-// подобраны так, что остальные инварианты выполнены; при rpc ≥ 200
-// нарушение сопровождается
-// (connect > rpc ≥ 200 ⇒ connect + rpc > 400)
-// — для таких наборов errors.Join несёт обе фразы.
+// TestValidateTransportTimingFlags проверяет ограничения на время
+// выполнения операций TCP и их сочетания. Если нарушено несколько
+// требований, сообщение об ошибке должно перечислять все нарушения.
 func TestValidateTransportTimingFlags(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -615,11 +599,8 @@ func TestValidateTransportTimingFlags(t *testing.T) {
 	}
 }
 
-// TestValidateElectionQuorumInvariant проверяет инвариант: база
-// перевыборов строго больше фиксированного окна проверки кворума
-// 2 × raft.TCPRPCTimeout = 400 мс. Инвариант сравнивается с
-// константой, поэтому значение флага -tcp-rpc-timeout на него не
-// влияет (в сигнатуре функции параметра rpc нет).
+// TestValidateElectionQuorumInvariant проверяет, что базовый интервал
+// перевыборов строго больше окна проверки кворума в 400 мс.
 func TestValidateElectionQuorumInvariant(t *testing.T) {
 	err := validateElectionQuorumInvariant(400 * time.Millisecond)
 	if err == nil {
@@ -639,8 +620,8 @@ func TestValidateElectionQuorumInvariant(t *testing.T) {
 	}
 }
 
-// TestParseFlagsSnapshotDefaults — проверка значений по умолчанию для флагов снимков:
-// без явного флага используется ожидаемое умолчание.
+// TestParseFlagsSnapshotDefaults проверяет значения параметров создания
+// снимков по умолчанию.
 func TestParseFlagsSnapshotDefaults(t *testing.T) {
 	origArgs := os.Args
 	t.Cleanup(func() { os.Args = origArgs })
@@ -662,8 +643,8 @@ func TestParseFlagsSnapshotDefaults(t *testing.T) {
 	}
 }
 
-// TestParseFlagsSnapshot проверяет, что нестандартные значения флагов
-// -snapshot-interval и -snapshot-threshold доезжают в поля Values.
+// TestParseFlagsSnapshot проверяет, что значения -snapshot-interval
+// и -snapshot-threshold сохраняются в соответствующих полях Values.
 func TestParseFlagsSnapshot(t *testing.T) {
 	origArgs := os.Args
 	t.Cleanup(func() { os.Args = origArgs })
@@ -683,10 +664,9 @@ func TestParseFlagsSnapshot(t *testing.T) {
 	}
 }
 
-// TestParseFlagsTimingDefaults проверяет дефолты четырёх временных флагов:
-// без флага поля Values равны экспортированным дефолтам пакета raft.
-// Дополнительно закреплён независимый числовой барьер 750 мс для базы
-// перевыборов — алиасное сравнение одно не доказывает значение контракта.
+// TestParseFlagsTimingDefaults сверяет четыре временных параметра
+// по умолчанию с константами пакета raft. Отдельно проверяет, что
+// базовый интервал перевыборов равен 750 мс.
 func TestParseFlagsTimingDefaults(t *testing.T) {
 	origArgs := os.Args
 	t.Cleanup(func() { os.Args = origArgs })
@@ -714,8 +694,8 @@ func TestParseFlagsTimingDefaults(t *testing.T) {
 	}
 }
 
-// TestParseFlagsTiming проверяет, что нестандартные значения временных
-// флагов доезжают в поля Values.
+// TestParseFlagsTiming проверяет, что значения временных параметров
+// из командной строки сохраняются в соответствующих полях Values.
 func TestParseFlagsTiming(t *testing.T) {
 	origArgs := os.Args
 	t.Cleanup(func() { os.Args = origArgs })
@@ -743,11 +723,8 @@ func TestParseFlagsTiming(t *testing.T) {
 	}
 }
 
-// TestValidateTimingFlags_TargetProfiles проверяет, что целевые временные
-// профили узла — оба допустимых пульса (33 и 45 мс) при базе перевыборов
-// 750 мс, тикере 20 мс и батче 50 мс — проходят существующую валидацию.
-// Это подтверждает совместимость новых умолчаний с обеими конфигурациями
-// стенда (Makefile) и узла без ослабления проверок границ.
+// TestValidateTimingFlags_TargetProfiles проверяет допустимость временных
+// параметров узла и стенда с периодами пульса 33 и 45 мс соответственно.
 func TestValidateTimingFlags_TargetProfiles(t *testing.T) {
 	profiles := []struct {
 		name              string
@@ -767,9 +744,9 @@ func TestValidateTimingFlags_TargetProfiles(t *testing.T) {
 	}
 }
 
-// TestValidateTimingFlags_Delegation проверяет, что обёртка делегирует
-// проверку raft.ValidateTiming: валидная четвёрка даёт nil, нарушение
-// даёт ошибку с именем параметра.
+// TestValidateTimingFlags_Delegation проверяет, что validateTimingFlags
+// принимает допустимые значения, а при слишком большом периоде пульса
+// сообщает имя параметра и его верхнюю границу.
 func TestValidateTimingFlags_Delegation(t *testing.T) {
 	if err := validateTimingFlags(33*time.Millisecond, 21*time.Millisecond, 381*time.Millisecond, 50*time.Millisecond); err != nil {
 		t.Errorf("validateTimingFlags(pre-change defaults) = %v, want nil", err)
@@ -784,10 +761,9 @@ func TestValidateTimingFlags_Delegation(t *testing.T) {
 	}
 }
 
-// TestParseFlagsTimingFailFast проверяет, что невалидная комбинация
-// временных флагов отклоняется с сообщением о параметре, значении и
-// требовании (проверяется на уровне обёртки, т.к. log.Fatalf завершает
-// процесс).
+// TestParseFlagsTimingFailFast проверяет, что при слишком коротком
+// интервале перевыборов ошибка validateTimingFlags содержит имена
+// обоих связанных параметров — периода пульса и интервала перевыборов.
 func TestParseFlagsTimingFailFast(t *testing.T) {
 	err := validateTimingFlags(33*time.Millisecond, 21*time.Millisecond, 300*time.Millisecond, 50*time.Millisecond)
 	if err == nil {
@@ -800,12 +776,8 @@ func TestParseFlagsTimingFailFast(t *testing.T) {
 	}
 }
 
-// TestParseFlagsTimingHelp проверяет, что подсказки временных флагов
-// содержат предупреждения о межпараметрических связях и фиксированном
-// check-quorum. Флаги регистрируются реальными addTimingFlags и
-// addTransportFlags — тест проверяет подписи функций регистрации, а не
-// копии строк. Проверка по строкам подсказок, которые выводятся
-// в -help.
+// TestParseFlagsTimingHelp проверяет, что справка командной строки
+// описывает ограничения на временные параметры и окно проверки кворума.
 func TestParseFlagsTimingHelp(t *testing.T) {
 	fs := flag.NewFlagSet("raft", flag.ContinueOnError)
 	var buf bytes.Buffer

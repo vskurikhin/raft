@@ -35,7 +35,9 @@ func TestPersistCallSitesMatchSources(t *testing.T) {
 		},
 		"raft_cm_snapshot.go": {
 			"persistSourceInstallSnapshot": true,
-			"persistSourceTakeSnapshot":    true,
+		},
+		"raft_snapshot_publish.go": {
+			"persistSourceTakeSnapshot": true,
 		},
 		"raft_cm_storage.go": {
 			"persistSourceStartupRestore": true,
@@ -44,9 +46,9 @@ func TestPersistCallSitesMatchSources(t *testing.T) {
 
 	got := map[string]map[string]int{}
 	total := 0
-	files, err := filepath.Glob("raft_cm_*.go")
+	files, err := filepath.Glob("*.go")
 	if err != nil {
-		t.Fatalf("список production-файлов: %v", err)
+		t.Fatalf("production file list: %v", err)
 	}
 	fset := token.NewFileSet()
 	for _, file := range files {
@@ -55,7 +57,7 @@ func TestPersistCallSitesMatchSources(t *testing.T) {
 		}
 		parsed, err := parser.ParseFile(fset, file, nil, 0)
 		if err != nil {
-			t.Fatalf("разбор %s: %v", file, err)
+			t.Fatalf("parse %s: %v", file, err)
 		}
 		ast.Inspect(parsed, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
@@ -67,12 +69,12 @@ func TestPersistCallSitesMatchSources(t *testing.T) {
 				return true
 			}
 			if len(call.Args) != 1 {
-				t.Errorf("%s: вызов сохранения с %d аргументами, want 1", file, len(call.Args))
+				t.Errorf("%s: persistence call has %d arguments, want 1", file, len(call.Args))
 				return true
 			}
 			source, ok := call.Args[0].(*ast.Ident)
 			if !ok {
-				t.Errorf("%s: источник вызова сохранения не является кодом", file)
+				t.Errorf("%s: persistence source is not an identifier", file)
 				return true
 			}
 			if got[file] == nil {
@@ -85,22 +87,22 @@ func TestPersistCallSitesMatchSources(t *testing.T) {
 	}
 
 	if total != 11 {
-		t.Fatalf("производственных вызовов сохранения %d, want 11", total)
+		t.Fatalf("production persistence calls = %d, want 11", total)
 	}
 	for file, sources := range want {
 		if len(got[file]) != len(sources) {
-			t.Fatalf("%s: источников %v, want %v", file, got[file], sources)
+			t.Fatalf("%s: sources %v, want %v", file, got[file], sources)
 		}
 		for source := range sources {
 			if got[file][source] != 1 {
-				t.Fatalf("%s: источник %s встречается %d раз, want 1", file, source, got[file][source])
+				t.Fatalf("%s: source %s occurs %d times, want 1", file, source, got[file][source])
 			}
 		}
 	}
 	for file, sources := range got {
 		for source := range sources {
 			if !want[file][source] {
-				t.Fatalf("%s: неизвестный производственный источник %s", file, source)
+				t.Fatalf("%s: unknown production source %s", file, source)
 			}
 		}
 	}

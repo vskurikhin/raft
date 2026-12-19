@@ -263,7 +263,7 @@ func TestPersistCounters_ElectionLeaderAppendApply(t *testing.T) {
 	ready := make(chan any)
 	close(ready)
 	transport := transp.NewInmemTransport("single")
-	cm := NewConsensusModule(0, []int{}, transport, storage, newSnapshotTestFSM(), ready)
+	cm := newLegacyTestCM(t, 0, []int{}, transport, storage, newSnapshotTestFSM(), ready)
 	defer func() {
 		cm.Stop()
 		transport.Close()
@@ -333,7 +333,7 @@ func TestPersistCounters_TakeSnapshot(t *testing.T) {
 
 	transport := transp.NewInmemTransport("single")
 	storage := store.NewFileStorage(t.TempDir())
-	cm := NewConsensusModule(
+	cm := newLegacyTestCM(t,
 		0, []int{}, transport,
 		storage, newSnapshotTestFSM(), closedReadyChan(),
 		store.NewInmemSnapshot(),

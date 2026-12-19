@@ -169,7 +169,7 @@ func TestErrorFutureResponse(t *testing.T) {
 
 // --- Integration tests with Raft ---
 
-// CaptureFSM сохраняет все зафиксированные записи и возвращает Index как Response.
+// CaptureFSM сохраняет переданные в Apply записи и возвращает индекс каждой записи.
 type CaptureFSM struct {
 	mu      sync.Mutex
 	entries []LogEntry
@@ -208,14 +208,14 @@ func (f *captureCommitFSM) Apply(entry *LogEntry) any {
 	return resp
 }
 
-// copyBytes returns a copy of the given byte slice.
+// copyBytes возвращает копию заданного байтового среза.
 func copyBytes(b []byte) []byte {
 	out := make([]byte, len(b))
 	copy(out, b)
 	return out
 }
 
-// testServerWithFSM creates a single-node ConsensusModule with the given FSM.
+// testServerWithFSM создаёт единственный узел кластера с заданной машиной состояний.
 func testServerWithFSM(t testing.TB, fsm FSM) *ConsensusModule {
 	t.Helper()
 	storage := store.NewMapStorage()
@@ -241,8 +241,8 @@ func testServerWithFSM(t testing.TB, fsm FSM) *ConsensusModule {
 	return cm
 }
 
-// testFSMHarness создаёт одноузловой Harness с CaptureFSM для тестирования
-// ApplyFuture.Response().
+// testFSMHarness создаёт стенд с одним узлом и CaptureFSM для проверки
+// результата ApplyFuture.Response.
 func testFSMHarness(t *testing.T) (*Harness, *CaptureFSM) {
 	t.Helper()
 	n := 1
@@ -285,7 +285,8 @@ func testFSMHarness(t *testing.T) (*Harness, *CaptureFSM) {
 	return h, capture
 }
 
-// waitForLeader polls the CM state until it becomes Leader or timeout elapses.
+// waitForLeader ждёт избрания узла cm лидером. По истечении времени
+// ожидания завершает тест с ошибкой.
 func waitForLeader(t testing.TB, cm *ConsensusModule, timeout time.Duration) {
 	t.Helper()
 	deadline := time.After(timeout)
@@ -631,9 +632,7 @@ func TestApplyNoQuorumThenNewLeader(t *testing.T) {
 
 // --- Benchmarks ---
 
-// leaderRoleB возвращает true, если узел уже избран лидером. Короткий
-// помощник чтения роли под cm.mu (Lock/defer Unlock в одной функции);
-// блокировка не удерживается при ожидании.
+// leaderRoleB проверяет под cm.mu, является ли узел лидером.
 func leaderRoleB(cm *ConsensusModule) bool {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
@@ -642,9 +641,8 @@ func leaderRoleB(cm *ConsensusModule) bool {
 
 func waitForLeaderB(t testing.TB, cm *ConsensusModule) {
 	t.Helper()
-	// Окно покрывает верхнюю границу продуктового таймера выборов
-	// [DefaultReelectionTimeout; 2·DefaultReelectionTimeout) с запасом 500 мс
-	// (ADR-1010-09): 1360 мс на базисе, 2000 мс после смены умолчания на 750 мс.
+	// Окно покрывает верхнюю границу таймера выборов
+	// [DefaultReelectionTimeout; 2·DefaultReelectionTimeout) с запасом 500 мс.
 	deadline := time.After(2*DefaultReelectionTimeout + 500*time.Millisecond)
 	for {
 		if leaderRoleB(cm) {

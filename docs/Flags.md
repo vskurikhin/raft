@@ -13,6 +13,8 @@
 интерфейсы (HTTP-интерфейс KV-сервиса, API пакета `raft`) и переменные
 окружения описываются отдельными документами.
 
+У `raftkv` зарегистрировано 30 флагов, у `loadkv` — 10.
+
 ### Временные параметры
 
 Проверяются при запуске функцией `raft.ValidateTiming` (раздел
@@ -116,6 +118,27 @@ rpc ≤ 235 мс).
   запятую. Допускается префикс схемы `rpc://`; при отсутствии схемы
   адрес трактуется как RPC-адрес. Ошибка разбора любого элемента
   прерывает запуск.
+
+### Обслуживание, преобразование хранилища и замена узла
+
+При обычном запуске `raftkv` выбирает атомарное хранение (WAL v4).
+Значения прежних флагов по умолчанию сохранены. Для перехода с v3
+нужно [явное преобразование](API-Data-v3.md#явное-преобразование-v3--v4).
+
+| Флаг | Тип | По умолчанию | Назначение и условия |
+|---|---|---|---|
+| `-maintenance-stdin` | bool | `false` | Локальные команды JSON Lines через stdin без HTTP. Требуется `-number` ≥ 0. Запрещены `-upgrade-storage` и включение pprof (`-pprof-addr`). |
+| `-upgrade-storage` | bool | `false` | Преобразовать v3 → v4 на остановленном кластере и выйти без запуска узла. Каталог задаёт `-data-dir`, по умолчанию `data/node-<number>`. |
+| `-prepare-replacement` | string | `""` | Путь к манифесту, созданному командой `seal-source`. Нужны `-replacement-source`, `-replacement-destination`, `-replacement-inventory` и `-replacement-id` ≥ 0. Несовместим с `-replacement-manifest`, `-maintenance-stdin`, `-upgrade-storage` и pprof. |
+| `-replacement-manifest` | string | `""` | Путь к манифесту для первого запуска подготовленной замены. Нужны `-maintenance-stdin`, явный `-data-dir`, `-replacement-inventory` и `-number` = `-replacement-id` ≥ 0. Запрещены `-upgrade-storage` и pprof. |
+| `-replacement-source` | string | `""` | Каталог остановленного источника. Только с `-prepare-replacement`. |
+| `-replacement-destination` | string | `""` | Путь к новому, ещё не существующему каталогу. Только с `-prepare-replacement`. |
+| `-replacement-inventory` | string | `""` | Путь к независимому доверенному инвентарю JSON для подготовки или первого запуска замены. Оператор проверяет происхождение SHA-256 манифеста. |
+| `-replacement-id` | int | `-1` | Новый, ранее не использованный идентификатор узла. При первом запуске должен совпадать с `-number`. |
+
+Команды `status`, `verify`, `add-nonvoter`, `promote`, `remove` и `seal-source`
+описаны в разделе [Локальное обслуживание](API-ConsensusModule.md#17-локальное-обслуживание-и-контрольная-граница-источника).
+Перед заменой проверьте пути и инвентарь по [инструкции оператора](RECOVERY-replacement.md).
 
 ### Трассировка
 

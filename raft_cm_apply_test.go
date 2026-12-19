@@ -218,8 +218,11 @@ func TestCompactLogs_PendingBatchUnchanged(t *testing.T) {
 	defer cm.Stop()
 	defer fsm.releaseApply()
 
-	// Формируем батч [0..k] напрямую через processLogs: runFSM получает его
-	// и блокируется в ApplyBatch (батч в полёте).
+	// Лидер сообщил о фиксации [0..k]; только зафиксированные записи
+	// передаются в processLogs. runFSM ждёт в ApplyBatch.
+	cm.mu.Lock()
+	cm.cmState.commitIndex = k
+	cm.mu.Unlock()
 	cm.processLogs(k)
 
 	expected := make([]any, k+1)

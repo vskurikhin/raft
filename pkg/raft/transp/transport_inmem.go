@@ -9,14 +9,13 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// InmemTransport — реализация Transport, работающая в оперативной памяти
-// (без TCP, без net/rpc, без gob-сериализации). Предназначена для
-// использования в тестах (Harness). Каждый вызов AppendEntries,
-// RequestVote и т.д. отправляет RPC через канал целевому узлу.
+// InmemTransport передаёт RPC между узлами в одном процессе через
+// небуферизированный канал получателя. В тестах это позволяет обойтись
+// без TCP и кодирования запросов.
 //
-// Потокобезопасность: Connect/Disconnect/IsDisconnected защищены sync.Mutex.
-// Consumer() и LocalAddr() не требуют блокировки.
-// После Close() все методы возвращают contract.ErrRaftShutdown.
+// Мьютекс защищает список соседей и сохранённый обработчик пульса.
+// Если транспорт закрыт, при отправке RPC он возвращает
+// contract.ErrRaftShutdown.
 type InmemTransport struct {
 	consumerCh chan contract.RPC
 	localAddr  contract.ServerAddress
@@ -29,16 +28,13 @@ type InmemTransport struct {
 
 var _ contract.Transport = (*InmemTransport)(nil)
 
-// InmemTransportTimeout — тайм-аут одного RPC внутрипроцессного
-// транспорта (500 мс). Корневой тестовый харнесс выводит свои
-// бюджеты ожидания из этой величины (_inmemRPCTimeout), поэтому
-// изменение значения меняет и бюджеты тестов. Экспортируется,
-// чтобы бюджеты тестов корневого пакета ссылались на единую
-// точку значения и рассинхрон был исключён компилятором.
+// InmemTransportTimeout задаёт лимит времени по умолчанию отдельно
+// для отправки запроса и для ожидания ответа. Тесты корневого пакета
+// используют ту же константу для расчёта времени ожидания.
 const InmemTransportTimeout = 500 * time.Millisecond
 
-// NewInmemTransport создаёт новый InmemTransport с заданным локальным адресом.
-// Тайм-аут по умолчанию — 500ms.
+// NewInmemTransport создаёт транспорт с локальным адресом addr.
+// На отправку запроса и ожидание ответа отводится по 500 мс.
 func NewInmemTransport(addr contract.ServerAddress) *InmemTransport {
 	return &InmemTransport{
 		consumerCh: make(chan contract.RPC),
@@ -59,9 +55,15 @@ func (t *InmemTransport) LocalAddr() contract.ServerAddress {
 	return t.localAddr
 }
 
-// AppendEntries отправляет AppendEntries RPC узлу peerID.
-// Блокируется до получения ответа или тайм-аута. Тайм-аут — t.timeout (500ms).
-// Возвращает contract.ErrNotReachable, contract.ErrRaftShutdown или contract.ErrEnqueueTimeout.
+// AppendEntries отправляет узлу peerID копию запроса, включая записи
+// журнала и их данные. Для передачи запроса и ожидания ответа действуют
+// отдельные лимиты времени. При истечении любого из них метод возвращает
+// contract.ErrEnqueueTimeout.
+//
+// Если сосед не подключён, метод возвращает contract.ErrNotReachable,
+// при остановке одного из транспортов — contract.ErrRaftShutdown.
+// Ошибку обработчика метод возвращает без изменений. Если ответ имеет
+// неожиданный тип, метод возвращает ошибку с указанием этого типа.
 //
 //nolint:gocritic
 func (t *InmemTransport) AppendEntries(
@@ -111,8 +113,8 @@ func (t *InmemTransport) AppendEntries(
 	}
 }
 
-// RequestVote отправляет RequestVote RPC узлу peerID.
-// Семантика ошибок и таймаут аналогичны AppendEntries.
+// RequestVote запрашивает голос узла peerID. Лимиты времени и порядок
+// обработки ошибок такие же, как у AppendEntries.
 func (t *InmemTransport) RequestVote(
 	peerID contract.ServerID, args contract.RequestVoteArgs,
 ) (contract.RequestVoteReply, error) {
@@ -156,8 +158,8 @@ func (t *InmemTransport) RequestVote(
 	}
 }
 
-// RequestPreVote отправляет PreVote RPC узлу peerID.
-// Семантика ошибок и тайм-аут аналогичны RequestVote.
+// RequestPreVote отправляет узлу peerID запрос предварительного голосования.
+// Лимиты времени и порядок обработки ошибок такие же, как у RequestVote.
 func (t *InmemTransport) RequestPreVote(
 	peerID contract.ServerID, args contract.RequestPreVoteArgs,
 ) (contract.RequestPreVoteReply, error) {
@@ -204,9 +206,8 @@ func (t *InmemTransport) RequestPreVote(
 	}
 }
 
-// TimeoutNow отправляет TimeoutNowRequest узлу peerID.
-// Реализация аналогична RequestVote: создаёт RPC, отправляет в consumerCh,
-// ожидает ответ с таймаутом t.timeout.
+// TimeoutNow передаёт запрос TimeoutNowRequest в канал узла peerID.
+// Для отправки и ожидания ответа действуют отдельные лимиты времени.
 func (t *InmemTransport) TimeoutNow(
 	peerID contract.ServerID, args contract.TimeoutNowRequest,
 ) (contract.TimeoutNowResponse, error) {
@@ -253,9 +254,9 @@ func (t *InmemTransport) TimeoutNow(
 	}
 }
 
-// InstallSnapshot отправляет InstallSnapshot RPC узлу peerID.
-// В отличие от AppendEntries/RequestVote, данные снимка передаются
-// через поле RPC.Reader, а RespChan — через поле RPC.RespChan.
+// InstallSnapshot передаёт узлу peerID запрос на установку снимка.
+// Получатель читает данные из переданного источника data через RPC.Reader.
+// Лимиты времени на отправку запроса и ожидание ответа действуют отдельно.
 //
 //nolint:gocritic
 func (t *InmemTransport) InstallSnapshot(
@@ -300,41 +301,43 @@ func (t *InmemTransport) InstallSnapshot(
 	}
 }
 
-// AppendEntriesPipeline возвращает конвейер. Не реализован.
+// AppendEntriesPipeline не реализован.
 func (t *InmemTransport) AppendEntriesPipeline(_ contract.ServerID) (contract.AppendPipeline, error) {
 	return nil, contract.ErrNotImplemented
 }
 
-// SetHeartbeatHandler сохраняет обработчик heartbeat-сообщений.
+// SetHeartbeatHandler сохраняет обработчик пульса. InmemTransport
+// передаёт пульс через Consumer наравне с другими запросами AppendEntries,
+// не вызывая сохранённый обработчик.
 func (t *InmemTransport) SetHeartbeatHandler(h func(contract.RPC)) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.heartbeat = h
 }
 
-// DisconnectAll отключает все соединения указанного транспорта.
+// DisconnectAll удаляет всех соседей, разрывая логические соединения.
 func (t *InmemTransport) DisconnectAll() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.peers = make(map[contract.ServerID]*InmemTransport)
 }
 
-// Connect добавляет peer в карту peers. Используется Harness для
-// установки логического соединения между двумя узлами.
+// Connect связывает идентификатор соседа peerID с его транспортом.
+// Для отправки запросов в обратном направлении соседу нужен свой вызов Connect.
 func (t *InmemTransport) Connect(peerID contract.ServerID, transport *InmemTransport) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.peers[peerID] = transport
 }
 
-// Disconnect удаляет peer из карты peers, разрывая логическое соединение.
+// Disconnect удаляет соседа peerID из списка получателей этого транспорта.
 func (t *InmemTransport) Disconnect(peerID contract.ServerID) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.peers, peerID)
 }
 
-// IsDisconnected проверяет, отключён ли указанный peer.
+// IsDisconnected сообщает, отсутствует ли сосед peerID в списке получателей.
 func (t *InmemTransport) IsDisconnected(peerID contract.ServerID) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -344,16 +347,13 @@ func (t *InmemTransport) IsDisconnected(peerID contract.ServerID) bool {
 	return false
 }
 
-// Close завершает работу транспорта: закрывает shutdownCh, дренирует consumerCh
-// и очищает карту peers.
+// Close закрывает shutdownCh и очищает список соседей. Канал Consumer
+// остаётся открытым. До очистки списка Close принимает и отбрасывает
+// запросы, которые можно получить без ожидания. Модуль Raft прекращает
+// чтение по собственному сигналу остановки.
 //
-// После Close все вызовы AppendEntries/RequestVote вернут contract.ErrRaftShutdown.
-// consumerCh не закрывается — runRPCReader выходит по shutdownCh.
-// Close идемпотентен: повторный вызов — no-op.
-//
-// Дренирование consumerCh гарантирует, что отправители не заблокируются
-// навсегда: после закрытия shutdownCh они не слают новые запросы,
-// а уже отправленные будут прочитаны и отброшены.
+// Повторный вызов Close безопасен после завершения предыдущего.
+// При одновременных вызовах возможна попытка закрыть shutdownCh дважды.
 func (t *InmemTransport) Close() {
 	select {
 	case <-t.shutdownCh:
@@ -379,7 +379,8 @@ done:
 	t.mu.Unlock()
 }
 
-// getPeer возвращает транспорт соседа по его ID. Потокобезопасна.
+// getPeer возвращает транспорт соседа peerID или ошибку
+// contract.ErrNotReachable, если сосед не подключён.
 func (t *InmemTransport) getPeer(peerID contract.ServerID) (*InmemTransport, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -390,9 +391,9 @@ func (t *InmemTransport) getPeer(peerID contract.ServerID) (*InmemTransport, err
 	return peer, nil
 }
 
-// copyAppendEntriesArgs создаёт глубокую копию запроса AppendEntries:
-// срез записей и байты Data принадлежат получателю, различие nil и
-// непустого пустого среза сохраняется.
+// copyAppendEntriesArgs копирует запрос AppendEntries, срез записей
+// и данные каждой записи. Для Entries и Data сохраняется различие
+// между nil и пустым срезом, отличным от nil.
 func copyAppendEntriesArgs(args *contract.AppendEntriesArgs) *contract.AppendEntriesArgs {
 	if args.Entries == nil {
 		return &contract.AppendEntriesArgs{

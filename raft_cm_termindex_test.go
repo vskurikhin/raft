@@ -262,7 +262,7 @@ func TestTermIndexMap_RestoreFromStorage(t *testing.T) {
 	storage := store.NewMapStorage()
 	ready := make(chan any)
 	close(ready)
-	cm := NewConsensusModule(0, []int{}, transp.NewInmemTransport("test"), storage, newSnapshotTestFSM(), ready)
+	cm := newLegacyTestCM(t, 0, []int{}, transp.NewInmemTransport("test"), storage, newSnapshotTestFSM(), ready)
 
 	// Заполняем лог.
 	cm.mu.Lock()
@@ -287,7 +287,7 @@ func TestTermIndexMap_RestoreFromStorage(t *testing.T) {
 	close(ready2)
 
 	// Восстанавливаем через прямой вызов (NewConsensusModule вызывает restoreFromStorage).
-	cm2 := NewConsensusModule(0, []int{}, transp.NewInmemTransport("test"), storage2, newSnapshotTestFSM(), ready2)
+	cm2 := newLegacyTestCM(t, 0, []int{}, transp.NewInmemTransport("test"), storage2, newSnapshotTestFSM(), ready2)
 	defer cm2.Stop()
 
 	cm2.mu.Lock()

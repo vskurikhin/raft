@@ -86,10 +86,10 @@ func seedLogFile(t *testing.T, dir string, entries []contract.LogEntry) {
 	seed.RewriteLog(entries)
 }
 
-// TestStoreLogEntriesAppendTrace проверяет горячий путь обычного добавления:
-// открытие существующего журнала, одна позиционная запись пакета, одна
-// синхронизация файла и закрытие. Переименования и синхронизации каталога
-// нет, файл не пересоздаётся.
+// TestStoreLogEntriesAppendTrace проверяет обычное добавление:
+// открытие существующего журнала, одна позиционная запись пакета,
+// одна синхронизация файла и закрытие. Переименования и
+// синхронизации каталога нет, файл не пересоздаётся.
 func TestStoreLogEntriesAppendTrace(t *testing.T) {
 	dir := t.TempDir()
 	base := []contract.LogEntry{
@@ -127,8 +127,9 @@ func TestStoreLogEntriesAppendTrace(t *testing.T) {
 	}
 }
 
-// TestStoreLogEntriesNoOpZeroIO проверяет, что логический no-op в позиции
-// last+1 без незавершённого хвоста не выполняет ни одной файловой операции.
+// TestStoreLogEntriesNoOpZeroIO проверяет, что StoreLogEntries с
+// пустым набором в позиции last+1 без незавершённого хвоста не
+// выполняет ни одной файловой операции.
 func TestStoreLogEntriesNoOpZeroIO(t *testing.T) {
 	dir := t.TempDir()
 	base := []contract.LogEntry{
@@ -156,9 +157,9 @@ func TestStoreLogEntriesNoOpZeroIO(t *testing.T) {
 	}
 }
 
-// TestStoreLogEntriesIdenticalSuffixNoOp проверяет, что повтор той же замены
-// суффикса побайтово не отличается от сохранённого и не выполняет
-// ввода-вывода.
+// TestStoreLogEntriesIdenticalSuffixNoOp проверяет, что при совпадении
+// суффикса с сохранёнными записями хранилище пропускает файловые операции
+// и возвращает нулевые счётчики.
 func TestStoreLogEntriesIdenticalSuffixNoOp(t *testing.T) {
 	dir := t.TempDir()
 	base := []contract.LogEntry{
@@ -225,10 +226,9 @@ func TestStoreLogEntriesConflictTrace(t *testing.T) {
 	}
 }
 
-// TestStoreLogEntriesAppendFailureMatrix проверяет, что отказ любой файловой
-// операции при обычном добавлении не даёт успешного результата и не публикует новый
-// кэш. Прежний журнал в кэше сохраняется, счётчики результата не
-// публикуются.
+// TestStoreLogEntriesAppendFailureMatrix проверяет сбои при добавлении
+// пакета. При ошибке метод сохраняет прежние записи и границу журнала
+// в памяти и возвращает нулевые счётчики.
 func TestStoreLogEntriesAppendFailureMatrix(t *testing.T) {
 	injected := errors.New("injected failure")
 	base := []contract.LogEntry{
@@ -311,9 +311,10 @@ func TestStoreLogEntriesAppendFailureMatrix(t *testing.T) {
 	}
 }
 
-// TestRewriteJournalFailureMatrix проверяет, что отказ любой операции
-// атомарной замены не публикует новый кэш и не даёт успешного результата;
-// опубликованный файл не меняется до успешного переименования.
+// TestRewriteJournalFailureMatrix проверяет, что при ошибке замены
+// журнала записи в памяти и граница журнала сохраняются, а число
+// записанных байтов в результате равно нулю. До переименования
+// исходный файл остаётся без изменений.
 func TestRewriteJournalFailureMatrix(t *testing.T) {
 	injected := errors.New("injected failure")
 	base := []contract.LogEntry{

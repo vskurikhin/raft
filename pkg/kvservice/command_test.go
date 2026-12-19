@@ -2,10 +2,8 @@ package kvservice
 
 import "testing"
 
-// TestCommandKindString фиксирует значения String() всех видов команд
-// и возврат пустой строки для неизвестного значения — контракт
-// fmt-печати (в том числе трассировки неизвестной команды),
-// сохраняемый при любом изменении реализации.
+// TestCommandKindString проверяет строковые представления всех видов
+// команд и возврат пустой строки для неизвестного значения CommandKind.
 func TestCommandKindString(t *testing.T) {
 	tests := []struct {
 		name string
@@ -28,11 +26,10 @@ func TestCommandKindString(t *testing.T) {
 	}
 }
 
-// TestCommandKindValues закрепляет числовые значения CommandKind: поле Kind
-// сериализуется в журнал Raft числом (gob.Register(Command{})), поэтому
-// переупорядочивание или вставка в середину блока const изменит смысл
-// уже записанных команд. Значения Invalid/Get/Put/CAS/Delete = 0/1/2/3/4
-// фиксируются машинно; CommandDelete — последним элементом блока.
+// TestCommandKindValues проверяет числовые значения CommandKind.
+// В формате KVC1 один байт задаёт вид команды. Коды 1–4 соответствуют
+// CommandGet, CommandPut, CommandCAS и CommandDelete. Значение 0
+// зарезервировано для CommandInvalid.
 func TestCommandKindValues(t *testing.T) {
 	if !(CommandInvalid == 0 && CommandGet == 1 && CommandPut == 2 &&
 		CommandCAS == 3 && CommandDelete == 4) {

@@ -12,25 +12,24 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// journalMedium — детерминированная модель устойчивого носителя для
-// пакетных операций журнала. Модель хранит закреплённые байты опубликованных
-// файлов и незакреплённую (volatile) область записи. Обычное добавление
-// дописывает пакет за конец закреплённого журнала; атомарная замена пишет
-// временный файл и публикует его переименованием. Сбой на выбранной операции
-// отбрасывает незакреплённое состояние, кроме явно заданного числа байт новой
-// области: так проверяются все короткие EOF-префиксы пакета, полностью
-// сохранившийся пакет до синхронизации и полный по длине, но повреждённый
-// пакет.
+// journalMedium моделирует запись журнала и потерю питания.
+// Модель раздельно хранит данные, синхронизированные с носителем,
+// и ещё не синхронизированные изменения. При добавлении пакета можно
+// задать, сколько его начальных байтов переживёт сбой, и исказить
+// один из этих байтов. При замене файла можно выбрать, сохранится ли
+// переименование до синхронизации каталога.
 //
-// Модель не доказывает свойства контроллера и файловой системы: соблюдение
-// flush накопителем и сохранность прежде закреплённого префикса — внешние
-// предпосылки, принятые вместе с целевым решением.
+// Модель предполагает, что накопитель выполняет запросы синхронизации
+// и при добавлении данных сохраняет ранее записанную и синхронизированную
+// часть журнала.
 type journalMedium struct {
 	files   map[string][]byte // закреплённые данные по полным путям
 	names   map[string]bool   // закреплённые записи каталога
 	staging map[string][]byte // незакреплённые байты по полным путям
 
 	pendingRenames []mediumRename
+	// retainRename выбирает новое имя при сбое до Sync каталога.
+	retainRename bool
 
 	// crashOp — имя файловой операции, перед выполнением которой
 	// моделируется сбой питания. Пустая строка означает отсутствие сбоя.
@@ -97,8 +96,8 @@ func (m *journalMedium) durableLog(dir string) []byte {
 	return m.files[filepath.Join(dir, _logFileName)]
 }
 
-// step учитывает файловую операцию и при совпадении с точкой сбоя отбрасывает
-// незакреплённое состояние.
+// step учитывает файловую операцию и при совпадении с заданной
+// операцией моделирует потерю питания.
 func (m *journalMedium) step(op string) error {
 	if m.crashed {
 		return errPowerLoss
@@ -112,9 +111,10 @@ func (m *journalMedium) step(op string) error {
 	return nil
 }
 
-// crash фиксирует потерю питания: незакреплённые переименования
-// отбрасываются; у опубликованных файлов сохраняется закреплённый префикс и
-// заданное число байт новой области. Временные файлы не публикуются.
+// crash моделирует потерю питания. Для каждого опубликованного файла
+// сохраняются синхронизированные данные и заданное число байтов,
+// дописанных после синхронизации. До синхронизации каталога сохранение
+// переименования зависит от retainRename.
 func (m *journalMedium) crash() {
 	m.crashed = true
 	for name, staged := range m.staging {
@@ -146,6 +146,19 @@ func (m *journalMedium) crash() {
 		m.files[name] = merged
 	}
 	m.staging = make(map[string][]byte)
+	if m.retainRename {
+		m.publishRenames()
+	}
+	m.pendingRenames = nil
+}
+
+func (m *journalMedium) publishRenames() {
+	for _, r := range m.pendingRenames {
+		m.files[r.to] = m.files[r.from]
+		m.names[r.to] = true
+		delete(m.files, r.from)
+		delete(m.names, r.from)
+	}
 	m.pendingRenames = nil
 }
 
@@ -199,13 +212,7 @@ func (m *journalMedium) writeSeam() writeSeam {
 			if err := m.step("syncDir"); err != nil {
 				return err
 			}
-			for _, r := range m.pendingRenames {
-				m.files[r.to] = m.files[r.from]
-				m.names[r.to] = true
-				delete(m.files, r.from)
-				delete(m.names, r.from)
-			}
-			m.pendingRenames = nil
+			m.publishRenames()
 			return nil
 		},
 		openLog: func(dir, name string) (writeAtFile, int64, error) {
@@ -288,7 +295,7 @@ func journalBaseEntries() []contract.LogEntry {
 	}
 }
 
-// journalAppendEntries — добавляемый пакет из двух записей (count>1).
+// journalAppendEntries — добавляемый пакет из двух записей.
 func journalAppendEntries() []contract.LogEntry {
 	return []contract.LogEntry{
 		contractEntry(2, 1, contract.LogCommand, []byte{0x0b}),
@@ -302,11 +309,10 @@ func requireJournalEntries(t *testing.T, got, want []contract.LogEntry) {
 	requireSameEntries(t, got, want)
 }
 
-// TestStoreLogEntriesUnsyncedPrefixes проверяет каждую длину сохранённого
-// короткого префикса нового пакета: незавершённый хвост отбрасывается
-// целиком, прежний закреплённый журнал остаётся побайтово неизменным, а
-// частичный пакет никогда не выдаётся частичным логическим журналом. При
-// сохранении полного пакета до синхронизации допускается весь новый журнал.
+// TestStoreLogEntriesUnsyncedPrefixes перебирает все варианты длины
+// сохранившейся части нового пакета. Прежние байты журнала должны
+// остаться целыми. При повторном открытии новые записи доступны,
+// только если пакет сохранился полностью.
 func TestStoreLogEntriesUnsyncedPrefixes(t *testing.T) {
 	const dir = "/data"
 
@@ -422,10 +428,10 @@ func TestStoreLogEntriesAppendCrashPoints(t *testing.T) {
 	}
 }
 
-// TestRewriteJournalCrashPoints проверяет сбой на каждой операции полной
-// замены: до переименования и синхронизации каталога опубликованный журнал
-// не меняется, временный файл не публикуется, а после полного успеха виден
-// только новый журнал.
+// TestRewriteJournalCrashPoints моделирует сбой на каждом этапе
+// полной замены журнала. В этом сценарии до успешной синхронизации
+// каталога модель сохраняет прежний журнал. После успешной замены
+// загрузчик должен прочитать новый журнал целиком.
 func TestRewriteJournalCrashPoints(t *testing.T) {
 	const dir = "/data"
 
@@ -491,9 +497,9 @@ func TestRewriteJournalCrashPoints(t *testing.T) {
 	}
 }
 
-// TestStoreLogEntriesCorruptedFullPacket проверяет, что полный по длине, но
-// повреждённый незакреплённый пакет классифицируется как повреждение:
-// молчаливое восстановление запрещено, узел обязан отказать в старте.
+// TestStoreLogEntriesCorruptedFullPacket проверяет, что при повреждении
+// одного байта в полностью сохранившемся пакете loadAll возвращает
+// ошибку errLogCorrupt.
 func TestStoreLogEntriesCorruptedFullPacket(t *testing.T) {
 	const dir = "/data"
 
@@ -528,11 +534,10 @@ func TestStoreLogEntriesCorruptedFullPacket(t *testing.T) {
 	}
 }
 
-// TestStoreLogEntriesClosesDescriptorEveryCall проверяет ресурсный контракт
-// обычного добавления и полной замены: открытие и закрытие выполняются в
-// одном стеке операции, поэтому число закрытий не меньше числа открытий и
-// дескриптор не удерживается между вызовами. Завершение операции не зависит
-// от сборщика мусора: closeFile вызывается явно, а не финализатором.
+// TestStoreLogEntriesClosesDescriptorEveryCall сравнивает число
+// вызовов closeFile с суммой вызовов openLog и createTmp за серию
+// добавлений и полную замену журнала. Закрытий должно быть не меньше,
+// чем открытий.
 func TestStoreLogEntriesClosesDescriptorEveryCall(t *testing.T) {
 	dir := t.TempDir()
 	base := journalBaseEntries()

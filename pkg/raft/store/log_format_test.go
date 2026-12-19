@@ -13,7 +13,7 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// mustEncodeLogData кодирует одну Data записи типа typ.
+// mustEncodeLogData кодирует поле Data записи типа typ.
 func mustEncodeLogData(t *testing.T, typ contract.LogType, data []byte) []byte {
 	t.Helper()
 	return encodeLogData(typ, data)
@@ -39,9 +39,8 @@ func mustEncodeBatch(t *testing.T, entries []contract.LogEntry) []byte {
 	return packet
 }
 
-// buildLogPacket собирает пакет из готового тела и числа записей, используя
-// производственные кодировщики заголовка и footer. Нужен там, где тело
-// формируется вручную.
+// buildLogPacket собирает пакет из заданного тела и числа записей.
+// Заголовок и завершающий блок создают encodeLogBatchHeader и encodeLogFooter.
 func buildLogPacket(t *testing.T, body []byte, entryCount uint64) []byte {
 	t.Helper()
 	header := encodeLogBatchHeader(uint64(len(body)), entryCount)
@@ -71,8 +70,8 @@ func repairBatchHeaderCRC(packet []byte) {
 	binary.BigEndian.PutUint32(packet[24:28], sum)
 }
 
-// repairBatchFooterCRC пересчитывает CRC пакета после правки тела, чтобы
-// проверка доходила до декодирования Data.
+// repairBatchFooterCRC обновляет CRC в завершающем блоке пакета
+// после изменения тела, чтобы при чтении проверялось и содержимое Data.
 func repairBatchFooterCRC(packet []byte) {
 	bodyLength := int(binary.BigEndian.Uint64(packet[8:16]))
 	body := packet[logBatchHeaderSize : logBatchHeaderSize+bodyLength]
@@ -143,10 +142,10 @@ func TestLogFileEmptyGolden(t *testing.T) {
 	}
 }
 
-// TestLogBatchGoldenNonEmpty проверяет пакет с непустыми Data и числовыми
-// полями: смещения, big-endian и независимо пересчитанные CRC заголовка
-// пакета и footer. Байты команды пишутся тегом 3 без gob, поэтому Data
-// фиксируется побайтово: версия 1, тег 3 и исходные байты.
+// TestLogBatchGoldenNonEmpty проверяет смещения полей, запись чисел старшим
+// байтом вперёд и маркер конца пакета. Тест независимо пересчитывает обе
+// CRC-32C — для заголовка и для заголовка вместе с телом. Поле Data должно
+// содержать версию 1, тег 3 и исходные байты команды без кодирования в gob.
 func TestLogBatchGoldenNonEmpty(t *testing.T) {
 	entries := []contract.LogEntry{{Index: 7, Term: 3, Type: contract.LogCommand, Data: []byte("gold")}}
 	packet := mustEncodeBatch(t, entries)
@@ -201,8 +200,9 @@ func TestLogBatchGoldenNonEmpty(t *testing.T) {
 	}
 }
 
-// TestLogFileRoundTrip проверяет круговой путь nil, пустого и непустого
-// срезов байтов; каждое значение декодируется новым декодером.
+// TestLogFileRoundTrip сверяет записи после кодирования и чтения журнала.
+// В поле Data должны сохраниться как nil, так и непустые срезы, а validEnd
+// должен совпадать с длиной файла.
 func TestLogFileRoundTrip(t *testing.T) {
 	entries := []contract.LogEntry{
 		{Index: 0, Term: 0, Type: contract.LogNoop, Data: nil},
@@ -224,9 +224,8 @@ func TestLogFileRoundTrip(t *testing.T) {
 	}
 }
 
-// TestLogDataStreamsAreIndependent проверяет, что Data каждой записи — это
-// самостоятельный поток: сырые данные, полученные структурным разбором,
-// декодируются по отдельности без общего состояния декодера.
+// TestLogDataStreamsAreIndependent проверяет, что после разбора файла
+// поле Data каждой записи можно декодировать независимо от других записей.
 func TestLogDataStreamsAreIndependent(t *testing.T) {
 	entries := []contract.LogEntry{
 		{Index: 0, Term: 0, Type: contract.LogCommand, Data: []byte{0xde, 0xad}},

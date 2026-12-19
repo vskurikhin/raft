@@ -27,7 +27,7 @@ func TestFileStorage_RestartRestoresState(t *testing.T) {
 	close(ready1)
 	transport1 := transp.NewInmemTransport("single")
 
-	cm1 := NewConsensusModule(0, []int{}, transport1, storage, fsm1, ready1)
+	cm1 := newLegacyTestCM(t, 0, []int{}, transport1, storage, fsm1, ready1)
 	defer cm1.Stop()
 
 	// Ждём, пока одиночный узел станет лидером.
@@ -65,7 +65,7 @@ func TestFileStorage_RestartRestoresState(t *testing.T) {
 	transport2 := transp.NewInmemTransport("single-2")
 	storage2 := store.NewFileStorage(dir)
 
-	cm2 := NewConsensusModule(0, []int{}, transport2, storage2, fsm2, ready2)
+	cm2 := newLegacyTestCM(t, 0, []int{}, transport2, storage2, fsm2, ready2)
 	defer cm2.Stop()
 
 	// Проверяем восстановление состояния с диска.

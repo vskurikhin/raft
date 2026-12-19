@@ -15,19 +15,21 @@ import (
 )
 
 const (
-	// _connReceiveBufferSize — размер буфера для чтения входящих RPC (256KB).
+	// _connReceiveBufferSize — размер буфера чтения входящих RPC (256 КиБ).
 	_connReceiveBufferSize = 256 * 1024
 
-	// _connSendBufferSize — размер буфера для записи исходящих RPC (256KB).
+	// _connSendBufferSize — размер буфера записи исходящих RPC (256 КиБ).
+	// Блоки такого же размера используются для расчёта лимита передачи снимка.
 	_connSendBufferSize = 256 * 1024
 
-	// _defaultMaxPool — максимальное количество соединений в пуле на один
-	// целевой адрес. Значение 2 позволяет переиспользовать соединения
-	// без избыточного удержания ресурсов.
+	// _defaultMaxPool задаёт, сколько свободных исходящих соединений
+	// по умолчанию можно хранить для каждого адреса.
 	_defaultMaxPool = 2
 )
 
-// Типы RPC для фрейминга (1 байт вместо строки).
+// Числовые коды RPC записываются в поле Type структуры tcpRPCRequest.
+// Поле имеет тип byte и кодируется в формате gob вместе с остальным запросом.
+// Значения констант входят в сетевой формат.
 const (
 	_rpcAppendEntries byte = iota
 	_rpcRequestVote
@@ -38,13 +40,10 @@ const (
 
 //nolint:gochecknoinits
 func init() {
-	// Метки закреплены полным путём импорта корневого пакета
-	// github.com/vskurikhin/raft; заменять их на contract.<ИмяТипа>
-	// нельзя. Девять меток, начиная с ответа AppendEntriesReply,
-	// неизменны. Метка AppendEntriesArgs сохранена только для явного
-	// отказа прежнего сетевого представления в handleCommand:
-	// регистрация не означает совместимости. Рабочее представление
-	// AppendEntries — AppendEntriesBytesV1.
+	// Метки закреплены полным путём импорта корневого пакета.
+	// Метка AppendEntriesArgs сохранена только для явного отказа несовместимым
+	// запросам: регистрация имени не означает совместимости представления.
+	// Рабочее представление AppendEntries — AppendEntriesBytesV1.
 	gob.RegisterName("github.com/vskurikhin/raft.AppendEntriesArgs", contract.AppendEntriesArgs{})
 	gob.RegisterName("github.com/vskurikhin/raft.AppendEntriesBytesV1", appendEntriesBytesV1{})
 	gob.RegisterName("github.com/vskurikhin/raft.AppendEntriesReply", contract.AppendEntriesReply{})
@@ -58,11 +57,10 @@ func init() {
 	gob.RegisterName("github.com/vskurikhin/raft.InstallSnapshotResponse", contract.InstallSnapshotResponse{})
 }
 
-// tcpConn — обёртка над net.Conn с буферизированным writer и gob-кодеками.
-// Используется как для исходящих соединений (пул), так и для входящих
-// (handleConn).
-// В исходящем случае буфер чтения не используется
-// — декодирование идёт напрямую из conn.
+// tcpConn хранит исходящее TCP-соединение, буфер записи и средства
+// кодирования запросов и декодирования ответов в формате gob.
+// Декодер создаётся для net.Conn и сам обеспечивает буферизацию чтения.
+// Входящие соединения обрабатывает handleConn без использования tcpConn.
 type tcpConn struct {
 	target contract.ServerAddress
 	conn   net.Conn
@@ -76,12 +74,14 @@ func (t *tcpConn) Release() error {
 	return t.conn.Close()
 }
 
-// TCPTransport — реализация Transport, использующая TCP и encoding/gob.
-// Содержит пул исходящих соединений (LIFO, maxPool на адрес) и
-// переиспользует входящие соединения для множества RPC (цикл handleConn).
+// TCPTransport передаёт RPC по TCP с кодированием в формате gob.
+// Для каждого адреса транспорт хранит до maxPool свободных исходящих
+// соединений. Первым используется последнее возвращённое соединение.
+// Входящее соединение обслуживает несколько запросов до ошибки, закрытия
+// или передачи снимка.
 //
-// Потокобезопасность: все методы потокобезопасны.
-// После Close() все методы возвращают транспортную ошибку.
+// Запросы можно отправлять параллельно. Вызовы Close должны выполняться
+// последовательно. При закрытии транспорт удаляет адреса соседей.
 type TCPTransport struct {
 	consumerCh chan contract.RPC
 	localAddr  contract.ServerAddress
@@ -111,9 +111,9 @@ type TCPTransport struct {
 
 var _ contract.Transport = (*TCPTransport)(nil)
 
-// TCPTimeouts задаёт тайм-ауты TCP-транспорта: установки соединения,
-// обычного RPC, передачи снимка и ожидания ответа. Нулевое значение
-// каждого поля заменяется константой (см. NewTCPTransport).
+// TCPTimeouts задаёт лимиты времени для установки соединения, обычного
+// RPC, передачи снимка и ожидания ответа. Для каждого неположительного
+// значения NewTCPTransport подставляет соответствующий лимит по умолчанию.
 type TCPTimeouts struct {
 	// ConnectionTimeout — лимит времени установки TCP-соединения;
 	// нулевое значение заменяется константой.
@@ -129,11 +129,14 @@ type TCPTimeouts struct {
 	ResponseTimeout time.Duration
 }
 
-// NewTCPTransport создаёт новый TCPTransport, слушающий на указанном адресе.
-// Принимает адрес для прослушивания, тайм-ауты TCPTimeouts и максимальный
-// размер пула соединений (0 = _defaultMaxPool). Нулевое поле каждого
-// тайм-аута заменяется константой: 165/200/310/200 мс (установка соединения,
-// обычный RPC, снимок, ответ). Запускает acceptLoop в отдельной горутине.
+// NewTCPTransport начинает принимать TCP-соединения по адресу addr
+// в отдельной горутине. Параметр maxPool ограничивает число свободных
+// соединений на каждый адрес. При maxPool <= 0 лимит равен двум.
+//
+// Нулевые и отрицательные лимиты времени заменяются значениями по умолчанию.
+// На установку соединения отводится 165 мс, на обычный RPC и на ожидание
+// ответа сервером — по 200 мс. Базовый лимит для снимка составляет 310 мс
+// и увеличивается в зависимости от размера данных.
 func NewTCPTransport(addr string, timeouts TCPTimeouts, maxPool int) (*TCPTransport, error) {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -145,9 +148,7 @@ func NewTCPTransport(addr string, timeouts TCPTimeouts, maxPool int) (*TCPTransp
 	genRPCTimeout := timeouts.GenericRPCTimeout
 	// Защитная проверка: нулевой тайм-аут (например, из нулевой конфигурации
 	// или неявного нуля в литерале) заменяется дефолтом, чтобы транспорт всегда
-	// имел действующие дедлайны соединения, отправки и чтения. Это защитная
-	// проверка, а не молчаливое исправление: недокументированная возможность
-	// «0 = без дедлайнов» изымается из контракта конструктора.
+	// имел действующие дедлайны соединения, отправки и чтения.
 	if genRPCTimeout <= 0 {
 		genRPCTimeout = contract.TCPRPCTimeout
 	}
@@ -182,7 +183,9 @@ func NewTCPTransport(addr string, timeouts TCPTimeouts, maxPool int) (*TCPTransp
 	return t, nil
 }
 
-// tcpRPCRequest — gob-структура RPC-запроса.
+// tcpRPCRequest — заголовок запроса в формате gob. Поле Type содержит
+// числовой код RPC, а Args — аргументы запроса с зарегистрированной меткой
+// типа. Для InstallSnapshot за заголовком следуют байты снимка.
 type tcpRPCRequest struct {
 	Type byte
 	Args any
@@ -198,17 +201,20 @@ func (t *TCPTransport) LocalAddr() contract.ServerAddress {
 	return t.localAddr
 }
 
-// SetHeartbeatHandler устанавливает обработчик heartbeat fast-path.
+// SetHeartbeatHandler задаёт обработчик пульса. Если обработчик установлен,
+// транспорт вызывает его напрямую для AppendEntries с ненулевым Term,
+// нулевым LeaderCommit и пустым списком Entries. Такой запрос не попадает
+// в канал Consumer. Значение nil отключает прямой вызов.
 func (t *TCPTransport) SetHeartbeatHandler(fn func(contract.RPC)) {
 	t.heartbeatFnLock.Lock()
 	defer t.heartbeatFnLock.Unlock()
 	t.heartbeatFn = fn
 }
 
-// AppendEntries отправляет AppendEntries указанному узлу через пул
-// соединений. Перед сетевой отправкой запрос переводится в частное
-// представление с явным признаком присутствия Data; поля команды не
-// кодируются повторно — передаются готовые байты.
+// AppendEntries отправляет запрос узлу peerID через пул соединений.
+// В сетевом представлении AppendEntriesBytesV1 исходные байты команды
+// передаются без повторного кодирования её полей. Признак DataPresent
+// позволяет получателю отличить nil от пустого среза Data.
 //
 //nolint:gocritic
 func (t *TCPTransport) AppendEntries(
@@ -247,43 +253,17 @@ func (t *TCPTransport) TimeoutNow(
 	return reply, err
 }
 
-// InstallSnapshot отправляет snapshot узлу peerID. Соединение НЕ возвращается в пул.
+// InstallSnapshot отправляет узлу peerID заголовок запроса в формате gob,
+// затем копирует данные из data до конца потока. Поле DataSize должно
+// содержать размер снимка от 1 байта до 1 ГиБ включительно.
+// По завершении вызова, в том числе при ошибке, метод закрывает
+// использованное соединение без возврата в пул.
 //
 //nolint:gocritic
 func (t *TCPTransport) InstallSnapshot(
 	peerID contract.ServerID, args contract.InstallSnapshotRequest, data io.Reader,
 ) (contract.InstallSnapshotResponse, error) {
-	var reply contract.InstallSnapshotResponse
-	target, err := t.lookupPeer(peerID)
-	if err != nil {
-		return reply, err
-	}
-	conn, err := t.getConn(target)
-	if err != nil {
-		return reply, err
-	}
-	defer func() { _ = conn.Release() }()
-
-	timeout := t.installSnapshotTimeout * time.Duration(args.DataSize/int64(_connSendBufferSize))
-	if timeout < t.installSnapshotTimeout {
-		timeout = t.installSnapshotTimeout
-	}
-	_ = conn.conn.SetDeadline(time.Now().Add(timeout))
-
-	if err := t.sendRPC(conn, _rpcInstallSnapshot, &args); err != nil {
-		return reply, err
-	}
-
-	if _, err := io.Copy(conn.w, data); err != nil {
-		return reply, err
-	}
-
-	if err := conn.w.Flush(); err != nil {
-		return reply, err
-	}
-
-	_, err = t.decodeResponse(conn, &reply)
-	return reply, err
+	return t.sendSnapshot(peerID, &args, data)
 }
 
 // AppendEntriesPipeline не реализован.
@@ -304,23 +284,28 @@ func (t *TCPTransport) Connect(peerID contract.ServerID, addr string) {
 	t.peers[peerID] = addr
 }
 
-// Disconnect удаляет адрес указанного соседа.
+// Disconnect удаляет адрес соседа peerID. Свободные соединения
+// с этим адресом остаются в пуле.
 func (t *TCPTransport) Disconnect(peerID contract.ServerID) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.peers, peerID)
 }
 
-// DisconnectAll удаляет адреса всех соседей.
+// DisconnectAll удаляет адреса всех соседей, сохраняя пул соединений.
 func (t *TCPTransport) DisconnectAll() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.peers = make(map[contract.ServerID]string)
 }
 
-// Close завершает работу транспорта: закрывает shutdownCh, слушатель,
-// удаляет всех соседей, закрывает все соединения в пуле и активные входящие
-// соединения, дожидается завершения горутин через wg.Wait(). Идемпотентен.
+// Close прекращает приём соединений, удаляет адреса соседей и закрывает
+// соединения в пуле, активные входящие соединения и отслеживаемые исходящие
+// соединения для передачи снимков. Метод ждёт завершения горутин приёма
+// и обработки входящих соединений. Канал Consumer остаётся открытым.
+//
+// Повторный вызов Close безопасен после завершения предыдущего.
+// При одновременных вызовах возможна попытка закрыть shutdownCh дважды.
 func (t *TCPTransport) Close() {
 	select {
 	case <-t.shutdownCh:
@@ -335,9 +320,8 @@ func (t *TCPTransport) Close() {
 	t.wg.Wait()
 }
 
-// CloseStreams закрывает все соединения в пуле и удаляет их.
-// Используется при реконфигурации кластера, когда адреса соседей
-// могли измениться.
+// CloseStreams закрывает все свободные соединения в пуле и очищает его.
+// Соединения, занятые выполнением RPC, остаются открытыми.
 func (t *TCPTransport) CloseStreams() {
 	t.connPoolLock.Lock()
 	defer t.connPoolLock.Unlock()
@@ -359,7 +343,8 @@ func (t *TCPTransport) IsShutdown() bool {
 	}
 }
 
-// closeActiveConns закрывает все активные входящие соединения.
+// closeActiveConns закрывает отслеживаемые входящие соединения
+// и исходящие соединения, по которым передаются снимки.
 func (t *TCPTransport) closeActiveConns() {
 	t.activeConnsLock.Lock()
 	defer t.activeConnsLock.Unlock()
@@ -368,7 +353,8 @@ func (t *TCPTransport) closeActiveConns() {
 	}
 }
 
-// genericRPC отправляет RPC любого типа, используя пул соединений.
+// genericRPC отправляет обычный RPC через пул соединений и читает ответ.
+// Для передачи снимков используется sendSnapshot.
 func (t *TCPTransport) genericRPC(peerID contract.ServerID, rpcType byte, args, reply any) error {
 	target, err := t.lookupPeer(peerID)
 	if err != nil {
@@ -419,7 +405,8 @@ func (t *TCPTransport) getConn(target contract.ServerAddress) (*tcpConn, error) 
 	}, nil
 }
 
-// getPooledConn извлекает соединение из пула (LIFO).
+// getPooledConn извлекает последнее возвращённое в пул соединение
+// для адреса target или возвращает nil, если свободных соединений нет.
 func (t *TCPTransport) getPooledConn(target contract.ServerAddress) *tcpConn {
 	t.connPoolLock.Lock()
 	defer t.connPoolLock.Unlock()
@@ -466,9 +453,10 @@ func (t *TCPTransport) sendRPC(conn *tcpConn, rpcType byte, args any) error {
 	return nil
 }
 
-// decodeResponse декодирует ответ из соединения. Возвращает canReturn=true,
-// если соединение можно вернуть в пул. При ошибке декодирования вызывает
-// conn.Release() и возвращает canReturn=false.
+// decodeResponse читает строку с сообщением об ошибке RPC и сам ответ.
+// Если оба значения декодированы, первый результат равен true. Соединение
+// можно вернуть в пул даже в том случае, когда сосед сообщил об ошибке.
+// При ошибке декодирования метод закрывает соединение и возвращает false.
 func (t *TCPTransport) decodeResponse(conn *tcpConn, reply any) (bool, error) {
 	var rpcError string
 	if err := conn.dec.Decode(&rpcError); err != nil {
@@ -492,7 +480,8 @@ func (t *TCPTransport) decodeResponse(conn *tcpConn, reply any) (bool, error) {
 	return true, nil
 }
 
-// removeConnPoolForTarget удаляет и закрывает все соединения к указанному адресу.
+// removeConnPoolForTarget удаляет из пула и закрывает свободные соединения
+// для адреса target.
 func (t *TCPTransport) removeConnPoolForTarget(target contract.ServerAddress) {
 	t.connPoolLock.Lock()
 	defer t.connPoolLock.Unlock()
@@ -524,7 +513,9 @@ func (t *TCPTransport) acceptLoop() {
 	}
 }
 
-// trackConn добавляет соединение в список активных для закрытия при Close.
+// trackConn регистрирует соединение, чтобы при остановке транспорта
+// его можно было закрыть. Учитываются входящие соединения и исходящие
+// соединения для передачи снимков.
 func (t *TCPTransport) trackConn(conn net.Conn) {
 	t.activeConnsLock.Lock()
 	defer t.activeConnsLock.Unlock()
@@ -538,13 +529,17 @@ func (t *TCPTransport) untrackConn(conn net.Conn) {
 	delete(t.activeConns, conn)
 }
 
-// handleConn обрабатывает входящее соединение в цикле, пока не возникнет
-// ошибка или соединение не будет закрыто. Переиспользует одно TCP-соединение
-// для множества RPC.
+// handleConn последовательно обрабатывает RPC в одном входящем соединении.
+// При остановке транспорта, ошибке или завершении передачи снимка метод
+// закрывает соединение.
 func (t *TCPTransport) handleConn(conn net.Conn) {
 	defer t.wg.Done()
 	defer t.untrackConn(conn)
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Printf("raft: close incoming connection: %v", err)
+		}
+	}()
 
 	r := bufio.NewReaderSize(conn, _connReceiveBufferSize)
 	w := bufio.NewWriter(conn)
@@ -559,15 +554,10 @@ func (t *TCPTransport) handleConn(conn net.Conn) {
 		}
 
 		if err := t.handleCommand(r, conn, dec, enc); err != nil {
-			if errors.Is(err, errSnapshotStreamStale) {
-				// Маркер ErrEnqueueTimeout уже закодирован в w; Flush
-				// доставляет его клиенту (best effort — при неудачном
-				// Flush клиент получит обрыв соединения, оба исхода без
-				// гонки). Поток соединения невыровнен: потребитель мог
-				// не дочитать данные снимка из общего bufio.Reader,
-				// единственное безопасное действие — закрытие соединения.
-				_ = w.Flush()
-				log.Printf("raft: closing connection: snapshot response window expired with unread snapshot data")
+			if errors.Is(err, errSnapshotComplete) {
+				if err := w.Flush(); err != nil {
+					log.Printf("raft: flush snapshot response: %v", err)
+				}
 				return
 			}
 			if err != io.EOF {
@@ -582,19 +572,15 @@ func (t *TCPTransport) handleConn(conn net.Conn) {
 	}
 }
 
-// errSnapshotStreamStale — внутренний маркер истечения окна ожидания ответа
-// для RPC со снимком при незакрытом rpc.Reader. После истечения окна поток
-// соединения невыровнен: потребитель мог не дочитать данные снимка из общего
-// bufio.Reader, поэтому продолжение декодирования из того же буфера недопустимо.
-// handleConn распознаёт маркер, выполняет Flush (доставка ответа-ошибки) и
-// закрывает соединение.
-var errSnapshotStreamStale = errors.New("snapshot response window expired with unread snapshot data")
+// errSnapshotComplete сообщает handleConn, что ответ на InstallSnapshot
+// закодирован и его нужно отправить перед закрытием соединения.
+var errSnapshotComplete = errors.New("snapshot response complete")
 
-// normalizeRPCCommand приводит декодированный аргумент RPC к публичному
-// контракту. Для AppendEntries это проверка действующего сетевого
-// представления: неверный тип (включая прежний AppendEntriesArgs),
-// неизвестная версия и противоречивый признак присутствия Data возвращают
-// ошибку до обработчиков Raft, heartbeat fast-path и consumerCh.
+// normalizeRPCCommand восстанавливает запрос AppendEntries из сетевого
+// представления. Неверный тип, включая прежний AppendEntriesArgs,
+// неподдерживаемая версия и противоречие между DataPresent и длиной Data
+// приводят к ошибке до вызова обработчика пульса или отправки в consumerCh.
+// Аргументы остальных RPC функция возвращает без изменений.
 func normalizeRPCCommand(reqType byte, cmd any) (any, error) {
 	if reqType != _rpcAppendEntries {
 		return cmd, nil
@@ -610,16 +596,29 @@ func normalizeRPCCommand(reqType byte, cmd any) (any, error) {
 	return args, nil
 }
 
-// handleCommand декодирует и отправляет один RPC-запрос из входящего потока.
-// Возвращает ошибку, если декодирование не удалось — вызывающий закрывает соединение.
-// r — bufio.Reader, из которого был создан dec.
-// conn — TCP-соединение, используется для чтения данных снимка напрямую
-// (минуя bufio), чтобы избежать повреждения внутреннего состояния bufio
-// после ошибок gob-декодирования.
-func (t *TCPTransport) handleCommand(r *bufio.Reader, _ net.Conn, dec *gob.Decoder, enc *gob.Encoder) error {
+// handleCommand декодирует один запрос из входящего потока и кодирует
+// ответ. Запрос передаётся обработчику пульса или в канал consumerCh.
+// Если запрос не удалось декодировать или проверить, handleConn закрывает
+// соединение без ответа.
+//
+// Для InstallSnapshot метод передаёт управление handleSnapshotCommand.
+// После чтения заголовка только получатель снимка читает данные из общего
+// буфера r через RPC.Reader.
+func (t *TCPTransport) handleCommand(r *bufio.Reader, conn net.Conn, dec *gob.Decoder, enc *gob.Encoder) error {
 	var req tcpRPCRequest
 	if err := dec.Decode(&req); err != nil {
 		return err
+	}
+
+	if req.Type == _rpcInstallSnapshot {
+		args, ok := req.Args.(contract.InstallSnapshotRequest)
+		if !ok {
+			return fmt.Errorf("invalid InstallSnapshot envelope: %T", req.Args)
+		}
+		return t.handleSnapshotCommand(r, conn, enc, &args)
+	}
+	if _, ok := req.Args.(contract.InstallSnapshotRequest); ok {
+		return errors.New("InstallSnapshot has invalid RPC type")
 	}
 
 	respCh := make(chan contract.RPCResponse, 1)
@@ -640,16 +639,6 @@ func (t *TCPTransport) handleCommand(r *bufio.Reader, _ net.Conn, dec *gob.Decod
 		cmd = &v
 	}
 
-	// Данные снимка не входят в gob-команду — они идут следом в том же потоке.
-	// Поэтому для InstallSnapshot потребитель получает отдельный io.Reader
-	// поверх r, ограниченный DataSize.
-	snapReq, isSnapReq := cmd.(*contract.InstallSnapshotRequest)
-	hasSnapshotData := isSnapReq && snapReq.DataSize > 0
-	var snapReader io.ReadCloser
-	if hasSnapshotData {
-		snapReader = io.NopCloser(io.LimitReader(r, snapReq.DataSize))
-	}
-
 	// Heartbeat fast-path: если это heartbeat и установлен обработчик,
 	// вызываем его напрямую, минуя consumerCh.
 	if req.Type == _rpcAppendEntries {
@@ -667,7 +656,7 @@ func (t *TCPTransport) handleCommand(r *bufio.Reader, _ net.Conn, dec *gob.Decod
 	}
 
 	select {
-	case t.consumerCh <- contract.RPC{Command: cmd, Reader: snapReader, RespChan: respCh}:
+	case t.consumerCh <- contract.RPC{Command: cmd, RespChan: respCh}:
 	case <-t.shutdownCh:
 		return contract.ErrRaftShutdown
 	}
@@ -675,11 +664,6 @@ func (t *TCPTransport) handleCommand(r *bufio.Reader, _ net.Conn, dec *gob.Decod
 RESP:
 	var respErr string
 	var respReply any
-	respTimeout := t.responseTimeout
-	if hasSnapshotData {
-		respTimeout = t.snapshotResponseTimeout(snapReq.DataSize)
-	}
-	stale := false
 	select {
 	case resp := <-respCh:
 		if resp.Error != nil {
@@ -688,16 +672,8 @@ RESP:
 		respReply = resp.Reply
 	case <-t.shutdownCh:
 		return contract.ErrRaftShutdown
-	case <-time.After(respTimeout):
+	case <-time.After(t.responseTimeout):
 		respErr = contract.ErrEnqueueTimeout.Error()
-		if hasSnapshotData {
-			// Поток соединения невыровнен: потребитель мог не дочитать
-			// данные снимка из общего bufio.Reader. Ответ-маркер
-			// кодируется ниже, затем возвращается сентинел, по которому
-			// handleConn выполнит Flush и закроет соединение — продолжение
-			// декодирования из того же буфера исключено.
-			stale = true
-		}
 	}
 
 	if err := enc.Encode(respErr); err != nil {
@@ -709,26 +685,5 @@ RESP:
 	if err := enc.Encode(respReply); err != nil {
 		return err
 	}
-	if stale {
-		return errSnapshotStreamStale
-	}
 	return nil
-}
-
-// snapshotResponseTimeout возвращает окно ожидания ответа для RPC со снимком:
-// max(responseTimeout, installSnapshotTimeout) × ⌊DataSize/256 КиБ⌋, но не
-// меньше самой max-базы — зеркально отправителю, который клэмпит вниз до
-// своей базы installSnapshotTimeout. Малые снимки (< 256 КиБ) держат окно
-// получателя на уровне базы отправителя, поэтому флаг управляет обеими
-// сторонами передачи снимка.
-func (t *TCPTransport) snapshotResponseTimeout(dataSize int64) time.Duration {
-	base := t.responseTimeout
-	if t.installSnapshotTimeout > base {
-		base = t.installSnapshotTimeout
-	}
-	timeout := base * time.Duration(dataSize/int64(_connSendBufferSize))
-	if timeout < base {
-		timeout = base
-	}
-	return timeout
 }

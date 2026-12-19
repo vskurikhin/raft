@@ -7,7 +7,9 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// setupInmemBenchmark создаёт пару InmemTransport с обработчиком для бенчмарков.
+// setupInmemBenchmark создаёт пару транспортов в памяти для измерения
+// производительности. Получатель отвечает на AppendEntries и RequestVote.
+// Функция возвращает отправителя и функцию завершения работы пары.
 func setupInmemBenchmark(b *testing.B) (*InmemTransport, func()) {
 	b.Helper()
 	t1 := NewInmemTransport("bench-0")
@@ -43,7 +45,9 @@ func setupInmemBenchmark(b *testing.B) (*InmemTransport, func()) {
 	}
 }
 
-// setupTCPBenchmark создаёт пару TCPTransport с обработчиком для бенчмарков.
+// setupTCPBenchmark создаёт пару транспортов TCP для измерения
+// производительности. Сервер отвечает на AppendEntries и RequestVote.
+// Функция возвращает клиента и функцию завершения работы пары.
 func setupTCPBenchmark(b *testing.B) (*TCPTransport, func()) {
 	b.Helper()
 	timeouts := uniformTCPTimeouts(time.Second)

@@ -25,8 +25,8 @@ import (
 
 // AST-гейт guards: постоянная проверка производственных мест трассировки
 // консенсус-модуля и ссылочных аргументов. Проверяются:
-//   - 48 вызовов traceLogfLocked, 5 вызовов traceSprintfLocked и 22
-//     вызова traceLogf (всего 75 мест) обёрнуты положительной ветвью
+//   - 48 вызовов traceLogfLocked, 5 вызовов traceSprintfLocked и 19
+//     вызова traceLogf (всего 72 мест) обёрнуты положительной ветвью
 //     if traceEnabled(L) с единственным оператором; уровень и формат
 //     каждого места независимо сверяются с эталонным реестром;
 //   - тело (*ConsensusModule).traceLogf безусловно захватывает cm.mu,
@@ -60,8 +60,8 @@ const (
 	// guardWantSprintf — число вызовов traceSprintfLocked (ссылочные места).
 	guardWantSprintf = 5
 	// guardWantPlain — число вызовов traceLogf (обёртка, берущая cm.mu сама).
-	guardWantPlain = 22
-	// guardWantTotal — все прикладные места (48 + 5 + 22); тела трёх
+	guardWantPlain = 19
+	// guardWantTotal — все прикладные места (48 + 5 + 19); тела трёх
 	// обёрток проверяются отдельными правилами, не этим счётчиком.
 	guardWantTotal = guardWantLocked + guardWantSprintf + guardWantPlain
 )
@@ -173,7 +173,7 @@ type guardBaselinePlace struct {
 	format string
 }
 
-// guardBaselinePlaces — эталонный реестр уровней и форматов 75 прикладных
+// guardBaselinePlaces — эталонный реестр уровней и форматов 72 прикладных
 // мест. Составлен по снимку трассировки до введения охранных проверок
 // (исходная ревизия d9f83d6) и перенесён в тест для независимой сверки:
 // уровни и форматы не снимаются с текущего дерева. Внутренняя делегация
@@ -216,7 +216,7 @@ var guardBaselinePlaces = []guardBaselinePlace{
 	{"raft_cm_election.go", "(*ConsensusModule).timeoutNow", "traceLogfLocked", "_traceLevelLoops", "started immediate election after TimeoutNow, term=%d (cm.id=%d)"},
 
 	// raft_cm_leader.go
-	{"raft_cm_leader.go", "(*ConsensusModule).appendConfigurationEntry", "traceLogfLocked", "_traceLevelProgress", "leader sets commitIndex := %d"},
+	{"raft_cm_leader.go", "(*ConsensusModule).prepareConfigurationAppend", "traceLogfLocked", "_traceLevelProgress", "leader sets commitIndex := %d"},
 	{"raft_cm_leader.go", "(*ConsensusModule).runLeaderLoop", "traceLogf", "_traceLevelLoops", "leaderLoop exit: elapsed=%v"},
 	{"raft_cm_leader.go", "(*ConsensusModule).runLeaderLoop", "traceLogfLocked", "_traceLevelLoops", "leader stepping down"},
 	{"raft_cm_leader.go", "(*ConsensusModule).leaderLoopExitCleanupLocked", "traceLogfLocked", "_traceLevelLoops", "leaderLoop exit: responding to %d inflight futures"},
@@ -239,9 +239,6 @@ var guardBaselinePlaces = []guardBaselinePlace{
 	{"raft_cm_replication.go", "(*ConsensusModule).leaderSendSnapshot", "traceLogf", "_traceLevelPreVote", "leaderSendSnapshot peer %d: term=%d"},
 	{"raft_cm_replication.go", "(*ConsensusModule).leaderSendSnapshot", "traceLogf", "_traceLevelPreVote", "leaderSendSnapshot: snapshotStore is nil, cannot send to %d"},
 	{"raft_cm_replication.go", "(*ConsensusModule).leaderSendSnapshot", "traceLogf", "_traceLevelKeyEvents", "leaderSendSnapshot: cannot send snapshot to %d: err=%v, snapshots=%d"},
-	{"raft_cm_replication.go", "(*ConsensusModule).leaderSendSnapshot", "traceLogf", "_traceLevelPreVote", "leaderSendSnapshot: snapshots[0] is nil"},
-	{"raft_cm_replication.go", "(*ConsensusModule).leaderSendSnapshot", "traceLogf", "_traceLevelPreVote", "leaderSendSnapshot: snapshots[0].ID is empty"},
-	{"raft_cm_replication.go", "(*ConsensusModule).leaderSendSnapshot", "traceLogf", "_traceLevelKeyEvents", "leaderSendSnapshot: cannot open snapshot %s for peer %d: %v"},
 
 	// raft_cm_rpc.go
 	{"raft_cm_rpc.go", "(*ConsensusModule).handleRPC", "traceLogf", "_traceLevelReplication", "handleRPC: %T"},
@@ -615,7 +612,7 @@ func checkGuardPlaces(places []*guardPlace) []string {
 		}
 	}
 	if len(places) != guardWantTotal {
-		errs = append(errs, fmt.Sprintf("всего мест %d, ожидалось %d (75 прикладных мест)", len(places), guardWantTotal))
+		errs = append(errs, fmt.Sprintf("всего мест %d, ожидалось %d (72 прикладных мест)", len(places), guardWantTotal))
 	}
 	if locked != guardWantLocked {
 		errs = append(errs, fmt.Sprintf("traceLogfLocked: %d мест, ожидалось %d", locked, guardWantLocked))
@@ -1332,7 +1329,7 @@ func guardProbeNewMapAsync(_ *guardPackage, places []*guardPlace) (func(), bool)
 }
 
 // guardProbeSprintfDemoted понижает первое ссылочное место до
-// traceLogfLocked: ломаются и счёт 48/5/22, и запрет ссылок.
+// traceLogfLocked: ломаются и счёт 48/5/19, и запрет ссылок.
 func guardProbeSprintfDemoted(_ *guardPackage, places []*guardPlace) (func(), bool) {
 	for _, place := range places {
 		sel, ok := place.call.Fun.(*ast.SelectorExpr)

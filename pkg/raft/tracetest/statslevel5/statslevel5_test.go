@@ -1,7 +1,6 @@
-// Package statslevel5_test — матрица периодической статистики на уровне
-// трассировки 5: один уровень задаётся один раз на процесс до создания
-// первого CM. Обе настройки вывода (stats-output true/false) проверяются
-// последовательно в одном процессе без изменения уровня.
+// Package statslevel5_test проверяет вывод периодической статистики
+// при уровне трассировки 5. Тесты с включённым и выключенным выводом
+// выполняются последовательно в одном процессе.
 package statslevel5_test
 
 import (
@@ -16,21 +15,19 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// traceLevel — порог событийной трассировки процесса. Один уровень
-// на пакет-процесс: SetTrace строго set-once и вызывается до создания CM.
+// traceLevel задаёт уровень трассировки для всех тестов пакета.
+// SetTrace допускает только одну успешную настройку на процесс.
 const traceLevel = 5
 
-// statsWaitBudget — предельное ожидание трёх строк отчёта: секундный тик
-// плюс запас на планировщик. Ожидание условия, а не доказательство гонки.
+// statsWaitBudget ограничивает время ожидания вывода статистики.
+// В него входят секундный период сбора и запас на выполнение горутин.
 const statsWaitBudget = 5 * time.Second
 
-// statsDisabledWindow — окно наблюдения выключенного вывода: не менее двух
-// секундных тактов, чтобы тикер гарантированно сработал. Для отрицательной
-// проверки окно необходимо: выключенный вывод не оставляет наблюдаемых
-// следов, при этом тик сбора обязан состояться.
+// statsDisabledWindow задаёт время проверки, что при отключённом выводе
+// статистики поток os.Stdout остаётся пустым.
 const statsDisabledWindow = 2 * time.Second
 
-// TestMain задаёт единственный порог трассировки процесса до создания CM.
+// TestMain настраивает трассировку до создания первого ConsensusModule.
 func TestMain(m *testing.M) {
 	if err := raft.SetTrace(raft.TraceConfig{Level: traceLevel}); err != nil {
 		_, _ = os.Stderr.WriteString("raft: trace configuration failed: " + err.Error() + "\n")
@@ -39,9 +36,9 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// captureStdout подменяет стандартный поток вывода временным файлом на время
-// теста: публикация читает os.Stdout при каждом выпуске, поэтому подмена
-// видна горутине stats. Восстановление потока выполняется до проверки утечек.
+// captureStdout перенаправляет os.Stdout во временный файл и возвращает
+// путь к нему. При каждом выводе статистики используется текущий os.Stdout.
+// Тест восстанавливает поток до проверки утечек горутин.
 func captureStdout(t *testing.T) string {
 	t.Helper()
 	f, err := os.CreateTemp("", "raft-statslevel5-*.log")
@@ -59,8 +56,8 @@ func captureStdout(t *testing.T) string {
 	return path
 }
 
-// newStatsServer поднимает одиночный узел через публичный Server;
-// disabled передаётся в raft.Config.DisableStatsOutput.
+// newStatsServer запускает один узел Raft без соседей.
+// Параметр disabled задаёт значение raft.Config.DisableStatsOutput.
 func newStatsServer(t *testing.T, disabled bool) *raft.Server {
 	t.Helper()
 	commitCh := make(chan raft.CommitEntry)
@@ -94,9 +91,9 @@ func newStatsServer(t *testing.T, disabled bool) *raft.Server {
 	return srv
 }
 
-// TestStatsOutputEnabled — при stats-output=true выводятся строки всех трёх
-// типов: латентность, счётчики Raft и PersistV2; уровень трассировки
-// на периодическую статистику не влияет.
+// TestStatsOutputEnabled проверяет вывод статистики в os.Stdout по трём
+// фрагментам отчёта — AE= для задержек, ISsent= для счётчиков Raft
+// и "Schema":2 для статистики сохранения данных PersistV2.
 func TestStatsOutputEnabled(t *testing.T) {
 	t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
 	path := captureStdout(t)
@@ -121,8 +118,8 @@ func TestStatsOutputEnabled(t *testing.T) {
 	}
 }
 
-// TestStatsOutputDisabled — при stats-output=false за окно не менее двух
-// секундных тактов не выводится ни одна периодическая строка.
+// TestStatsOutputDisabled проверяет, что при DisableStatsOutput == true
+// за время наблюдения в os.Stdout не записано ни одного байта.
 func TestStatsOutputDisabled(t *testing.T) {
 	t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
 	path := captureStdout(t)

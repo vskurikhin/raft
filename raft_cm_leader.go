@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"errors"
 	"sync/atomic"
 	"time"
 
@@ -203,23 +204,59 @@ func (cm *ConsensusModule) VerifyLeader() Future {
 // appendConfigurationEntry записывает запись LogConfiguration в журнал лидера
 // и запускает репликацию. Вызывается из leaderLoop.
 func (cm *ConsensusModule) appendConfigurationEntry(future *configurationChangeFuture) {
+	prepared, err := cm.prepareConfigurationAppend(future)
+	if err != nil {
+		future.respond(err)
+		return
+	}
+
+	if prepared.commitIndex > prepared.previousCommit {
+		cm.processLogs(prepared.commitIndex)
+	}
+	cm.leaderSendAEs()
+
+	cm.goSpawn(func() {
+		err := prepared.entry.Error()
+		if err == nil {
+			func() {
+				cm.mu.Lock()
+				defer cm.mu.Unlock()
+				cm.startStopReplicationLocked(prepared.configuration)
+				cm.cmState.configurations.committed = prepared.configuration
+				cm.cmState.configurations.committedIndex = prepared.entry.log.Index
+			}()
+			cm.leaderSendAEs()
+		}
+		future.respond(err)
+	})
+}
+
+type configurationAppend struct {
+	configuration               Configuration
+	entry                       *logFuture
+	previousCommit, commitIndex int
+}
+
+func (cm *ConsensusModule) prepareConfigurationAppend(future *configurationChangeFuture) (configurationAppend, error) {
 	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	if a := future.recovery; a != nil {
+		if err := cm.checkRecoveryAdmissionLocked(a, int(future.req.serverID), future.req.command == RemoveServer); err != nil {
+			return configurationAppend{}, err
+		}
+	}
 	nextCfg, err := nextConfiguration(
 		cm.cmState.configurations.committed,
 		cm.cmState.configurations.committedIndex,
 		future.req,
 	)
 	if err != nil {
-		cm.mu.Unlock()
-		future.respond(err)
-		return
+		return configurationAppend{}, err
 	}
 
 	data, err := EncodeConfiguration(nextCfg)
 	if err != nil {
-		cm.mu.Unlock()
-		future.respond(err)
-		return
+		return configurationAppend{}, err
 	}
 
 	entry := &logFuture{
@@ -230,22 +267,20 @@ func (cm *ConsensusModule) appendConfigurationEntry(future *configurationChangeF
 	}
 	entry.init(cm.shutdownCh)
 
+	if a := future.recovery; a != nil && !a.state.CompareAndSwap(recoveryWaiting, recoveryAccepted) {
+		return configurationAppend{}, errors.New("recovery request cancelled before admission")
+	}
 	cm.cmState.configurations.latest = nextCfg
 	cm.cmState.configurations.latestIndex = cm.cmState.lastLogIndex + 1
-
 	cm.dispatchLogsLocked([]*logFuture{entry})
 	cm.cmState.configurations.latestIndex = entry.log.Index
 	future.index = entry.log.Index
 
 	cm.leaderState.commitmentTracker.setConfiguration(voterIDs(nextCfg), cm.lookupTermLocked)
 
-	// Запустить репликацию новым серверам с момента append config entry
-	// (асимметричная форма): без этого AddVoter из
-	// кластера с одним голосующим — вечный deadlock (новый голосующий не
-	// получает AE до фиксации своей config entry, а его ack входит в
-	// кворум 2/2 этой записи). Останов репликации удаляемым серверам
-	// остаётся в post-commit горутине (startStopReplicationLocked) — удаляемый
-	// сервер сохраняет шанс получить запись о собственном удалении.
+	// Репликация новым голосующим начинается до фиксации состава: их
+	// подтверждения уже входят в новый кворум. Репликация удаляемым
+	// серверам прекращается после фиксации, чтобы доставить им изменение.
 	cm.ensureReplicationForLocked(nextCfg)
 
 	cm.leaderState.commitmentTracker.commit(cm.cmState.lastLogIndex, cm.lookupTermLocked)
@@ -256,28 +291,7 @@ func (cm *ConsensusModule) appendConfigurationEntry(future *configurationChangeF
 		}
 		cm.cmState.commitIndex = newCI
 	}
-	// Значение снимается в критической секции до Unlock (RISK-002):
-	// чтение cm.cmState.commitIndex вне cm.mu — data race.
-	commitIndex := cm.cmState.commitIndex
-	cm.mu.Unlock()
-
-	if commitIndex > savedCommitIndex {
-		cm.processLogs(commitIndex)
-	}
-	cm.leaderSendAEs()
-
-	cm.goSpawn(func() {
-		err := entry.Error()
-		if err == nil {
-			cm.mu.Lock()
-			cm.startStopReplicationLocked(nextCfg)
-			cm.cmState.configurations.committed = nextCfg
-			cm.cmState.configurations.committedIndex = entry.log.Index
-			cm.mu.Unlock()
-			cm.leaderSendAEs()
-		}
-		future.respond(err)
-	})
+	return configurationAppend{nextCfg, entry, savedCommitIndex, cm.cmState.commitIndex}, nil
 }
 
 // configurationChangeChIfStable возвращает канал confChangeCh только когда
@@ -301,6 +315,9 @@ func (cm *ConsensusModule) configurationChangeChIfStable() chan *configurationCh
 // enqueueConfigurationChange отправляет запрос на изменение конфигурации
 // в канал confChangeCh лидера. Возвращает ошибку, если сервер не лидер.
 func (cm *ConsensusModule) enqueueConfigurationChange(future *configurationChangeFuture) error {
+	if future.recovery != nil {
+		return cm.enqueueRecoveryConfiguration(future)
+	}
 	cm.mu.Lock()
 	if cm.cmState.state != Leader {
 		cm.mu.Unlock()

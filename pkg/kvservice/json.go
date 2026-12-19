@@ -7,10 +7,9 @@ import (
 	"net/http"
 )
 
-// readRequestJSON ожидает, что req содержит тело с типом содержимого
-// application/json и JSON-представление значения, соответствующего типу,
-// на который указывает target.
-// Заполняет target или возвращает ошибку.
+// readRequestJSON читает JSON-тело запроса: тип содержимого обязан быть
+// application/json, тело декодируется в target, неизвестные поля в теле
+// вызывают ошибку.
 func readRequestJSON(req *http.Request, target any) error {
 	contentType := req.Header.Get("Content-Type")
 	mediaType, _, err := mime.ParseMediaType(contentType)
@@ -26,8 +25,9 @@ func readRequestJSON(req *http.Request, target any) error {
 	return dec.Decode(target)
 }
 
-// renderJSON сериализует значение v в формат JSON и записывает его
-// в HTTP-ответ w.
+// renderJSON сериализует значение v в JSON и записывает его в HTTP-ответ
+// w с типом содержимого application/json; ошибка сериализации
+// возвращается ответом 500.
 func renderJSON(w http.ResponseWriter, v any) {
 	js, err := json.Marshal(v)
 	if err != nil {

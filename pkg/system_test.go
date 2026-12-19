@@ -183,15 +183,13 @@ func Test5ServerConcurrentClientsPutsAndGets(t *testing.T) {
 	runConcurrentPutsAndGets(t, h, 9)
 }
 
-// runConcurrentPutsAndGets выполняет две фазы параллельных запросов
-// (PUT, затем GET) по паттерну:
-// start → work → error propagation (errCh) → Wait → assertions.
+// runConcurrentPutsAndGets параллельно записывает значения через TryPut.
+// После завершения всех записей функция параллельно проверяет значения
+// через TryGet.
 //
-// Worker-горутины используют Try*-хелперы и НЕ обращаются к *testing.T;
-// ошибки собираются в буферизованный канал и репортятся тестовой
-// горутиной после wg.Wait(). Join зарегистрирован через defer внутри
-// хелпера — он отрабатывает и при раннем t.Fatal, причём ДО
-// defer h.Shutdown() вызывающего теста (join → Shutdown → leaktest).
+// Рабочие горутины передают ошибки через errCh. Тестовая горутина
+// проверяет их после завершения всех запросов. Отложенный вызов wg.Wait
+// гарантирует завершение горутин до остановки тестового стенда.
 func runConcurrentPutsAndGets(t *testing.T, h *Harness, n int) {
 	t.Helper()
 
@@ -431,11 +429,10 @@ func TestCrashThenRestartLeader(t *testing.T) {
 	}
 }
 
-// TestRestartServiceGetsNewPort — регрессионный тест
-// сервис слушает на ":0", поэтому после рестарта он получает
-// НОВЫЙ порт. Харнесс обязан обновить kvServiceAddrs; перезапущенный
-// сервис обязан отвечать по новому адресу, а клиенты, пересозданные
-// после рестарта, — успешно выполнять put/get.
+// TestRestartServiceGetsNewPort проверяет, что после перезапуска сервиса
+// тестовый стенд обновил его HTTP-адрес. При запуске на «:0» порт выбирает
+// операционная система. Тест требует, чтобы адрес отличался от прежнего,
+// сервис отвечал по нему, а новые клиенты могли читать и записывать данные.
 func TestRestartServiceGetsNewPort(t *testing.T) {
 	h := NewHarness(t, 3)
 	defer h.Shutdown()
@@ -472,9 +469,8 @@ func TestRestartServiceGetsNewPort(t *testing.T) {
 	h.WaitForKeyValue(h.NewClientWithRandomAddrsOrder(), "restartkey2", "restartvalue2")
 }
 
-// checkServiceReachable проверяет, что по адресу addr отвечает
-// HTTP-обработчик KVService (эндпоинт /verifyleader/ не требует тела
-// и отвечает как на лидере, так и на follower'е).
+// checkServiceReachable отправляет GET /verifyleader/ по адресу addr
+// и проверяет, что сервис вернул HTTP 200. Тело ответа не проверяется.
 func checkServiceReachable(t *testing.T, addr string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 1800*time.Millisecond)

@@ -6,15 +6,18 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// appendEntriesWireVersion — действующая версия сетевого представления
-// AppendEntries. Ненулевая и известная версия обязательна: 0 и будущие
-// значения отвергаются приёмом.
+// appendEntriesWireVersion задаёт единственную поддерживаемую версию
+// сетевого представления AppendEntries.
 const appendEntriesWireVersion uint8 = 1
 
-// appendEntriesWireEntry — запись журнала в сетевом представлении
-// AppendEntries. DataPresent различает nil и непустой пустой срез Data:
-// gob опускает нулевые по длине срезы, поэтому без явного признака
-// присутствия пустое значение восстанавливалось бы как nil.
+// appendEntriesWireEntry хранит индекс, терм, тип и данные записи журнала
+// для передачи в AppendEntries. Признак DataPresent позволяет отличить nil
+// от пустого среза после декодирования в формате gob.
+//
+// При нулевой длине Data значение DataPresent == false означает nil,
+// а DataPresent == true — пустой срез, отличный от nil. При ненулевой длине
+// Data получатель копирует байты, если DataPresent == true, и отклоняет
+// запрос, если DataPresent == false.
 type appendEntriesWireEntry struct {
 	Index       int
 	Term        int
@@ -23,10 +26,11 @@ type appendEntriesWireEntry struct {
 	Data        []byte
 }
 
-// appendEntriesBytesV1 — частное сетевое представление AppendEntries
-// поверх общего gob-конверта. Содержит все поля запроса и записи; поля
-// команды не разбираются и не кодируются повторно — передаются готовые
-// байты Data. Не является частью публичного API журнала или контракта.
+// appendEntriesBytesV1 — сетевое представление запроса AppendEntries версии 1.
+// EncodingVersion задаёт версию этого представления отдельно от версии
+// протокола в RPCHeader. Остальные поля запроса сохраняют свои значения.
+// В Entries передаются записи с исходными байтами Data без разбора
+// и повторного кодирования полей команды.
 type appendEntriesBytesV1 struct {
 	EncodingVersion uint8
 
@@ -40,10 +44,9 @@ type appendEntriesBytesV1 struct {
 	Entries []appendEntriesWireEntry
 }
 
-// appendEntriesToWire собирает сетевое представление из публичного
-// запроса. Читает поля и байты записей, не изменяя их: отправитель
-// сохраняет владение исходными структурами, gob копирует байты в свой
-// буфер при кодировании.
+// appendEntriesToWire создаёт новый срез записей для передачи по сети.
+// Каждая запись ссылается на исходный срез Data без копирования.
+// До окончания кодирования запроса в формате gob эти байты нельзя изменять.
 func appendEntriesToWire(args *contract.AppendEntriesArgs) appendEntriesBytesV1 {
 	entries := make([]appendEntriesWireEntry, len(args.Entries))
 	for i := range args.Entries {
@@ -68,12 +71,11 @@ func appendEntriesToWire(args *contract.AppendEntriesArgs) appendEntriesBytesV1 
 	}
 }
 
-// appendEntriesFromWire восстанавливает публичный запрос из сетевого
-// представления. Проверяет версию и согласованность признака
-// присутствия с длиной данных; полученные байты принадлежат получателю
-// и не ссылаются на буферы транспорта. Ошибка — ошибка сетевого
-// представления: вызывающий закрывает соединение, обычный ответ с
-// Success=false не отправляется.
+// appendEntriesFromWire восстанавливает запрос AppendEntries и копирует
+// непустые данные записей в отдельные срезы. Если версия представления
+// отличается от 1 или при DataPresent == false переданы непустые данные,
+// функция возвращает ошибку. В этом случае транспорт закрывает соединение
+// без отправки ответа AppendEntries.
 func appendEntriesFromWire(wire *appendEntriesBytesV1) (*contract.AppendEntriesArgs, error) {
 	if wire.EncodingVersion != appendEntriesWireVersion {
 		return nil, fmt.Errorf("raft: unsupported AppendEntries wire version %d", wire.EncodingVersion)

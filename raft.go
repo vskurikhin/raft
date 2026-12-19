@@ -23,8 +23,7 @@ const (
 	// Фактический тайм‑аут выбирается случайно из диапазона [значение; 2·значение).
 	// Значение должно превышать окно проверки кворума (2 × TCPRPCTimeout).
 	// При настройках по умолчанию ведомый начинает выборы не раньше чем через
-	// значение после потери контакта с лидером; это диапазон таймера, а не
-	// гарантия завершения выборов за один интервал.
+	// значение после потери контакта с лидером.
 	DefaultReelectionTimeout = 750 * time.Millisecond
 
 	// DefaultTickerTimeout — такт тикера выборов по умолчанию.
@@ -50,8 +49,7 @@ const (
 	// Соотношение с базой перевыборов: обнаружение потери кворума
 	// приходится на [CQ; CQ+HB) (проверка выполняется по тику пульса),
 	// а ведомый начинает выборы на [RE; 2·RE). На умолчаниях интервалы
-	// не пересекаются: CQ+HB = 433 мс < RE = 750 мс, поэтому лидер
-	// успевает шагнуть вниз до старта выборов ведомого.
+	// не пересекаются: CQ+HB = 433 мс < RE = 750 мс.
 	_defaultCheckQuorumTimeout = 2 * _defaultTCPRPCTimeout
 
 	// DefaultSnapshotInterval — интервал проверки необходимости снимка.
@@ -216,9 +214,9 @@ func ValidateTiming(tc TimerConfig) error {
 // Каждая запись фиксации уведомляет клиента о том, что консенсус по команде
 // был достигнут и эта команда может быть применена к машине состояний клиента.
 type CommitEntry struct {
-	// Data — готовые байты зафиксированной команды клиента. Байты
-	// неизменяемы: потребитель может удерживать их, а для изменения
-	// обязан создать собственную копию.
+	// Data — готовые байты зафиксированной команды клиента.
+	// Байты неизменяемы: потребитель может удерживать их,
+	// а для изменения обязан создать собственную копию.
 	Data []byte
 
 	// Index — это индекс журнала, по которому была зафиксирована команда клиента.
@@ -265,8 +263,9 @@ type commitTuple struct {
 type configurationChangeFuture struct {
 	deferError
 
-	req   configurationChangeRequest
-	index int
+	req      configurationChangeRequest
+	index    int
+	recovery *recoveryAdmission
 }
 
 var _ IndexFuture = (*configurationChangeFuture)(nil)
@@ -279,6 +278,7 @@ func (f *configurationChangeFuture) Index() int {
 // в публичную сигнатуру конструктора. Нулевое значение сохраняет прежнее
 // поведение: периодическая статистика выводится.
 type cmConfig struct {
+	requireAtomicStorage bool
 	// disableStatsOutput отключает публикацию периодического отчёта,
 	// не прекращая секундный сбор метрик.
 	disableStatsOutput bool
@@ -318,7 +318,7 @@ func (cm *ConsensusModule) initStatsConfig(disableStatsOutput bool) {
 // snapshotFrom выбирает необязательное хранилище снимков: единственный
 // вариадический элемент, если он не nil.
 func snapshotFrom(snapshots []SnapshotStore) SnapshotStore {
-	if len(snapshots) == 0 {
+	if len(snapshots) == 0 || IsNilInterface(snapshots[0]) {
 		return nil
 	}
 	return snapshots[0]
@@ -344,13 +344,15 @@ func (cm *ConsensusModule) initSnapshotConfig(snapshotStore SnapshotStore) {
 // NewConsensusModule создаёт новый экземпляр ConsensusModule.
 //
 // Предусловие: аргумент transport не должен быть nil.
-// При нарушении предусловия функция немедленно завершается с паникой (fail‑fast).
-// Это единственная валидация, выполняемая до запуска горутин.
+// При нарушении предусловия процесс завершается с сообщением об ошибке.
+// Режим и состояние хранилища проверяются до восстановления FSM и запуска горутин.
 // Проверка корректно обрабатывает все виды nil: как пустой интерфейс,
 // так и типизированный nil‑указатель.
 //
 // Существующие вызовы получают включённый вывод периодической статистики:
 // публичная сигнатура сохраняется, а выбор вывода приходит из Server.
+// Обязательный атомарный режим выбирается через Config сервера; здесь
+// прежний режим сохраняется для пустых и прежних хранилищ.
 func NewConsensusModule(
 	id int,
 	peerIds []int,
@@ -382,7 +384,7 @@ func newConsensusModule(
 	markConsensusModuleCreated()
 	cm := new(ConsensusModule)
 	cm.id = id
-	cm.peerIds = peerIds
+	cm.peerIds = append([]int(nil), peerIds...)
 	cm.transport = transport
 	cm.storage = storage
 	cm.fsm = fsm
@@ -393,6 +395,7 @@ func newConsensusModule(
 	// Ёмкость _batchApplyBuffer обеспечивает устойчивость к всплескам:
 	// при массовой фиксации processLogs отправляет записи батчем без блокировки.
 	cm.fsmMutateCh = make(chan []*commitTuple, _batchApplyBuffer)
+	cm.fsmRestoreCh = make(chan *fsmRestoreRequest)
 	cm.shutdownCh = make(chan struct{})
 	cm.applyCh = make(chan *logFuture)
 	// Канал для ReadIndex‑подтверждения лидерства.
@@ -431,9 +434,12 @@ func newConsensusModule(
 	// Инициализация полей для снимков.
 	cm.initSnapshotConfig(snapshotFrom(snapshots))
 
-	// Восстановление состояния из хранилища.
-	if cm.storage.HasData() {
-		restoreData(cm)
+	cm.setInitialConfiguration()
+	cm.cmState.initialConfiguration = copySnapshotConfiguration(cm.cmState.configurations.latest)
+
+	// Выбор режима и восстановление завершаются до запуска горутин.
+	if err := cm.initStorage(cfg.requireAtomicStorage); err != nil {
+		log.Fatalf("raft: storage initialization failed: %v", err)
 	}
 	// Установка начальной конфигурации, если она отсутствует
 	// (первый запуск либо хранилище не содержит конфигурации).
