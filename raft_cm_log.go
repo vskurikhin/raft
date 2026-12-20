@@ -26,6 +26,8 @@ func (cm *ConsensusModule) logPositionLocked(index int) int {
 // lookupTermLocked возвращает терм для записи с указанным index.
 // Использует бинарный поиск: после внедрения снимков позиция
 // записи в cm.cmState.log может не совпадать с её индексом.
+// Запись вне среза отвечает термом только если она граница снимка
+// (lastSnapshotIndex), иначе результат -1.
 // Требует удержания cm.mu.
 func (cm *ConsensusModule) lookupTermLocked(index int) int {
 	lo, hi := 0, len(cm.cmState.log)-1
@@ -49,8 +51,10 @@ func (cm *ConsensusModule) lookupTermLocked(index int) int {
 
 // rebuildLastLogLocked восстанавливает кэш lastLogIndex/lastLogTerm
 // из текущего содержимого cm.cmState.log.
-// Вызывается из restoreFromStorage() и других мест, где журнал
-// мог измениться без вызова setLastLogLocked.
+// Вызывается там, где журнал изменяется без setLastLogLocked:
+// в обработке AppendEntries (вставка записей), при установке снимка
+// (installSnapshotStateLocked) и при восстановлении из хранилища
+// (restoreFromStorage, initStorage).
 //
 // Инвариант: при пустом срезе журнала последняя
 // запись логического журнала — граница снимка, поэтому
@@ -70,11 +74,10 @@ func (cm *ConsensusModule) rebuildLastLogLocked() {
 }
 
 // rebuildTermIndexMapLocked перестраивает карту term→lastIndex из текущего cm.cmState.log.
-// Вызывается после любого изменения журнала, которое не является простым
-// append в конец: обрезка (AppendEntries conflict), сжатие
-// (compactLogsLocked), замена (installSnapshot), загрузка (restoreFromStorage).
-// Сложность O(n) по длине журнала. Вызывается редко — только при
-// несовпадении термов на ведомом или сжатии.
+// Вызывается там, где журнал переписывается, а не дописывается: в обработке
+// AppendEntries (при добавлении или замене записей), при установке снимка,
+// при восстановлении из хранилища и при сжатии (compactLogsLocked).
+// Сложность O(n) по длине журнала.
 // Требует удержания cm.mu.
 func (cm *ConsensusModule) rebuildTermIndexMapLocked() {
 	cm.cmState.termIndexMap = make(map[int]int)
@@ -84,8 +87,8 @@ func (cm *ConsensusModule) rebuildTermIndexMapLocked() {
 }
 
 // setLastLogLocked обновляет кэш lastLogIndex/lastLogTerm.
-// Вызывается после любого изменения журнала (добавление записей,
-// удаление при конфликте, восстановление из storage).
+// Единственная точка вызова — dispatchLogsLocked (добавление записей в
+// журнал лидера); прочие изменения журнала идут через rebuildLastLogLocked.
 // Требует удержания cm.mu.
 func (cm *ConsensusModule) setLastLogLocked(index, term int) {
 	cm.cmState.lastLogIndex = index
@@ -93,13 +96,13 @@ func (cm *ConsensusModule) setLastLogLocked(index, term int) {
 }
 
 // compactLogsLocked удаляет записи из cm.cmState.log с Index < compactIndex.
-// Оставляет как минимум trailingLogs записей.
+// Гарантия минимум trailingLogs записей обеспечивается вызывающим при
+// выборе compactIndex.
 // Требует удержания cm.mu.
 //
-// Инвариант сжатия (Compaction Safety): замена backing array
-// допустима ТОЛЬКО аллокацией нового среза (make+copy). In-place обрезка вида
-// log = log[pos:] с переиспользованием того же массива запрещена: сформированные
-// в sendBatch батчи FSM хранят собственные копии записей.
+// Срез заменяется аллокацией нового массива (make+copy); in-place обрезка
+// вида log = log[pos:] с переиспользованием прежнего массива не
+// применяется.
 func (cm *ConsensusModule) compactLogsLocked(compactIndex int) {
 	if compactIndex <= 0 {
 		return
@@ -123,15 +126,20 @@ func (cm *ConsensusModule) compactLogsLocked(compactIndex int) {
 }
 
 // dispatchLogs присваивает индексы и термы записям, добавляет их в журнал
-// лидера (cm.cmState.log), помещает future в очередь inflight и инициирует
-// репликацию через commitmentTracker.
+// лидера (cm.cmState.log), помещает future в очередь inflight, продвигает
+// индекс фиксации через commitmentTracker и применяет зафиксировавшиеся
+// записи.
 //
-// Вызывается только из runLeaderLoop после проверки, что сервер всё ещё
-// является лидером. После возврата runLeaderLoop вызывает leaderSendAEs
+// Защищающий лимит незафиксированного хвоста: лидер, потерявший кворум,
+// не наращивает журнал неограниченно — записи сверх _maxUncommittedEntries
+// не записываются и получают ErrTooManyUncommittedEntries.
+//
+// Вызывается только из обработчика команд клиента цикла лидера
+// (handleLeaderApplyBatch); после возврата обработчик вызывает leaderSendAEs
 // для немедленной репликации.
 //
-// Предполагается, что будущие ответы будут разрешены после фиксации
-// в processLogs, либо при потере лидерства в runLeaderLoop.
+// Остальные future получают ответ после фиксации (processLogs) либо при
+// потере лидерства на выходе из цикла лидера.
 func (cm *ConsensusModule) dispatchLogs(applyLogs []*logFuture) {
 	cm.mu.Lock()
 
@@ -184,7 +192,15 @@ func (cm *ConsensusModule) dispatchLogs(applyLogs []*logFuture) {
 	}
 }
 
-// dispatchLogsLocked — внутренняя версия dispatchLogs без захвата блокировки.
+// dispatchLogsLocked — ядро dispatchLogs без захвата блокировки: присваивает
+// индексы и термы, приписывает группу к журналу, обновляет кэш
+// lastLogIndex/lastLogTerm, помечает журнал незаписанным с первой новой
+// записи, сохраняет его и регистрирует future в inflight и собственный
+// matchIndex.
+//
+// Помимо dispatchLogs вызывается при добавлении конфигурационной записи
+// (prepareConfigurationAppend) и noop-записи при утверждении лидерства
+// (startLeaderLocked).
 // Требует удержания cm.mu.
 func (cm *ConsensusModule) dispatchLogsLocked(applyLogs []*logFuture) {
 	term := cm.cmState.currentTerm
@@ -215,7 +231,9 @@ func (cm *ConsensusModule) dispatchLogsLocked(applyLogs []*logFuture) {
 }
 
 // processConfigurationLogEntry обрабатывает LogConfiguration запись
-// на follower при репликации.
+// на ведомом при репликации: поднимает актуальную (latest) конфигурацию
+// в зафиксированную и устанавливает декодированную конфигурацию в latest
+// с индексом записи.
 func (cm *ConsensusModule) processConfigurationLogEntry(entry *LogEntry) {
 	cfg, err := DecodeConfiguration(entry.Data)
 	if err != nil {
@@ -256,8 +274,8 @@ func (cm *ConsensusModule) rebuildConfigurations() {
 	}
 }
 
-// setInitialConfiguration создаёт начальную конфигурацию на основе peerIds.
-// Все серверы из peerIds становятся голосующими.
+// setInitialConfiguration создаёт начальную конфигурацию из собственного
+// ID узла и peerIds. Все серверы становятся голосующими.
 func (cm *ConsensusModule) setInitialConfiguration() {
 	servers := make([]ConfigServer, 0, len(cm.peerIds)+1)
 	servers = append(servers, ConfigServer{

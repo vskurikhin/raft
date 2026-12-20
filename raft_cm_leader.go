@@ -13,7 +13,9 @@ import (
 // повторяет сигнал репликации с этим интервалом.
 const _leadershipTransferPollInterval = 10 * time.Millisecond
 
-// AddNonvoter добавляет новый не голосующий сервер или обновляет адрес существующего.
+// AddNonvoter добавляет новый неголосующий сервер или обновляет адрес
+// существующего, а для существующего голосующего понижает его до
+// неголосующего.
 func (cm *ConsensusModule) AddNonvoter(id ServerID, addr ServerAddress) IndexFuture {
 	future := &configurationChangeFuture{
 		req: configurationChangeRequest{
@@ -30,7 +32,9 @@ func (cm *ConsensusModule) AddNonvoter(id ServerID, addr ServerAddress) IndexFut
 	return future
 }
 
-// AddVoter добавляет новый голосующий сервер или обновляет адрес существующего.
+// AddVoter добавляет новый голосующий сервер или обновляет адрес
+// существующего, а для существующего неголосующего повышает его до
+// голосующего.
 func (cm *ConsensusModule) AddVoter(id ServerID, addr ServerAddress) IndexFuture {
 	future := &configurationChangeFuture{
 		req: configurationChangeRequest{
@@ -111,18 +115,16 @@ func (cm *ConsensusModule) DemoteVoter(id ServerID) IndexFuture {
 	return future
 }
 
-// LeadershipTransfer инициирует корректную (graceful) передачу лидерства
-// указанному узлу.
+// LeadershipTransfer инициирует передачу лидерства указанному узлу и
+// возвращает future для отслеживания результата.
 //
-// Алгоритм:
-//  1. Проверка: цель != cm.id (нельзя передать лидерство себе).
-//  2. Проверка: цель — голосующий в текущей конфигурации.
-//  3. Проверка: передача ещё не идёт (leadershipTransferInProgress == 0).
-//  4. Создание leadershipTransferFuture, отправка в leadershipTransferCh.
-//  5. Возврат future клиенту.
+// Проверки по порядку: узел — лидер (иначе ErrNotLeader); цель —
+// голосующий текущей конфигурации и не сам узел (иначе
+// ErrLeadershipLost); передача ещё не идёт (иначе
+// ErrLeadershipTransferInProgress).
 //
-// Возвращает ErrNotLeader, если узел не является лидером.
-// Возвращает ErrLeadershipTransferInProgress, если передача уже идёт.
+// После проверок future ставится в канал цикла лидера, который выполняет
+// передачу; при остановке модуля вызов возвращает ошибку.
 func (cm *ConsensusModule) LeadershipTransfer(targetID ServerID) LeadershipTransferFuture {
 	future := &leadershipTransferFuture{targetID: targetID}
 	future.init(cm.shutdownCh)
@@ -313,7 +315,9 @@ func (cm *ConsensusModule) configurationChangeChIfStable() chan *configurationCh
 }
 
 // enqueueConfigurationChange отправляет запрос на изменение конфигурации
-// в канал confChangeCh лидера. Возвращает ошибку, если сервер не лидер.
+// в канал confChangeCh лидера; запрос восстановления передаётся
+// отдельному обработчику. Возвращает ошибку, если сервер не лидер, идёт
+// передача лидерства или модуль останавливается.
 func (cm *ConsensusModule) enqueueConfigurationChange(future *configurationChangeFuture) error {
 	if future.recovery != nil {
 		return cm.enqueueRecoveryConfiguration(future)
@@ -444,15 +448,22 @@ func (cm *ConsensusModule) handleLeadershipTransfer(future *leadershipTransferFu
 // в состояние Leader и завершается при потере лидерства или остановке CM.
 //
 // Обрабатывает все события лидера в одном select:
-//   - applyCh: новые команды от клиентов (групповой commit, §5.1)
-//   - commitCh: уведомление от commitmentTracker об изменении commitIndex
-//   - stepDown: обнаружение более высокого term из RPC-ответа
-//   - confChangeCh: изменения конфигурации кластера (placeholder)
-//   - heartbeatTicker: регулярная отправка Heartbeat/AppendEntries
-//   - shutdownCh: остановка модуля
+//   - applyCh: команды клиентов (групповой commit, Raft §5.1);
+//   - commitCh: уведомление commitmentTracker об изменении индекса
+//     фиксации;
+//   - applyTicker: страховочное применение зафиксированных записей;
+//   - stepDown: больший терм из RPC-ответа или потеря контакта с кворумом;
+//   - heartbeatTicker: проверка кворума и рассылка AppendEntries;
+//   - confChangeCh: изменения конфигурации кластера, когда конфигурация
+//     стабильна;
+//   - verifyCh: запросы подтверждения лидерства;
+//   - leadershipTransferCh: передача лидерства;
+//   - shutdownCh: остановка модуля.
 //
-// После выхода из цикла все ожидающие future из списка inflight
-// получают ошибку ErrLeadershipLost, после чего список очищается.
+// При выходе из цикла уборка (leaderLoopExitCleanupLocked) отвечает
+// ошибкой потери лидерства future передачи лидерства, ожидающим запросам
+// подтверждения и всем ожидающим записям журнала и сбрасывает флаги
+// активных горутин репликации.
 func (cm *ConsensusModule) runLeaderLoop() {
 	startNow := time.Now()
 	cm.mu.Lock()
@@ -682,11 +693,13 @@ func (cm *ConsensusModule) handleLeaderCommitAdvance(newCommitIndex int) (keepRu
 	return true
 }
 
-// handleVerifyRequest обрабатывает запрос подтверждения лидерства: считает
-// порог кворума по набору голосующих актуальной конфигурации на момент
-// обработки, открывает новый раунд подтверждения, засчитывает собственный
-// голос лидера и, если его одного недостаточно, ставит запрос в очередь
-// ожидающих и будит рассылку соседям.
+// handleVerifyRequest обрабатывает запрос подтверждения лидерства: если
+// узел не лидер или не голосующий собственной актуальной конфигурации —
+// отвечает ErrNotLeader; иначе считает порог кворума по набору голосующих
+// актуальной конфигурации на момент обработки, открывает новый раунд
+// подтверждения, засчитывает собственный голос лидера и, если его одного
+// недостаточно, ставит запрос в очередь ожидающих и, если запрос первый в
+// очереди, будит рассылку соседям.
 //
 // Каждый выход из метода продолжает цикл лидера. Самостоятельно управляет
 // cm.mu.
@@ -871,13 +884,14 @@ func (cm *ConsensusModule) startLeaderLocked() {
 
 // ensureReplicationForLocked добавляет репликационные структуры (nextIndex,
 // matchIndex, inflightAE) для серверов cfg, которых ещё нет в leaderState.
-// Add-only процедура: НИЧЕГО не удаляет — остановка репликации отсутствующим
-// серверам остаётся в post-commit горутине (startStopReplicationLocked),
-// чтобы удаляемый сервер сохранял шанс получить запись о собственном удалении.
+// Процедура только добавляет и ничего не удаляет: остановка репликации
+// серверам, покинувшим состав, выполняется startStopReplicationLocked после
+// фиксации записи конфигурации, чтобы удаляемый сервер сохранял шанс
+// получить запись о собственном удалении.
 //
-// inflightAE.Store(false) выполняется ТОЛЬКО для вновь созданных флагов
-// сброс флага существующей горутины репликации привёл бы к двум параллельным
-// RPC к одному peer.
+// inflightAE.Store(false) выполняется только для вновь созданных флагов:
+// сброс флага живой горутины репликации привёл бы к двум параллельным
+// RPC одному соседу.
 //
 // Требует удержания cm.mu; сама блокировку не берёт.
 func (cm *ConsensusModule) ensureReplicationForLocked(cfg Configuration) {
@@ -925,9 +939,8 @@ func (cm *ConsensusModule) startStopReplicationLocked(cfg Configuration) {
 	cm.ensureReplicationForLocked(cfg)
 }
 
-// cloneLogData возвращает собственную копию байтов команды с сохранением
-// различия nil и непустого среза: nil остаётся nil, пустой срез остаётся
-// непустым (не-nil) пустым срезом.
+// cloneLogData возвращает собственную копию байтов команды. nil остаётся
+// nil, а non-nil срез, даже пустой, возвращается non-nil.
 func cloneLogData(data []byte) []byte {
 	if data == nil {
 		return nil
