@@ -9,11 +9,10 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// dropWriteStorage — файловое хранилище с управляемым пропуском записи:
-// выбранный скалярный ключ не сохраняется, а операции журнала не выполняют
-// ввода-вывода. Приспособление моделирует сбой процесса между двумя вызовами
-// Set при сохранении метаданных снимка, не завершая процесс: так проверяется
-// наблюдаемый результат окна, а не только его отсутствие.
+// dropWriteStorage имитирует сбой при сохранении метаданных снимка.
+// Set пропускает указанный ключ. При включённом dropJournal хранилище
+// также пропускает запись и перезапись журнала. Чтение всегда передаётся
+// исходному хранилищу.
 type dropWriteStorage struct {
 	inner         LogStorage
 	dropScalarKey string
@@ -47,10 +46,9 @@ func (s *dropWriteStorage) RewriteLog(entries []LogEntry) LogWriteResult {
 
 func (s *dropWriteStorage) LoadLog() ([]LogEntry, error) { return s.inner.LoadLog() }
 
-// TestAppendEntriesDurableAfterRestart проверяет, что запись, на которую
-// ведомый ответил Success, переживает полный рестарт узла: новый экземпляр
-// ConsensusModule читает принятый журнал и терм с диска. Локально сохранённая
-// запись при этом не выдаётся за зафиксированную протоколом.
+// TestAppendEntriesDurableAfterRestart проверяет, что после успешного
+// ответа ведомого на AppendEntries новый экземпляр узла читает с диска
+// терм и принятую запись. К моменту перезапуска запись ещё не зафиксирована.
 func TestAppendEntriesDurableAfterRestart(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -93,11 +91,10 @@ func TestAppendEntriesDurableAfterRestart(t *testing.T) {
 	}
 }
 
-// TestRestartSnapshotKeyGapFullLog фиксирует ожидаемый результат разрыва
-// между двумя вызовами Set снимок-ключей при полном журнале: после записи
-// lastSnapshotIndex и до записи lastSnapshotTerm загрузчик читает пару
-// (lastSnapshotIndex=N, lastSnapshotTerm=-1) и полный журнал. Запуск без
-// обязательного хранилища снимков теперь отвергается до горутин.
+// TestRestartSnapshotKeyGapFullLog проверяет восстановление после сбоя
+// между записью индекса снимка и записью его терма. Узел читает сохранённый
+// индекс и полный журнал, а терм снимка остаётся равным −1.
+// Без хранилища снимков инициализация завершается ошибкой.
 func TestRestartSnapshotKeyGapFullLog(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -171,10 +168,10 @@ func TestRestartSnapshotKeyGapFullLog(t *testing.T) {
 	}
 }
 
-// TestRestartNewSnapshotKeysFullLogKept проверяет безопасное окно порядка
-// публикации: скаляры снимка записаны, а журнал ещё не переписан и остаётся
-// полным. Загрузчик сохраняет новые метаданные и все записи журнала;
-// запуск без обязательного хранилища снимков отвергается до горутин.
+// TestRestartNewSnapshotKeysFullLogKept проверяет восстановление после
+// сохранения индекса и терма снимка до перезаписи журнала. Узел читает
+// оба новых значения и полный журнал. Без хранилища снимков инициализация
+// завершается ошибкой.
 func TestRestartNewSnapshotKeysFullLogKept(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -228,10 +225,8 @@ func TestRestartNewSnapshotKeysFullLogKept(t *testing.T) {
 	}
 }
 
-// TestRepeatedCMRestartNoLeaks проверяет многократное создание, остановку и
-// повторное открытие узла на одном каталоге: операции журнала не оставляют
-// горутин, а хранилище не удерживает дескриптор между вызовами. Проверка
-// утечки выполняется приспособлением leaktest после последней остановки.
+// TestRepeatedCMRestartNoLeaks проверяет отсутствие утечек горутин
+// после пяти запусков и остановок узла с одним каталогом хранилища.
 func TestRepeatedCMRestartNoLeaks(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 

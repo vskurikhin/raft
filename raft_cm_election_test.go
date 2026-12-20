@@ -18,43 +18,25 @@ import (
 // пакета _forcedReelectionHook; тесты выставляют её с помощью setForcedReelectionHook.
 
 const (
-	// hookSamples — размер выборки значений electionTimeout() в каждой
-	// ветви. M = 1000 достаточно для разделения двух распределений
-	// с запасом в несколько десятков сигм (обоснование порогов ниже).
+	// hookSamples — число измерений времени ожидания выборов в каждом режиме.
 	hookSamples = 1000
 
-	// wantHookedShare — нижняя граница доли значений, равных ровно
-	// DefaultReelectionTimeout, при ВКЛЮЧЁННОМ хуке. Матожидание доли — 1/3
-	// (rand.Intn(3) == 0); при M = 1000 σ = sqrt(p(1-p)/M) ≈ 0.0149,
-	// поэтому порог 0.20 отстоит от матожидания примерно на 9σ.
+	// wantHookedShare — минимальная допустимая доля базовых значений
+	// в режиме принудительных перевыборов. При стандартных настройках
+	// вероятность получить ровно 750 мс равна 1/3 + (2/3) × (1/750) ≈ 33,42 %.
+	// Порог 20 % учитывает случайные колебания доли в выборке.
 	wantHookedShare = 0.20
 
-	// maxUnhookedShare — верхняя граница той же доли при ВЫКЛЮЧЕННОМ
-	// хуке. Там значение DefaultReelectionTimeout выпадает только при
-	// rand.Intn(DefaultReelectionTimeout) == 0, то есть с вероятностью
-	// 1/DefaultReelectionTimeout (≈ 0.13 % при умолчании 750 мс).
-	// При M = 1000 порог 0.05 отстоит от матожидания на десятки сигм
-	// (σ = sqrt(p(1-p)/M)), поэтому ложное срабатывание практически
-	// исключено.
+	// maxUnhookedShare — максимальная допустимая доля базовых значений
+	// при обычном выборе времени ожидания. При базе 750 мс вероятность
+	// нулевой добавки равна 1/750 ≈ 0,13 %, что существенно ниже порога 5 %.
 	maxUnhookedShare = 0.05
 )
 
-// TestElectionTimeout_ForcedReelectionHook изолированно проверяет логику стресс‑хука
-// RAFT_FORCE_MORE_REELECTION на уровне функции electionTimeout().
-//
-// Разделение ответственности тестов:
-//   - Этот тест подтверждает, что хук корректно влияет на распределение таймаутов.
-//   - Реальные последствия (смены лидера, сходимость кластера) проверяются отдельно
-//     в TestClusterConvergence_ForcedReelections.
-//
-// Такой подход позволяет сделать тест быстрым и детерминированным: не требуется
-// поднимать кластер или использовать временные задержки. Для проверки достаточно
-// минимального экземпляра ConsensusModule.
-//
-// Мутационное свойство: отключение хука резко снижает долю срабатываний его ветки
-// примерно до 1/DefaultReelectionTimeout.
-// Это простой и надёжный способ убедиться, что изменение кода действительно затронуло
-// нужную логику.
+// TestElectionTimeout_ForcedReelectionHook проверяет диапазон времени
+// ожидания выборов и сравнивает долю базовых значений с порогами
+// для обычного режима и режима принудительных перевыборов.
+// В обоих случаях используется случайная выборка без запуска кластера.
 func TestElectionTimeout_ForcedReelectionHook(t *testing.T) {
 	// Переменная пакета _forcedReelectionHook — общее состояние, поэтому
 	// тест остаётся serial (t.Parallel не используется).
@@ -86,11 +68,9 @@ func TestElectionTimeout_ForcedReelectionHook(t *testing.T) {
 	})
 }
 
-// setForcedReelectionHook включает или выключает хук форсирования выборов
-// записью в переменную пакета _forcedReelectionHook и восстанавливает
-// прежнее значение через t.Cleanup. Применим только к тестам, не
-// конструирующим CM: запись в NewConsensusModule безусловна и перекрывает
-// выставленное значение.
+// setForcedReelectionHook задаёт режим принудительных перевыборов
+// до завершения теста. Прежнее значение восстанавливается через t.Cleanup.
+// Создание модуля заново считывает настройку из переменной окружения.
 func setForcedReelectionHook(t *testing.T, enabled bool) {
 	t.Helper()
 	prev := _forcedReelectionHook.Load()
@@ -100,9 +80,8 @@ func setForcedReelectionHook(t *testing.T, enabled bool) {
 	})
 }
 
-// hookedShare снимает выборку hookSamples значений electionTimeout(),
-// проверяет диапазон каждого значения и возвращает долю значений,
-// равных ровно hooked.
+// hookedShare проверяет диапазон каждого из hookSamples значений
+// electionTimeout и возвращает долю значений, равных hooked.
 func hookedShare(t *testing.T, hooked time.Duration) float64 {
 	t.Helper()
 
@@ -126,11 +105,9 @@ func hookedShare(t *testing.T, hooked time.Duration) float64 {
 	return float64(exact) / float64(hookSamples)
 }
 
-// recordingVoteTransport — локальная заглушка транспорта (приём
-// blockingPreVoteTransport, prevote_test.go:347-359): встраивает интерфейс
-// Transport и переопределяет только RequestVote. Запоминает адресата и полную
-// копию RequestVoteArgs, возвращает ответ, не совпадающий по терму и не
-// дающий голоса. Остальные методы интерфейса остаются недостижимыми.
+// recordingVoteTransport сохраняет адресата и параметры последнего
+// запроса RequestVote и подсчитывает вызовы. Остальные методы транспорта
+// в тесте не используются.
 type recordingVoteTransport struct {
 	Transport
 	peerID ServerID
@@ -138,8 +115,7 @@ type recordingVoteTransport struct {
 	calls  int
 }
 
-// RequestVote фиксирует исходящие аргументы для последующей проверки
-// плетения параметров requestVoteFromPeer.
+// RequestVote запоминает запрос и возвращает отказ с нулевым термом.
 func (t *recordingVoteTransport) RequestVote(peerID ServerID, args RequestVoteArgs) (RequestVoteReply, error) {
 	t.peerID = peerID
 	t.args = args
@@ -147,13 +123,9 @@ func (t *recordingVoteTransport) RequestVote(peerID ServerID, args RequestVoteAr
 	return RequestVoteReply{Term: 0, VoteGranted: false}, nil
 }
 
-// newRequestVoteFromPeerTestCM собирает узел для прямого вызова
-// requestVoteFromPeer: кандидат с двумя голосующими (0, 1), явно заданными
-// кэшированными полями журнала. Приём сборки — newPreVoteTestCM
-// (prevote_test.go:301-325), но роль — Candidate, votedFor — 0, а
-// lastLogIndex/lastLogTerm — явными нетривиальными значениями, попарно
-// различными и отличными от peerID, voterCount и savedCurrentTerm, иначе
-// перестановка параметров осталась бы незамеченной.
+// newRequestVoteFromPeerTestCM создаёт кандидата с одним голосующим
+// соседом. Тест задаёт разные значения терма выборов, индекса и терма
+// последней записи, чтобы обнаружить перестановку аргументов.
 func newRequestVoteFromPeerTestCM(transport Transport, term, lastLogIndex, lastLogTerm int) *ConsensusModule {
 	cm := &ConsensusModule{
 		id:         0,
@@ -180,15 +152,9 @@ func newRequestVoteFromPeerTestCM(transport Transport, term, lastLogIndex, lastL
 	return cm
 }
 
-// TestRequestVoteFromPeer_OutgoingArgs — белоящичный тест T-1 исходящих
-// аргументов RequestVote, формируемых requestVoteFromPeer. Защитная проверка изменения 2
-// AC-7 (плетение параметров пятиместной сигнатуры).
-//
-// Без кластера, без сети, без таймеров и без сна: requestVoteFromPeer
-// вызывается синхронно из горутины теста. Ответ заглушки (Term: 0,
-// VoteGranted: false) не совпадает по терму и не даёт голоса, поэтому разбор
-// ответа не меняет состояние, не вызывает becomeFollowerLocked/startLeaderLocked
-// и не порождает горутин.
+// TestRequestVoteFromPeer_OutgoingArgs проверяет адресата и поля
+// единственного запроса RequestVote при обычных выборах и при передаче
+// лидерства. Ответ с нулевым термом оставляет узел кандидатом.
 func TestRequestVoteFromPeer_OutgoingArgs(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 

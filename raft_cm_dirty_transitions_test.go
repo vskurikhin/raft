@@ -16,9 +16,8 @@ import (
 // -- восстановлении. Каждый тест сравнивает дельту накопительных агрегатов
 // -- до и после перехода и проверяет, что незавершённых периодов не осталось. --
 
-// newDirtyFollowerCM собирает ведомого с постоянным хранилищем и журналом
-// из entries записей терма 1 (индексы 1..entries). Исходное сохранение
-// фиксирует установившуюся точку наблюдений: дельты считаются от неё.
+// newDirtyFollowerCM создаёт ведомого с файловым хранилищем и записями
+// терма 1 с индексами от 1 до entries. Журнал уже сохранён на диске.
 func newDirtyFollowerCM(t *testing.T, entries int) (*ConsensusModule, *store.FileStorage) {
 	t.Helper()
 	cm, storage := newAEDurabilityCM(t.TempDir())
@@ -39,8 +38,8 @@ func newDirtyFollowerCM(t *testing.T, entries int) (*ConsensusModule, *store.Fil
 	return cm, storage
 }
 
-// assertNoActiveDirty проверяет, что к моменту вызова незавершённого
-// грязного периода нет: обычная отметка обязана закрыться до конца операции.
+// assertNoActiveDirty проверяет, что в снимке статистики нет открытого
+// периода незаписанных изменений журнала.
 func assertNoActiveDirty(t *testing.T, snap dirtySnapshot) {
 	t.Helper()
 	if snap.active.present {
@@ -49,9 +48,9 @@ func assertNoActiveDirty(t *testing.T, snap dirtySnapshot) {
 	}
 }
 
-// TestDirtyTransitions_LeaderAppendPacket проверяет пакет лидера: число
-// добавлений равно длине фактически добавленного среза, период отмечается
-// один раз и закрывается немедленным полным сохранением.
+// TestDirtyTransitions_LeaderAppendPacket проверяет, что добавление
+// трёх записей за один вызов dispatchLogsLocked даёт одну отметку
+// и один завершённый период с тремя добавлениями.
 func TestDirtyTransitions_LeaderAppendPacket(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -89,10 +88,9 @@ func TestDirtyTransitions_LeaderAppendPacket(t *testing.T) {
 	assertNoActiveDirty(t, after)
 }
 
-// TestDirtyTransitions_FollowerAppendCountsAddedSlice проверяет приём
-// записей ведомым: добавления считаются по фактически приписанному остатку,
-// совпавший префикс не считается, а заменённые записи считаются даже при
-// уменьшении последнего индекса журнала.
+// TestDirtyTransitions_FollowerAppendCountsAddedSlice проверяет, что при
+// замене конца журнала ведомый учитывает все записанные заново элементы,
+// даже если длина журнала не изменилась или уменьшилась.
 func TestDirtyTransitions_FollowerAppendCountsAddedSlice(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -146,9 +144,9 @@ func TestDirtyTransitions_FollowerAppendCountsAddedSlice(t *testing.T) {
 	}
 }
 
-// TestDirtyTransitions_RepeatAppendEntriesZeroAdditions проверяет совпадающий
-// повтор AppendEntries: префикс уже durable, фактического добавления нет,
-// новой отметки не появляется и накопительные агрегаты не меняются.
+// TestDirtyTransitions_RepeatAppendEntriesZeroAdditions проверяет,
+// что повторный запрос AppendEntries с теми же записями завершается
+// успешно и не меняет статистику незаписанных изменений журнала.
 func TestDirtyTransitions_RepeatAppendEntriesZeroAdditions(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -178,10 +176,9 @@ func TestDirtyTransitions_RepeatAppendEntriesZeroAdditions(t *testing.T) {
 	assertNoActiveDirty(t, afterRepeat)
 }
 
-// TestDirtyTransitions_AECommitClosesBeforeUnlock проверяет ветку продвижения
-// индекса фиксации: период закрывается внутри appendMatchingEntriesLocked,
-// то есть до разблокирования cm.mu для processLogs, а применение записей
-// к машине состояний в закрытие не входит.
+// TestDirtyTransitions_AECommitClosesBeforeUnlock проверяет, что при
+// продвижении индекса фиксации период уже закрыт к моменту возврата
+// из appendMatchingEntriesLocked под блокировкой cm.mu.
 func TestDirtyTransitions_AECommitClosesBeforeUnlock(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -210,10 +207,10 @@ func TestDirtyTransitions_AECommitClosesBeforeUnlock(t *testing.T) {
 	}
 }
 
-// TestDirtyTransitions_AppendEntriesCommitAdvanceSinglePeriod проверяет
-// обработчик AppendEntries целиком с продвижением фиксации: несмотря на
-// несколько сохранений внутри обработчика (продвижение фиксации и финальное),
-// период учитывается ровно один раз.
+// TestDirtyTransitions_AppendEntriesCommitAdvanceSinglePeriod проверяет,
+// что при добавлении записи и продвижении индекса фиксации один вызов
+// AppendEntries увеличивает logWrites на единицу. В статистике ведомого
+// появляется один завершённый период с одной отметкой и одним добавлением.
 func TestDirtyTransitions_AppendEntriesCommitAdvanceSinglePeriod(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -254,9 +251,8 @@ func TestDirtyTransitions_AppendEntriesCommitAdvanceSinglePeriod(t *testing.T) {
 	assertNoActiveDirty(t, after)
 }
 
-// TestDirtyTransitions_CompactZeroAdditions проверяет уплотнение: журнал
-// переписывается, но добавлений нет; период отмечается с нулём и закрывается
-// полным сохранением.
+// TestDirtyTransitions_CompactZeroAdditions проверяет, что сжатие журнала
+// открывает период без добавления записей, а сохранение завершает его.
 func TestDirtyTransitions_CompactZeroAdditions(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -291,9 +287,9 @@ func TestDirtyTransitions_CompactZeroAdditions(t *testing.T) {
 	}
 }
 
-// TestDirtyTransitions_InstallSnapshotZeroAdditions проверяет установку
-// снимка на реальном пути обработчика: журнал переписывается, добавлений нет,
-// период учитывается ровно один раз.
+// TestDirtyTransitions_InstallSnapshotZeroAdditions проверяет, что
+// успешная установка снимка даёт один завершённый период без добавления
+// записей в журнал.
 func TestDirtyTransitions_InstallSnapshotZeroAdditions(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -318,9 +314,9 @@ func TestDirtyTransitions_InstallSnapshotZeroAdditions(t *testing.T) {
 	assertNoActiveDirty(t, after)
 }
 
-// TestDirtyTransitions_InitialEmptyLog проверяет первый запуск без данных:
-// служебный начальный период пустого журнала закрывается первым полным
-// сохранением выборов с нулём добавлений и не остаётся открытым.
+// TestDirtyTransitions_InitialEmptyLog проверяет, что при первом запуске
+// узла с пустым журналом начальный период завершается с одной отметкой
+// и без добавления записей.
 func TestDirtyTransitions_InitialEmptyLog(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -354,10 +350,10 @@ func TestDirtyTransitions_InitialEmptyLog(t *testing.T) {
 	}
 }
 
-// TestDirtyTransitions_RestoreCancelsInitial проверяет восстановление готового
-// хранилища: служебный начальный период отменяется, а не завершается мнимым
-// сохранением; самолечение метаданных снимка (скалярное сохранение) не попадает
-// ни в группы, ни в счётчик необъяснённых наблюдений.
+// TestDirtyTransitions_RestoreCancelsInitial проверяет, что восстановление
+// сохранённого состояния отменяет начальный период. После уточнения индекса
+// по снимку число завершённых начальных периодов и счётчик сохранений
+// без отметки остаются равными нулю.
 func TestDirtyTransitions_RestoreCancelsInitial(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 

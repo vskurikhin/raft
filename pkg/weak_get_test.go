@@ -16,9 +16,9 @@ import (
 	"github.com/vskurikhin/raft/pkg/api"
 )
 
-// getJSON выполняет GET-запрос напрямую сервису и разбирает JSON-ответ.
-// Прямой HTTP — по тем же причинам, что postJSON: предмет проверки —
-// ответ конкретного узла, который клиент библиотеки скрывает ротацией.
+// getJSON отправляет GET-запрос выбранному узлу, проверяет код 200
+// и разбирает ответ в формате JSON. Прямой запрос исключает повторные
+// попытки клиента на других узлах.
 func getJSON(t *testing.T, addr, path string, resp any) {
 	t.Helper()
 
@@ -36,8 +36,8 @@ func getJSON(t *testing.T, addr, path string, resp any) {
 	}
 }
 
-// TestWeakGetToFollowerReportsNotLeader — слабое чтение на узле, не
-// являющемся лидером, отвергается с прежним статусом StatusNotLeader.
+// TestWeakGetToFollowerReportsNotLeader проверяет, что ведомый одинаково
+// отвечает на запросы /weak-get/ и /get/ и возвращает StatusNotLeader.
 func TestWeakGetToFollowerReportsNotLeader(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -65,9 +65,10 @@ func TestWeakGetToFollowerReportsNotLeader(t *testing.T) {
 	}
 }
 
-// TestWeakGetOnLeaderValueAndMissingKey — слабое чтение на лидере:
-// существующий ключ возвращает значение, отсутствующий ключ — StatusOK
-// с KeyFound=false и пустым значением.
+// TestWeakGetOnLeaderValueAndMissingKey проверяет слабое чтение у лидера.
+// Для существующего ключа лидер возвращает его значение. Для отсутствующего
+// ключа ответы /weak-get/ и /get/ совпадают и содержат StatusOK,
+// KeyFound=false и пустое значение.
 func TestWeakGetOnLeaderValueAndMissingKey(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -102,9 +103,8 @@ func TestWeakGetOnLeaderValueAndMissingKey(t *testing.T) {
 	}
 }
 
-// TestBasicPutWeakGetSingleClient — паритет TestBasicPutGetSingleClient:
-// put → слабое чтение одним клиентом; /get с Э4 консенсусный — оба
-// дают то же значение.
+// TestBasicPutWeakGetSingleClient проверяет, что после записи один клиент
+// получает то же значение через WeakGet и ConsensusGet.
 func TestBasicPutWeakGetSingleClient(t *testing.T) {
 	h := NewHarness(t, 3)
 	defer h.Shutdown()
@@ -117,9 +117,8 @@ func TestBasicPutWeakGetSingleClient(t *testing.T) {
 	h.CheckGet(c1, "llave", "cosa")
 }
 
-// TestBasicPutWeakGetDifferentClients — паритет
-// TestBasicPutGetDifferentClients: put клиентом c1, слабое чтение
-// другим клиентом c2.
+// TestBasicPutWeakGetDifferentClients проверяет, что один клиент
+// читает через WeakGet значение, записанное другим клиентом.
 func TestBasicPutWeakGetDifferentClients(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -134,8 +133,8 @@ func TestBasicPutWeakGetDifferentClients(t *testing.T) {
 	h.CheckWeakGet(c2, "k", "v")
 }
 
-// TestWeakGetMissingKeyStatusOK — слабое чтение отсутствующего ключа:
-// без ошибки, found=false (/get с Э4 консенсусный).
+// TestWeakGetMissingKeyStatusOK проверяет, что при отсутствии ключа
+// WeakGet возвращает found=false без ошибки.
 func TestWeakGetMissingKeyStatusOK(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -147,11 +146,10 @@ func TestWeakGetMissingKeyStatusOK(t *testing.T) {
 	h.CheckWeakGetNotFound(c1, "missing")
 }
 
-// TestDisconnectLeaderWeakGetTimesOut — паритет фрагмента
-// TestDisconnectLeaderAfterPuts: таймаут слабого чтения на изолированном
-// лидере. put-клиент и таймаут-клиент — РАЗНЫЕ: PUT выполняется до
-// изоляции обычным многоадресным клиентом, таймаут проверяется клиентом,
-// привязанным только к изолированному лидеру.
+// TestDisconnectLeaderWeakGetTimesOut проверяет, что после выборов
+// нового лидера слабое чтение у изолированного узла завершается
+// с ошибкой context.DeadlineExceeded. Для чтения клиент использует
+// только адрес изолированного узла.
 func TestDisconnectLeaderWeakGetTimesOut(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -182,12 +180,10 @@ func TestDisconnectLeaderWeakGetTimesOut(t *testing.T) {
 	h.WaitForSingleLeader(3 * time.Second)
 }
 
-// TestWeakGetPostMethodNotAllowed — после перевода /weak-get/ на GET
-// POST отвергается стандартным ответом маршрутизатора: 405 с
-// заголовком Allow (содержит GET) — при wildcard-паттерне ЛЮБОЙ
-// POST (с остатком и без) даёт 405 (проверено прогонами). Кейс
-// HEAD: неявное обслуживание GET-паттерном (Q6) — StatusOK,
-// тело подавлено, Cache-Control: no-store (свидетель Q6, SA-759).
+// TestWeakGetPostMethodNotAllowed проверяет, что POST к /weak-get/
+// с ключом и без него возвращает код 405. Для запроса с ключом
+// заголовок Allow должен содержать GET. На HEAD ожидается ответ
+// с кодом 200, заголовком Cache-Control: no-store и пустым телом.
 func TestWeakGetPostMethodNotAllowed(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -239,15 +235,10 @@ func TestWeakGetPostMethodNotAllowed(t *testing.T) {
 	}
 }
 
-// TestWeakGetKeyEncoding — контракт URL-кодирования path-остатка:
-// ключи с пробелом, слэшем, процентом, юникодом И ПУСТОЙ/DOT-ключи
-// ("", ".", "..") проходят сквозь pathKey (клиент) и PathValue
-// (сервер) без потерь; прямой GET с кодированным остатком даёт тот
-// же ответ, что и WeakGet. Пустой ключ законно возвращает
-// ("", false, nil): законное поведение пустого ключа — регресс
-// недопустим (SA-753).
-// Временной ассерт: каждый WeakGet укладывается в 2 c — шторм
-// повторов (5628 запросов за 1,2 с в прогоне SA) исключён.
+// TestWeakGetKeyEncoding сравнивает результаты WeakGet и прямого GET
+// с ожидаемыми значениями для ключей с пробелом, знаками «/» и «%»,
+// символами Юникода, а также для ключей «.» и «..». Пустой ключ должен
+// считаться отсутствующим. Каждый вызов WeakGet должен занять менее 2 с.
 func TestWeakGetKeyEncoding(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -305,9 +296,8 @@ func TestWeakGetKeyEncoding(t *testing.T) {
 	}
 }
 
-// TestWeakGetResponseNotCacheable — ответ GET /weak-get/ несёт
-// Cache-Control: no-store: слабое чтение актуально только на момент
-// подтверждения лидерства и не должно сохраняться кешами.
+// TestWeakGetResponseNotCacheable проверяет, что ответ на слабое чтение
+// содержит заголовок Cache-Control: no-store.
 func TestWeakGetResponseNotCacheable(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 

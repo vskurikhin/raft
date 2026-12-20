@@ -14,7 +14,8 @@ func newAtomicTestCM(t testing.TB, id int, peers []int, transport Transport, sto
 	return cm
 }
 
-// newLegacyTestCM явно сохраняет профиль совместимости старого API/формата.
+// newLegacyTestCM создаёт узел через NewConsensusModule и проверяет,
+// что узел работает без атомарного сохранения состояния.
 func newLegacyTestCM(t testing.TB, id int, peers []int, transport Transport, storage LogStorage, fsm FSM, ready <-chan any, snapshots ...SnapshotStore) *ConsensusModule {
 	t.Helper()
 	cm := NewConsensusModule(id, peers, transport, storage, fsm, ready, snapshots...)

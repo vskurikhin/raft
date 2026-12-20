@@ -12,11 +12,10 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// TestFileStorage_RestartRestoresState проверяет, что после рестарта
-// ConsensusModule с FileStorage состояние (currentTerm, votedFor, log,
-// lastLogIndex) восстанавливается с диска и узел не стартует с пустым
-// журналом (lastLogIndex == -1), что является условием цикла
-// PreCandidate -> Follower -> PreCandidate.
+// TestFileStorage_RestartRestoresState проверяет, что после перезапуска
+// одиночного узла с FileStorage сохраняются текущий терм, отданный голос,
+// длина журнала и индекс последней записи. Восстановленный узел должен
+// снова стать лидером.
 func TestFileStorage_RestartRestoresState(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -100,7 +99,7 @@ func TestFileStorage_RestartRestoresState(t *testing.T) {
 	waitForLeader(t, cm2, 2*time.Second)
 }
 
-// gobEncode кодирует value в gob-формат, как это делает raft_cm_storage.go.
+// gobEncode кодирует value в формате gob и завершает тест при ошибке.
 func gobEncode(t *testing.T, value any) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -110,7 +109,8 @@ func gobEncode(t *testing.T, value any) []byte {
 	return buf.Bytes()
 }
 
-// gobDecode декодирует data в value, как это делает raft_cm_storage.go.
+// gobDecode декодирует значение из data в формате gob, записывает
+// результат в value и завершает тест при ошибке.
 func gobDecode(t *testing.T, data []byte, value any) {
 	t.Helper()
 	if err := gob.NewDecoder(bytes.NewBuffer(data)).Decode(value); err != nil {

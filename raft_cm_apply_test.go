@@ -15,10 +15,9 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/store"
 )
 
-// TestSendBatch_SkipsMissingPrefix проверяет, что sendBatch не добавляет
-// в батч запись, чей Index не совпадает с запрошенным idx:
-// для индексов ниже первого индекса сжатого журнала в батч
-// раньше подставлялась запись log[0].
+// TestSendBatch_SkipsMissingPrefix проверяет, что sendBatch пропускает
+// отсутствующие индексы в начале журнала и отправляет первую доступную
+// запись только при запросе её индекса.
 func TestSendBatch_SkipsMissingPrefix(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -52,14 +51,12 @@ func TestSendBatch_SkipsMissingPrefix(t *testing.T) {
 	}
 }
 
-// -- regression-тесты: граница копирования CM→FSM ---
+// TestSendBatch_CopyNotAliasedWithLog проверяет, что машина состояний
+// получает исходные данные, даже если до применения команд записи
+// перезаписаны в том же массиве журнала.
 //
-// TestSendBatch_CopyNotAliasedWithLog — regression (Raft Log Isolation):
-// конфликтная перезапись слотов уже сформированного батча не влияет на записи,
-// которые применяет FSM. Пересечение конструируется искусственно (прямая
-// подготовка состояния + прямые вызовы AppendEntries): при корректном кворуме
-// «естественное» пересечение недостижимо, поэтому без искусственной подготовки
-// тест был бы зелёным на обеих версиях кода.
+// Тест намеренно заменяет уже зафиксированные записи, чтобы обнаружить
+// ссылки на элементы журнала. В Raft такие записи неизменны.
 func TestSendBatch_CopyNotAliasedWithLog(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -158,9 +155,9 @@ func TestSendBatch_CopyNotAliasedWithLog(t *testing.T) {
 	}
 }
 
-// TestFSMRetainedEntryImmutable — regression (Entry Lifetime):
-// удержанный после возврата из Apply *LogEntry (и его payload) остаётся
-// неизменным после конфликтной перезаписи и сжатия журнала.
+// TestFSMRetainedEntryImmutable проверяет, что у записи, полученной
+// из fsmMutateCh, сохраняются индекс, терм и данные после замены
+// исходной записи и сжатия журнала.
 func TestFSMRetainedEntryImmutable(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -199,10 +196,8 @@ func TestFSMRetainedEntryImmutable(t *testing.T) {
 	}
 }
 
-// TestCompactLogs_PendingBatchUnchanged — regression (Compaction Safety):
-// сжатие журнала во время применения (батч в полёте) не влияет на
-// значения, которые применит FSM. Сжатие журнала обязано заменять backing
-// array аллокацией нового среза, никогда — in-place обрезкой.
+// TestCompactLogs_PendingBatchUnchanged проверяет, что сжатие журнала
+// не меняет данные команд, уже переданных в очередь на применение.
 func TestCompactLogs_PendingBatchUnchanged(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -253,23 +248,11 @@ func TestCompactLogs_PendingBatchUnchanged(t *testing.T) {
 	}
 }
 
-// TestClusterConvergence_ForcedReelections — интеграционный convergence-тест
-// (end-to-end): кластер 3 узлов, непрерывная запись при ПОВТОРНЫХ ВЫЗВАННЫХ
-// сменах лидера; после стабилизации все узлы сходятся к одному состоянию.
-//
-// Предмет проверки — сходимость и безопасность при повторных
-// реальных сменах лидера. Смены вызывает сам тест инъекцией сбоя
-// (DisconnectPeer текущего лидера → выборы → ReconnectPeer), а НЕ хук
-// RAFT_FORCE_MORE_REELECTION. Хук сохранён как стресс-смещение: во время
-// вызванных выборов он убирает рандомизацию election timeout в трети
-// вызовов и повышает вероятность коллизий таймаутов (повторные раунды
-// выборов). Он НЕ является источником смен лидера и НЕ является
-// предметом assert'а этого теста: при живом связном лидере follower не
-// достигает election timeout (heartbeat приходит на порядок чаще), а
-// Pre-Vote запрещает рост терма — смена лидера от хука структурно
-// невозможна. Наблюдаемый эффект хука проверяет
-// TestElectionTimeout_ForcedReelectionHook на распределении значений
-// electionTimeout().
+// TestClusterConvergence_ForcedReelections проверяет фиксацию последней
+// команды под одним индексом на всех подключённых узлах после двух смен
+// лидера. Между отправками команд тест отключает текущего лидера,
+// дожидается выборов и восстанавливает связь. RAFT_FORCE_MORE_REELECTION
+// повышает вероятность совпадения лимитов времени ожидания выборов.
 func TestClusterConvergence_ForcedReelections(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -317,8 +300,8 @@ func TestClusterConvergence_ForcedReelections(t *testing.T) {
 	h.WaitForCommitAll(numCmds-1, _commitBudgetAfterFailover)
 }
 
-// leaderObservation — наблюдённая смена лидера: кто стал лидером и в
-// каком терме. Используется в диагностике assert'а по числу смен.
+// leaderObservation хранит идентификатор нового лидера и терм,
+// в котором тест обнаружил смену лидера.
 type leaderObservation struct {
 	leaderID int
 	term     int
@@ -328,20 +311,18 @@ func (o leaderObservation) String() string {
 	return fmt.Sprintf("(leader=%d, term=%d)", o.leaderID, o.term)
 }
 
-// submitBudget — общий дедлайн отправки одной команды с учётом повторов.
+// submitBudget ограничивает время, в течение которого можно повторять
+// отправку одной команды. Лимит проверяется после неудачной попытки.
 const submitBudget = 3 * _commitBudgetAfterFailover
 
-// maxSubmitAttempts — предел числа попыток отправки одной команды
-// (дополнительно к дедлайну submitBudget).
+// maxSubmitAttempts ограничивает число попыток отправки одной команды,
+// включая первую.
 const maxSubmitAttempts = 8
 
-// submitToCurrentLeader отправляет команду cmd текущему лидеру и ждёт её
-// фиксации. Во время вызванной смены лидера Apply может вернуть
-// ErrNotLeader/ErrLeadershipLost — это штатный исход гонки с failover'ом,
-// и команда повторяется на текущем лидере в пределах submitBudget.
-// Ослаблением assert'а повтор не является: итоговая проверка теста —
-// сходимость ВСЕХ подключённых узлов по предикату committedOn, а не
-// успех конкретной попытки. Любая иная ошибка — немедленный t.Fatalf.
+// submitToCurrentLeader отправляет команду текущему лидеру и ждёт
+// результата Apply. При ErrNotLeader или ErrLeadershipLost заново ищет
+// лидера и повторяет попытку в пределах submitBudget и maxSubmitAttempts.
+// Любая другая ошибка завершает тест.
 func submitToCurrentLeader(t *testing.T, h *Harness, cmd int) {
 	t.Helper()
 
@@ -364,18 +345,10 @@ func submitToCurrentLeader(t *testing.T, h *Harness, cmd int) {
 	}
 }
 
-// forceLeaderChange вызывает смену лидера инъекцией сбоя и возвращает
-// наблюдённую смену.
-//
-// Инвариант кворума: в кластере из 3 узлов отключение лидера оставляет
-// ровно кворум (2 из 3), поэтому новый лидер избирается. Отключённый
-// старый лидер до реконнекта остаётся «призрачным лидером» в своём терме
-// (CheckQuorum в реализации отсутствует, шага step-down по отсутствию
-// кворума нет) — поэтому в этом окне используется waitForNewLeaderExcept,
-// который смотрит только на подключённые узлы, кроме исключённого, а
-// CheckSingleLeader (падающий при двух лидерах) вызывается ТОЛЬКО после
-// ReconnectPeer и WaitForSingleLeader, когда призрачный лидер уже
-// сложил полномочия.
+// forceLeaderChange отключает лидера и ждёт, пока один из двух оставшихся
+// узлов станет лидером в более высоком терме. После восстановления связи
+// тест ждёт, пока в кластере останется один лидер.
+// Возвращает идентификатор и терм лидера, избранного во время изоляции.
 func forceLeaderChange(t *testing.T, h *Harness) leaderObservation {
 	t.Helper()
 
@@ -399,11 +372,9 @@ func forceLeaderChange(t *testing.T, h *Harness) leaderObservation {
 	return leaderObservation{leaderID: newLeader, term: newTerm}
 }
 
-// newAliasTestCM создаёт минимальный ConsensusModule в состоянии follower с
-// журналом из k+1 записей (индексы 0..k, терм 1, Data "original-i").
-// Журнал предвыделяется с запасом ёмкости, чтобы конфликтная перезапись в
-// AppendEntries проходила без реаллокации backing array (требование к тесту 1).
-// fsm и запуск runFSM выполняет вызывающий.
+// newAliasTestCM создаёт ведомого с записями терма 1 и индексами от 0 до k.
+// Запас ёмкости позволяет заменить записи в том же массиве журнала.
+// Вызывающий код задаёт машину состояний и запускает runFSM.
 func newAliasTestCM(k int) *ConsensusModule {
 	cm := &ConsensusModule{}
 	cm.storage = store.NewMapStorage()
@@ -436,11 +407,9 @@ func newAliasTestCM(k int) *ConsensusModule {
 	return cm
 }
 
-// gateBatchFSM — тестовая BatchingFSM, задерживающая применение батча до
-// явного разрешения. Пока runFSM заблокирована в ApplyBatch, тест может
-// перезаписать слоты журнала или сжать его — это детерминированно
-// создаёт окно «батч сформирован, но не применён», требуемое для проверки
-// границы копирования и безопасности сжатия.
+// gateBatchFSM откладывает чтение команд в ApplyBatch до вызова
+// releaseApply. Это позволяет тесту перезаписать или сжать журнал
+// до того, как машина состояний прочитает данные.
 type gateBatchFSM struct {
 	mu          sync.Mutex
 	release     chan struct{}
@@ -457,16 +426,13 @@ func newGateBatchFSM() *gateBatchFSM {
 	}
 }
 
-// releaseApply разрешает применение батча. Идемпотентен: безопасен для вызова
-// из тела теста и из defer-очистки (не паникует при повторном close).
+// releaseApply разрешает применение команд. Повторные вызовы безопасны.
 func (f *gateBatchFSM) releaseApply() {
 	f.releaseOnce.Do(func() { close(f.release) })
 }
 
-// ApplyBatch блокируется до releaseApply, затем фиксирует применённые Data и
-// сигнализирует о завершении через done. Чтение Data происходит ПОСЛЕ
-// разблокировки — так проверяется, что FSM применила значение, зафиксированное
-// на момент формирования батча, а не перезаписанное позже.
+// ApplyBatch ждёт вызова releaseApply, сохраняет значения Data
+// в порядке поступления записей и закрывает done после первой группы.
 func (f *gateBatchFSM) ApplyBatch(logs []*LogEntry) []any {
 	<-f.release
 	f.mu.Lock()
@@ -478,17 +444,18 @@ func (f *gateBatchFSM) ApplyBatch(logs []*LogEntry) []any {
 	return make([]any, len(logs))
 }
 
-// Apply не используется: gateBatchFSM реализует BatchingFSM, поэтому runFSM
-// вызывает только ApplyBatch.
+// Apply реализует метод интерфейса FSM. Для gateBatchFSM горутина
+// runFSM применяет команды через ApplyBatch.
 func (f *gateBatchFSM) Apply(*LogEntry) any { return nil }
 
-// Snapshot — заглушка; в этих тестах снимки не используются.
+// Snapshot возвращает contract.ErrNotImplemented.
 func (f *gateBatchFSM) Snapshot() (FSMSnapshot, error) { return nil, contract.ErrNotImplemented }
 
-// Restore — заглушка; в этих тестах восстановление не используется.
+// Restore возвращает contract.ErrNotImplemented.
 func (f *gateBatchFSM) Restore(io.ReadCloser) error { return contract.ErrNotImplemented }
 
-// getApplied возвращает копию применённых Data (потокобезопасно).
+// getApplied копирует срез применённых значений под блокировкой.
+// Вложенные срезы байтов остаются общими с исходными данными.
 func (f *gateBatchFSM) getApplied() []any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -498,41 +465,29 @@ func (f *gateBatchFSM) getApplied() []any {
 }
 
 const (
-	// applyLatencySamples — число замеров промежутка «фиксация →
-	// применение к машине состояний» в тесте задержки применения.
+	// applyLatencySamples — число измерений задержки применения команды.
 	applyLatencySamples = 10
 
-	// applyLatencyBudget — предел медианы промежутка «фиксация →
-	// применение». Заметно меньше интервала страховочного тика
-	// (DefaultApplyBatchInterval): при применении по тику ожидание составляло бы
-	// в среднем около половины интервала.
+	// applyLatencyBudget — порог для верхней медианы задержки применения.
+	// Он меньше половины DefaultApplyBatchInterval, чтобы выявить задержку
+	// при обработке записей только по сигналу таймера.
 	applyLatencyBudget = 20 * time.Millisecond
 
-	// commitPollInterval — шаг опроса индекса фиксации ведущего узла
-	// при поиске момента фиксации записи.
+	// commitPollInterval — пауза между проверками индекса фиксации лидера.
 	commitPollInterval = 20 * time.Microsecond
 )
 
-// medianDuration возвращает медиану выборки; выборка сортируется на месте.
+// medianDuration сортирует выборку на месте и возвращает медиану.
+// При чётном числе значений выбирает большее из двух центральных.
 func medianDuration(samples []time.Duration) time.Duration {
 	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
 	return samples[len(samples)/2]
 }
 
-// TestApplyOnCommit_LatencyBelowTickInterval — AC-1: зафиксированная
-// запись применяется к машине состояний сразу, без ожидания страховочного
-// тика.
-//
-// Измеряется именно промежуток «фиксация → применение». Полное время
-// вызова Apply для этой проверки не годится: в кластере из нескольких
-// узлов оно включает репликацию, задержка которой ограничена периодом
-// пульса и к применению отношения не имеет. Одноузловой кластер тоже не
-// подходит: там фиксация наступает прямо в dispatchLogs, и ветка канала
-// фиксации в цикле лидера не задействуется.
-//
-// Момент фиксации ловит опрашивающая горутина, следящая за индексом
-// фиксации ведущего узла. Опрос может застать индекс уже после того, как
-// запись применена: такой замер считается нулевым.
+// TestApplyOnCommit_LatencyBelowTickInterval проверяет, что верхняя
+// медиана измеренных задержек применения команд меньше applyLatencyBudget.
+// Кластер из трёх узлов позволяет проверить обработку уведомлений
+// о фиксации после репликации.
 func TestApplyOnCommit_LatencyBelowTickInterval(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -559,10 +514,9 @@ func TestApplyOnCommit_LatencyBelowTickInterval(t *testing.T) {
 	}
 }
 
-// commitToApplyLatency подаёт команду cmd ведущему узлу и возвращает время,
-// прошедшее от фиксации записи до ответа обещания, то есть до применения
-// записи к машине состояний. Замеры, в которых опрос застал индекс фиксации
-// уже после применения, возвращаются нулевыми.
+// commitToApplyLatency оценивает задержку от обнаружения нужного
+// индекса фиксации у лидера до получения результата Apply.
+// Если опрос обнаружил фиксацию позже получения результата, возвращает ноль.
 func commitToApplyLatency(t *testing.T, leader *ConsensusModule, cmd int) time.Duration {
 	t.Helper()
 
@@ -613,8 +567,8 @@ func commitToApplyLatency(t *testing.T, leader *ConsensusModule, cmd int) time.D
 	}
 }
 
-// TestApplyOnCommit_BatchingPreserved — AC-3: применение остаётся
-// групповым — число вызовов ApplyBatch меньше числа записей.
+// TestApplyOnCommit_BatchingPreserved проверяет, что все команды
+// применены и вызовов ApplyBatch было меньше, чем команд.
 func TestApplyOnCommit_BatchingPreserved(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -645,13 +599,9 @@ func TestApplyOnCommit_BatchingPreserved(t *testing.T) {
 	}
 }
 
-// TestApplyOnCommit_SafetyTickApplies — AC-4: если индекс фиксации
-// продвинулся без уведомления в канал фиксации, записи всё равно
-// применяются в пределах одного интервала страховочного тика.
-//
-// Потерянное уведомление воспроизводится отступлением отметки
-// диспетчеризации lastApplied на одну запись: ветка канала фиксации при
-// этом не срабатывает, и единственный оставшийся путь применения — тик.
+// TestApplyOnCommit_SafetyTickApplies проверяет применение записи
+// по сигналу таймера без нового уведомления о фиксации. Тест уменьшает
+// lastApplied на единицу и ждёт повторного применения команды.
 func TestApplyOnCommit_SafetyTickApplies(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -695,9 +645,10 @@ func TestApplyOnCommit_SafetyTickApplies(t *testing.T) {
 	}
 }
 
-// TestApplyOnCommit_ConcurrentApplyWithLeaderChange — AC-2: параллельные
-// команды во время смены лидера не приводят к гонкам и зависаниям.
-// Проверяется под детектором гонок в общем прогоне пакета.
+// TestApplyOnCommit_ConcurrentApplyWithLeaderChange запускает Apply
+// параллельно с передачей лидерства. Тест ждёт ответа на запрос передачи
+// и проверяет, что в кластере остался один лидер. Время ожидания каждой
+// команды ограничено, её результат не проверяется.
 func TestApplyOnCommit_ConcurrentApplyWithLeaderChange(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)

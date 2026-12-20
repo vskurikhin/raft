@@ -7,12 +7,10 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// applyBatch применяет все LogCommand записи из батча за один вызов
-// ApplyBatch переданного BatchingFSM. Non-command записи (noop)
-// разрешаются с nil-ответом без вызова FSM. При несовпадении длины
-// возвращаемого среза с числом записей все future батча отвечают ошибкой
-// ErrBatchFSMResponseMismatch. Паника в этом месте недопустима:
-// она упала бы в горутине runFSM и убила бы весь процесс.
+// applyBatch передаёт все команды LogCommand одним вызовом ApplyBatch.
+// Служебные записи получают результат nil без вызова машины состояний.
+// Если число ответов отличается от числа команд, ошибка
+// ErrBatchFSMResponseMismatch возвращается только для команд.
 func (cm *ConsensusModule) applyBatch(fsm BatchingFSM, batch []*commitTuple) {
 	var logs []*LogEntry
 	var futures []*logFuture
@@ -59,8 +57,8 @@ func (cm *ConsensusModule) applyBatch(fsm BatchingFSM, batch []*commitTuple) {
 	}
 }
 
-// applySingle применяет каждую запись из батча по отдельности через
-// cm.fsm.Apply. Используется для FSM, не реализующих BatchingFSM.
+// applySingle вызывает Apply отдельно для каждой записи LogCommand.
+// Служебные записи получают результат nil без вызова машины состояний.
 func (cm *ConsensusModule) applySingle(batch []*commitTuple) {
 	for _, ct := range batch {
 		if ct.log.Type != LogCommand {
@@ -78,11 +76,13 @@ func (cm *ConsensusModule) applySingle(batch []*commitTuple) {
 	}
 }
 
-// processLogs собирает зафиксированные записи от lastApplied+1 до commitIndex
-// и отправляет их в FSM goroutine. Диапазон делится на под-батчи размером
-// не более _maxApplyBatchSize для снижения latency FSM.
-// Метод НЕ ТРЕБУЕТ удержания cm.mu при вызове, но сам захватывает её
-// внутри для чтения журнала и поиска future в карте inflight.
+// processLogs передаёт в runFSM записи от lastApplied + 1 до commitIndex,
+// не выходя за текущий индекс фиксации. Каждая группа содержит
+// не более _maxApplyBatchSize записей.
+//
+// Метод продвигает lastApplied до отправки записей. Индекс fsmAppliedIndex
+// продвигается после их обработки в runFSM.
+// Вызывается без удержания cm.mu.
 func (cm *ConsensusModule) processLogs(commitIndex int) {
 	startTimeNow := time.Now()
 	defer func() { cm.latency.processLogs.observe(time.Since(startTimeNow)) }()
@@ -108,16 +108,13 @@ func (cm *ConsensusModule) processLogs(commitIndex int) {
 	}
 }
 
-// runFSM — отдельная горутина, применяющая зафиксированные записи к FSM.
-// Если FSM реализует BatchingFSM, использует ApplyBatch для группового
-// применения; иначе вызывает Apply для каждой записи по отдельности.
-// Type assertion выполняется один раз при старте горутины.
-// Завершает работу при закрытии shutdownCh.
+// runFSM последовательно обрабатывает записи журнала, создаёт снимки
+// и восстанавливает состояние по снимку. Для BatchingFSM команды
+// применяются группами через ApplyBatch, иначе — по одной через Apply.
 //
-// После возврата из применения батча публикует отметку фактически
-// применённого индекса (publishFsmApplied): это единственная точка
-// продвижения cmState.fsmAppliedIndex при обычном применении.
-// Установка снимка обновляет её в этой же горутине после Restore.
+// После обработки группы runFSM вызывает publishFsmApplied. При успешном
+// восстановлении fsmAppliedIndex получает индекс снимка. Записи, уже
+// вошедшие в снимок, исключаются из последующих групп.
 func (cm *ConsensusModule) runFSM() {
 	batchingFSM, supportsBatch := cm.fsm.(BatchingFSM)
 	barrierIndex := -1
@@ -148,20 +145,11 @@ func (cm *ConsensusModule) runFSM() {
 	}
 }
 
-// publishFsmApplied продвигает отметку фактически применённого индекса до
-// индекса последней записи батча. Вызывается только из runFSM, строго после
-// возврата из applyBatch/applySingle: удерживать cm.mu во время вызова
-// машины состояний запрещено.
-//
-// Индекс последнего элемента — максимальный в батче: sendBatch заполняет
-// батч строго по возрастанию idx (см. цикл в sendBatch).
-//
-// Продвижение монотонно (max): запоздалый батч со старыми индексами не
-// должен откатывать отметку назад после установки снимка.
-// Продвижение выполняется независимо от результата применения, включая
-// путь ErrBatchFSMResponseMismatch: записи уже переданы машине состояний,
-// и вызов вернул управление. Иначе отметка замерла бы навсегда и снимки
-// перестали бы создаваться.
+// publishFsmApplied обновляет fsmAppliedIndex по последней записи группы.
+// Индекс не уменьшается, даже если группа отстаёт от установленного снимка.
+// Обновление выполняется после возврата из applyBatch или applySingle,
+// в том числе при ErrBatchFSMResponseMismatch, поскольку команды
+// уже переданы машине состояний.
 func (cm *ConsensusModule) publishFsmApplied(batch []*commitTuple) {
 	if len(batch) == 0 {
 		return
@@ -174,13 +162,10 @@ func (cm *ConsensusModule) publishFsmApplied(batch []*commitTuple) {
 	}
 }
 
-// sendBatch собирает под-батч записей журнала от start до end включительно
-// и отправляет в fsmMutateCh. Поиск future в inflight выполняется за O(1)
-// через map[int]*logFuture. Блокировка cm.mu удерживается только на время
-// поиска и чтения журнала, отправка — без блокировки.
-//
-// Записи добавляются в батч строго по возрастанию индекса — на этом
-// свойстве основано вычисление максимума батча за O(1) в publishFsmApplied.
+// sendBatch собирает записи с индексами от start до end включительно
+// в порядке возрастания. Под блокировкой cm.mu копирует записи журнала
+// и извлекает связанные с ними объекты logFuture из inflight.
+// Перед отправкой непустой группы в fsmMutateCh освобождает cm.mu.
 func (cm *ConsensusModule) sendBatch(start, end int) {
 	startTimeNow := time.Now()
 	defer func() { cm.latency.sendBatch.observe(time.Since(startTimeNow)) }()

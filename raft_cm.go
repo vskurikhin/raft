@@ -192,8 +192,7 @@ type ConsensusModule struct {
 	verifyRedispatchMinInterval time.Duration
 }
 
-// cmState — состояние узла Raft.
-// Не содержит собственного mutex: все поля защищены cm.mu в ConsensusModule.
+// cmState хранит состояние узла Raft. Все поля защищены блокировкой cm.mu.
 type cmState struct {
 	// candidateFromLeadershipTransfer — true, если данный узел стал
 	// кандидатом из-за получения TimeoutNow. Влияет на:
@@ -388,8 +387,8 @@ type leaderState struct {
 	verifyEpoch uint64
 }
 
-// GetConfiguration возвращает текущую конфигурацию кластера.
-// Для лидера возвращает latest конфигурацию; для follower — committed.
+// GetConfiguration возвращает копию последней известной узлу конфигурации
+// независимо от его роли. Эта конфигурация может быть ещё не зафиксирована.
 func (cm *ConsensusModule) GetConfiguration() ConfigurationFuture {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
@@ -399,22 +398,16 @@ func (cm *ConsensusModule) GetConfiguration() ConfigurationFuture {
 	return &configurationsFuture{config: cfg}
 }
 
-// Report отчет о состоянии данного CM.
+// Report возвращает идентификатор узла, текущий терм и признак лидерства.
 func (cm *ConsensusModule) Report() (id, term int, isLeader bool) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	return cm.id, cm.cmState.currentTerm, cm.cmState.state == Leader
 }
 
-// Stop останавливает работу ConsensusModule. Метод можно вызывать многократно:
-// повторные и параллельные вызовы безопасны.
-//
-// После любого возврата из Stop() гарантированно не остаётся работающих горутин CM.
-// Реализация построена на sync.Once: он обеспечивает, что настоящая остановка
-// выполнится ровно один раз, а все параллельные вызывающие дождутся её завершения.
-// Внутри сначала под блокировкой cm.mu устанавливается состояние Dead и флаг shutdownClosed,
-// затем закрывается shutdownCh и ожидается завершение всех горутин через wg.Wait().
-// Раннего возврата без ожидания горутин не предусмотрено.
+// Stop останавливает модуль и ждёт завершения всех его горутин.
+// Повторные и одновременные вызовы безопасны. Благодаря sync.Once
+// каждый вызов возвращается только после завершения остановки.
 func (cm *ConsensusModule) Stop() {
 	cm.stopOnce.Do(func() {
 		cm.mu.Lock()
@@ -430,19 +423,9 @@ func (cm *ConsensusModule) Stop() {
 	})
 }
 
-// goSpawnLocked запускает функцию fn в отдельной горутине и регистрирует её в группе ожидания cm.wg.
-//
-// Важное условие: метод должен вызываться только когда блокировка cm.mu уже удерживается
-// (например, внутри becomeFollowerLocked, startElectionLocked, startLeaderLocked, leaderSendAEs).
-//
-// Ключевой контракт безопасности: проверка состояния узла (Dead/shutdownClosed) и добавление
-// счётчика в wg (wg.Add) выполняются под одной блокировкой cm.mu. Это гарантирует атомарность:
-// горутина не будет добавлена в wg после того, как Stop() начал ожидание завершения всех горутин (wg.Wait).
-//
-// Критическое ограничение: нельзя временно освобождать cm.mu внутри вызывающих функций,
-// чтобы использовать «unlocked»-вариант. Если это сделать, атомарность нарушится:
-// между проверкой состояния и wg.Add может успеть выполниться Stop(), и возникнет гонка.
-//
+// goSpawnLocked регистрирует горутину в cm.wg и запускает в ней fn,
+// если узел ещё работает. Проверка состояния и вызов cm.wg.Add под одной
+// блокировкой исключают регистрацию горутин после начала ожидания в Stop.
 // Требует удержания cm.mu.
 func (cm *ConsensusModule) goSpawnLocked(fn func()) {
 	if cm.cmState.state == Dead || cm.shutdownClosed {
@@ -455,21 +438,17 @@ func (cm *ConsensusModule) goSpawnLocked(fn func()) {
 	}()
 }
 
-// goSpawn — то же, что goSpawnLocked, для вызывающих, НЕ удерживающих
-// cm.mu (конструктор, runPreCandidate, catch-up передачи лидерства,
-// post-commit горутина конфигурации). Самостоятельно захватывает cm.mu.
-// Не вызывает пользовательский код под блокировкой
-// (только проверка, Add и go).
+// goSpawn запускает fn через goSpawnLocked и сам захватывает cm.mu.
+// Вызывается без удержания cm.mu.
 func (cm *ConsensusModule) goSpawn(fn func()) {
 	cm.mu.Lock()
 	cm.goSpawnLocked(fn)
 	cm.mu.Unlock()
 }
 
-// initTimerDefaults устанавливает временные поля в значения по умолчанию
-// и пересчитывает зависимую величину verify-перерассылки от пульса.
-// Вызывается из конструктора до первого goSpawn — горутины ещё не запущены,
-// поэтому блокировка cm.mu не требуется.
+// initTimerDefaults устанавливает временные параметры по умолчанию
+// и вычисляет минимальный интервал повторной отправки AppendEntries
+// для проверки лидерства. Вызывается до запуска горутин.
 func (cm *ConsensusModule) initTimerDefaults() {
 	cm.applyBatchInterval = DefaultApplyBatchInterval
 	cm.heartbeatTimeout = DefaultHeartbeatTimeout
@@ -478,12 +457,10 @@ func (cm *ConsensusModule) initTimerDefaults() {
 	cm.verifyRedispatchMinInterval = DefaultHeartbeatTimeout * 8 / 11
 }
 
-// setTimerConfig устанавливает временные параметры узла. Вызывается только
-// до закрытия канала готовности (close(ready)).
-// Требования:
-// - Вызывающий код должен передать нормализованные значения > 0.
-// - Метод принимает значения без изменений и пересчитывает зависимую величину.
-// Метод автоматически захватывает блокировку cm.mu и снимает её через defer.
+// setTimerConfig сохраняет переданные значения под блокировкой cm.mu
+// и пересчитывает интервал повторной отправки AppendEntries для проверки
+// лидерства. До закрытия ready вызывающий код должен подставить значения
+// по умолчанию, проверить параметры и вызвать этот метод.
 func (cm *ConsensusModule) setTimerConfig(tc TimerConfig) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
@@ -494,49 +471,41 @@ func (cm *ConsensusModule) setTimerConfig(tc TimerConfig) {
 	cm.verifyRedispatchMinInterval = tc.Heartbeat * 8 / 11
 }
 
-// traceLogfLocked ставит отладочное сообщение в очередь писателя.
-// Форматирование префикса и тела выполняет писатель; скаляры состояния
-// снимаются здесь под уже удержанной cm.mu.
-// Требует удержания cm.mu и внешней проверки порога вызывающим
-// (traceEnabled с уровнем данного места); вызов без guard — нарушение
-// контракта.
+// traceLogfLocked ставит сообщение в очередь. Форматирование выполняется
+// позже, поэтому аргументы должны оставаться неизменными.
+// Перед вызовом нужно проверить уровень трассировки через traceEnabled.
+// Требует удержания cm.mu.
 //
 //nolint:goprintffuncname // имя закреплено контрактом вывода, формат передаётся писателю.
 func (cm *ConsensusModule) traceLogfLocked(format string, args ...any) {
 	cm.enqueueTraceLocked(_traceWriter, format, args...)
 }
 
-// traceSprintfLocked ставит отладочное сообщение с телом, сформированным
-// синхронно. Применяется в местах со ссылочными аргументами:
-// форматирование под cm.mu исключает чтение изменяемых объектов
-// в асинхронном пути.
-// Требует удержания cm.mu и внешней проверки порога вызывающим
-// (traceEnabled с уровнем данного места); вызов без guard — нарушение
-// контракта.
+// traceSprintfLocked форматирует сообщение под блокировкой и ставит
+// готовый текст в очередь. Подходит для аргументов, которые могут
+// измениться после снятия блокировки.
+// Перед вызовом нужно проверить уровень трассировки через traceEnabled.
+// Требует удержания cm.mu.
 //
 //nolint:goprintffuncname // имя закреплено контрактом вывода, формат передаётся писателю.
 func (cm *ConsensusModule) traceSprintfLocked(format string, args ...any) {
 	cm.enqueueTraceSprintfLocked(_traceWriter, format, args...)
 }
 
-// traceLogf — потокобезопасная обёртка для вызовов БЕЗ удержания cm.mu:
-// безусловно захватывает блокировку и снимает её через defer, затем
-// ставит сообщение в очередь писателя непосредственно. Требует внешней
-// проверки порога вызывающим (traceEnabled с уровнем данного места);
-// вызов без guard — нарушение контракта. Для вызовов из кода, который
-// уже держит cm.mu, используйте traceLogfLocked — иначе будет deadlock.
+// traceLogf захватывает cm.mu, ставит сообщение в очередь и освобождает
+// блокировку при возврате. Перед вызовом нужно проверить уровень
+// трассировки через traceEnabled. Если cm.mu уже удерживается,
+// используйте traceLogfLocked во избежание взаимной блокировки.
 func (cm *ConsensusModule) traceLogf(format string, args ...any) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	cm.enqueueTraceLocked(_traceWriter, format, args...)
 }
 
-// enqueueTraceLocked добавляет сообщение с префиксными скалярными значениями в очередь
-// для записи: скалярные значения извлекаются с захваченной блокировкой cm.mu,
-// а тело сообщения форматируется модулем записи.
-//
-// Вызывающий код уже выполнил проверку порога и всех необходимых условий.
-// Метод требует, чтобы блокировка cm.mu была удержана на момент вызова.
+// enqueueTraceLocked передаёт в очередь состояние узла, его идентификатор,
+// терм, строку формата и аргументы. Сообщение форматируется при выводе.
+// Уровень трассировки должен быть проверен заранее.
+// Требует удержания cm.mu.
 //
 //nolint:goprintffuncname // имя закреплено контрактом вывода, формат передаётся писателю.
 func (cm *ConsensusModule) enqueueTraceLocked(w *tracelog.Writer, format string, args ...any) {
@@ -547,11 +516,10 @@ func (cm *ConsensusModule) enqueueTraceLocked(w *tracelog.Writer, format string,
 	}, format, args...)
 }
 
-// enqueueTraceSprintfLocked ставит сообщение с готовым телом: fmt.Sprintf
-// выполняется синхронно под блокировкой cm.mu — это защищает от чтения
-// ссылочных аргументов после снятия блокировки.
-// Порог и все требуемые проверки уже выполнены вызывающим кодом.
-// Требуется удержание блокировки cm.mu.
+// enqueueTraceSprintfLocked форматирует сообщение до снятия блокировки
+// и передаёт в очередь готовый текст вместе с данными узла.
+// Уровень трассировки должен быть проверен заранее.
+// Требует удержания cm.mu.
 //
 //nolint:goprintffuncname // имя закреплено контрактом вывода.
 func (cm *ConsensusModule) enqueueTraceSprintfLocked(w *tracelog.Writer, format string, args ...any) {
@@ -562,9 +530,8 @@ func (cm *ConsensusModule) enqueueTraceSprintfLocked(w *tracelog.Writer, format 
 	}, fmt.Sprintf(format, args...))
 }
 
-// stateLetter сопоставляет состоянию консенсус-модуля букву префикса
-// строки трассировки; состояния без собственной буквы печатаются как «?».
-// Вызывается только под cm.mu. Чистая функция без аллокаций.
+// stateLetter возвращает букву для обозначения состояния узла
+// в строке трассировки. Для состояний без отдельной буквы возвращает «?».
 func stateLetter(s CMState) rune {
 	switch s {
 	case Follower:

@@ -12,13 +12,14 @@ import (
 	"github.com/vskurikhin/raft/pkg/api"
 )
 
-// checkQuorumBudget — запас времени на обнаружение потери кворума лидером:
-// два срока проверки кворума плюс период пульса и накладные HTTP.
+// checkQuorumBudget — допустимое время ответа на запись после изоляции
+// лидера. Оно равно сумме двух интервалов проверки кворума и четырёх
+// периодов пульса.
 const checkQuorumBudget = 2*2*raft.TCPRPCTimeout + 4*raft.DefaultHeartbeatTimeout
 
-// postJSON отправляет запрос напрямую сервису id и разбирает ответ.
-// Прямой HTTP нужен там, где предмет проверки — статус ответа конкретного
-// узла: клиент библиотеки обходит адреса и статус отдельного узла скрывает.
+// postJSON отправляет POST-запрос выбранному узлу и разбирает ответ
+// в формате JSON. Прямой запрос позволяет проверить ответ этого узла
+// без повторных попыток клиента на других узлах.
 func postJSON(t *testing.T, addr, path string, req, resp any) {
 	t.Helper()
 
@@ -37,10 +38,8 @@ func postJSON(t *testing.T, addr, path string, req, resp any) {
 	}
 }
 
-// TestWriteToFollowerReportsNotLeader — AC-2 TASK-3-001: запись на узле,
-// не являющемся лидером, отвергается с прежним статусом StatusNotLeader.
-// Статус формирует ветка ошибки future от Apply, а не предваряющая
-// проверка лидерства.
+// TestWriteToFollowerReportsNotLeader проверяет, что ведомый возвращает
+// StatusNotLeader при попытке записи через /put/ или /cas/.
 func TestWriteToFollowerReportsNotLeader(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -64,11 +63,9 @@ func TestWriteToFollowerReportsNotLeader(t *testing.T) {
 	}
 }
 
-// TestWriteToIsolatedLeaderReportsNotLeader — AC-6 TASK-3-001 (совместно
-// с TASK-3-003): лидер, изолированный от кворума, шагает вниз и отвечает
-// на запись прежним статусом StatusNotLeader. Ограничение размера
-// незафиксированного хвоста журнала проверяется тестом корневого пакета
-// (TestCheckQuorum_UncommittedLimitBoundsLog): поле не экспортируется.
+// TestWriteToIsolatedLeaderReportsNotLeader проверяет, что после изоляции
+// лидер отвечает на запрос записи статусом StatusNotLeader за время,
+// не превышающее checkQuorumBudget.
 func TestWriteToIsolatedLeaderReportsNotLeader(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 

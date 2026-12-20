@@ -10,21 +10,20 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/store"
 )
 
-// checkQuorumBudget — запас времени на обнаружение потери кворума:
-// два срока checkQuorumTimeout плюс период тика пульса.
+// checkQuorumBudget — время, отведённое тестом на обнаружение потери
+// кворума. Оно равно сумме двух интервалов проверки кворума и четырёх
+// периодов пульса.
 const checkQuorumBudget = 2*_defaultCheckQuorumTimeout + 4*DefaultHeartbeatTimeout
 
-// withCheckQuorumTimeout — опция Harness: срок проверки кворума контактов.
-// Значение «заведомо большее» отключает шаг вниз по потере контакта,
-// оставляя действующим только страховочный лимит журнала.
+// withCheckQuorumTimeout задаёт срок, в течение которого лидер учитывает
+// ответы голосующих узлов. Большое значение позволяет проверить ограничение
+// журнала до того, как изолированный лидер станет ведомым.
 func withCheckQuorumTimeout(timeout time.Duration) HarnessOption {
 	return func(cm *ConsensusModule) { cm.checkQuorumTimeout = timeout }
 }
 
-// slowStorage — постоянное хранилище с искусственной задержкой записи:
-// имитация медленного диска для проверки того, что занятость лидера
-// вводом-выводом не порождает ложных шагов вниз. Задерживаются скалярная
-// запись и обе операции записи журнала; чтения выполняются без задержки.
+// slowStorage имитирует медленный диск, задерживая вызовы Set,
+// StoreLogEntries и RewriteLog. Запросы чтения передаются без задержки.
 type slowStorage struct {
 	inner LogStorage
 	delay time.Duration
@@ -51,16 +50,15 @@ func (s *slowStorage) LoadLog() ([]LogEntry, error) { return s.inner.LoadLog() }
 
 func (s *slowStorage) HasData() bool { return s.inner.HasData() }
 
-// withSlowStorage — опция Harness: обёртка хранилища узла задержкой записи.
-// Применяется после восстановления состояния в конструкторе, поэтому
-// задерживает только последующие записи.
+// withSlowStorage подключает slowStorage после восстановления состояния
+// узла, поэтому задержка действует только на последующие записи.
 func withSlowStorage(delay time.Duration) HarnessOption {
 	return func(cm *ConsensusModule) { cm.storage = &slowStorage{inner: cm.storage, delay: delay} }
 }
 
-// TestSlowStorage_DelaysJournalWritesNotReads проверяет поведение тестового хранилища:
-// задержка применяется к скалярной записи и к обеим операциям с журналом,
-// а операции чтения (Get, LoadLog, HasData) выполняются без задержки.
+// TestSlowStorage_DelaysJournalWritesNotReads проверяет, что каждая
+// операция записи занимает не меньше заданного времени, а три операции
+// чтения вместе выполняются быстрее.
 func TestSlowStorage_DelaysJournalWritesNotReads(t *testing.T) {
 	const delay = 25 * time.Millisecond
 
@@ -101,7 +99,7 @@ func TestSlowStorage_DelaysJournalWritesNotReads(t *testing.T) {
 	}
 }
 
-// nodeState возвращает роль узла, снятую под cm.mu.
+// nodeState возвращает роль узла, прочитанную под блокировкой cm.mu.
 func nodeState(cm *ConsensusModule) CMState {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
@@ -115,8 +113,8 @@ func uncommittedLogLen(cm *ConsensusModule) int {
 	return cm.uncommittedLogLenLocked()
 }
 
-// checkQuorumStepDowns возвращает число шагов вниз по потере контакта
-// с кворумом на всех узлах кластера.
+// checkQuorumStepDowns суммирует по всем узлам число случаев,
+// когда лидер стал ведомым из-за потери кворума.
 func checkQuorumStepDowns(h *Harness) int64 {
 	var total int64
 	for _, cm := range h.cluster {
@@ -147,9 +145,9 @@ func waitForState(t *testing.T, cm *ConsensusModule, budget time.Duration, want 
 	}
 }
 
-// TestCheckQuorum_IsolatedLeaderStepsDown — AC-1: лидер, потерявший связь
-// с обоими голосующими, самостоятельно перестаёт быть лидером в пределах
-// двух сроков проверки кворума.
+// TestCheckQuorum_IsolatedLeaderStepsDown проверяет, что изолированный
+// узел теряет лидерство за время checkQuorumBudget и счётчик переходов
+// из-за потери кворума увеличивается до единицы.
 func TestCheckQuorum_IsolatedLeaderStepsDown(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -167,8 +165,9 @@ func TestCheckQuorum_IsolatedLeaderStepsDown(t *testing.T) {
 	}
 }
 
-// TestCheckQuorum_ApplyErrorsAfterStepDown — AC-2: ожидающая запись
-// получает ErrLeadershipLost, а новая команда — ErrNotLeader.
+// TestCheckQuorum_ApplyErrorsAfterStepDown проверяет, что при потере
+// лидерства ожидающая команда получает ошибку ErrLeadershipLost,
+// а следующая попытка записи завершается ошибкой ErrNotLeader.
 func TestCheckQuorum_ApplyErrorsAfterStepDown(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -196,9 +195,9 @@ func TestCheckQuorum_ApplyErrorsAfterStepDown(t *testing.T) {
 	}
 }
 
-// TestCheckQuorum_UncommittedLimitBoundsLog — AC-3: при отключённой
-// проверке кворума рост незафиксированного хвоста ограничен
-// _maxUncommittedEntries, а команда сверх предела отклоняется.
+// TestCheckQuorum_UncommittedLimitBoundsLog проверяет, что изолированный
+// лидер отклоняет команды сверх _maxUncommittedEntries с ошибкой
+// ErrTooManyUncommittedEntries. Срок проверки кворума увеличен до часа.
 func TestCheckQuorum_UncommittedLimitBoundsLog(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarnessWithOptions(t, 3, withCheckQuorumTimeout(time.Hour))
@@ -246,9 +245,10 @@ func TestCheckQuorum_UncommittedLimitBoundsLog(t *testing.T) {
 	}
 }
 
-// TestCheckQuorum_ServiceEntriesBypassLimit — AC-4a: запись конфигурации
-// проходит мимо страховочного лимита — узел с полным незафиксированным
-// хвостом сохраняет способность изменить состав кластера.
+// TestCheckQuorum_ServiceEntriesBypassLimit проверяет, что при достижении
+// предела незафиксированных записей лидер может добавить в журнал
+// изменение конфигурации и запись LogNoop. Фиксация этих записей
+// для проверки не требуется.
 func TestCheckQuorum_ServiceEntriesBypassLimit(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarnessWithOptions(t, 3, withCheckQuorumTimeout(time.Hour))
@@ -311,10 +311,10 @@ func TestCheckQuorum_ServiceEntriesBypassLimit(t *testing.T) {
 	}
 }
 
-// TestCheckQuorum_LeadershipRegainedAfterStepDown — AC-5: после шага вниз
-// по потере кворума узел снова вступает в лидерство, его цикл лидера
-// работает (новая запись фиксируется), канал шага вниз пуст, и в любой
-// момент на узле живёт не более одной горутины цикла лидера.
+// TestCheckQuorum_LeadershipRegainedAfterStepDown проверяет, что после
+// возврата лидерства узел фиксирует команду и канал stepDown пуст.
+// Во время теста число работающих циклов лидера на каждом узле
+// периодически сверяется с допустимым максимумом в один цикл.
 func TestCheckQuorum_LeadershipRegainedAfterStepDown(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -406,9 +406,9 @@ func TestCheckQuorum_LeadershipRegainedAfterStepDown(t *testing.T) {
 	}
 }
 
-// TestCheckQuorum_LeadershipTransferNoFalseStepDown — AC-6: передача
-// лидерства с догоняющей репликацией завершается успешно и не порождает
-// шагов вниз по потере контакта.
+// TestCheckQuorum_LeadershipTransferNoFalseStepDown проверяет передачу
+// лидерства отстававшему узлу. Во время передачи ни один узел не должен
+// потерять лидерство из-за отсутствия связи с кворумом.
 func TestCheckQuorum_LeadershipTransferNoFalseStepDown(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -440,9 +440,9 @@ func TestCheckQuorum_LeadershipTransferNoFalseStepDown(t *testing.T) {
 	}
 }
 
-// TestCheckQuorum_BusyLeaderNoFalseStepDown — AC-4: занятый лидер
-// (медленный диск под потоком записей) не шагает вниз по потере контакта.
-// Задержка каждой записи в хранилище — slowStorageDelay.
+// TestCheckQuorum_BusyLeaderNoFalseStepDown проверяет, что при потоке
+// команд и задержке записи в хранилище лидер сохраняет свою роль
+// и узлы не регистрируют потерю кворума.
 func TestCheckQuorum_BusyLeaderNoFalseStepDown(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	// Величина задержки подобрана так, чтобы один обмен AppendEntries
@@ -479,9 +479,9 @@ func TestCheckQuorum_BusyLeaderNoFalseStepDown(t *testing.T) {
 	}
 }
 
-// TestCheckQuorum_ContactRecordedOnFailedAEReply — отказ AppendEntries
-// остаётся доказательством того, что сосед жив: отметка контакта
-// обновляется при любом ответе без транспортной ошибки.
+// TestCheckQuorum_ContactRecordedOnFailedAEReply проверяет, что лидер
+// обновляет время последнего контакта с соседом даже при отказе
+// на запрос AppendEntries текущего терма.
 func TestCheckQuorum_ContactRecordedOnFailedAEReply(t *testing.T) {
 	tracker := newCommitmentTracker(0, 1, -1, make(chan int, 1))
 	cm := &ConsensusModule{
@@ -511,10 +511,8 @@ func TestCheckQuorum_ContactRecordedOnFailedAEReply(t *testing.T) {
 	}
 }
 
-// TestCheckQuorum_ContactRecordedOnSnapshotReply — ответ InstallSnapshot
-// обрабатывается вне пути ответа AppendEntries, поэтому отметка контакта
-// обновляется и там: сосед, догоняемый снимком, отвечает дольше одного
-// пульса и не должен считаться потерянным.
+// TestCheckQuorum_ContactRecordedOnSnapshotReply проверяет, что лидер
+// отмечает контакт с соседом и при получении ответа на InstallSnapshot.
 func TestCheckQuorum_ContactRecordedOnSnapshotReply(t *testing.T) {
 	transport := &mockTransportAE{replyTerm: 1}
 	tracker := newCommitmentTracker(0, 1, -1, make(chan int, 1))
