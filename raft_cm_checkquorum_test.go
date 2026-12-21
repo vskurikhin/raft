@@ -10,9 +10,8 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/store"
 )
 
-// checkQuorumBudget — время, отведённое тестом на обнаружение потери
-// кворума. Оно равно сумме двух интервалов проверки кворума и четырёх
-// периодов пульса.
+// checkQuorumBudget ограничивает время ожидания потери лидерства в тестах.
+// К удвоенному сроку учёта ответов соседей добавлены четыре периода пульса.
 const checkQuorumBudget = 2*_defaultCheckQuorumTimeout + 4*DefaultHeartbeatTimeout
 
 // withCheckQuorumTimeout задаёт срок, в течение которого лидер учитывает
@@ -197,7 +196,8 @@ func TestCheckQuorum_ApplyErrorsAfterStepDown(t *testing.T) {
 
 // TestCheckQuorum_UncommittedLimitBoundsLog проверяет, что изолированный
 // лидер отклоняет команды сверх _maxUncommittedEntries с ошибкой
-// ErrTooManyUncommittedEntries. Срок проверки кворума увеличен до часа.
+// ErrTooManyUncommittedEntries. Чтобы лидер сохранил свою роль до конца
+// проверки, срок учёта ответов соседей увеличен до часа.
 func TestCheckQuorum_UncommittedLimitBoundsLog(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarnessWithOptions(t, 3, withCheckQuorumTimeout(time.Hour))
@@ -480,8 +480,8 @@ func TestCheckQuorum_BusyLeaderNoFalseStepDown(t *testing.T) {
 }
 
 // TestCheckQuorum_ContactRecordedOnFailedAEReply проверяет, что лидер
-// обновляет время последнего контакта с соседом даже при отказе
-// на запрос AppendEntries текущего терма.
+// отмечает контакт с соседом даже при отказе на запрос AppendEntries
+// текущего терма.
 func TestCheckQuorum_ContactRecordedOnFailedAEReply(t *testing.T) {
 	tracker := newCommitmentTracker(0, 1, -1, make(chan int, 1))
 	cm := &ConsensusModule{

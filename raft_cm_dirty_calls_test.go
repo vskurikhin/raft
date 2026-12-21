@@ -10,10 +10,11 @@ import (
 	"testing"
 )
 
-// TestDirtyMarkCallSites проверяет места вызова cm.dirty.mark и
-// cm.dirty.cancelInitial в файлах raft*.go, кроме тестов. Для каждой
-// из пяти причин ожидается одна отметка в заданном файле. Оба способа
-// восстановления состояния должны отменять начальный период.
+// TestDirtyMarkCallSites разбирает исходные файлы raft*.go, кроме тестовых,
+// и сверяет число и расположение вызовов cm.dirty.mark и cm.dirty.markAt.
+// Для каждой из пяти причин ожидается одна отметка в заданном файле.
+// Вызов cm.dirty.cancelInitial должен встретиться по одному разу в raft.go
+// и raft_cm_storage.go.
 func TestDirtyMarkCallSites(t *testing.T) {
 	// Ожидаемая карта: файл → множество групп его отметок.
 	want := map[string]map[string]bool{

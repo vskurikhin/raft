@@ -22,11 +22,11 @@ type mockTransportAE struct {
 	installCallCount atomic.Int32
 	delay            time.Duration
 	blockCh          chan struct{}
-	// gateBlockAfter / gateCh — гейт отправок AppendEntries: если gateCh задан,
-	// вызовы с callCount >= gateBlockAfter блокируются до закрытия gateCh.
-	// Используется для детерминированной фазовой проверки перерассылки: первая
-	// (синхронная) отправка проходит, вторая и последующие придерживаются, пока
-	// тест не освободит гейт.
+	// gateBlockAfter / gateCh — блокировка отправок AppendEntries: если
+	// gateCh задан, вызовы с callCount >= gateBlockAfter блокируются до
+	// закрытия gateCh. Используется для детерминированной фазовой проверки
+	// перерассылки: первая (синхронная) отправка проходит, вторая и
+	// последующие придерживаются, пока тест не освободит блокировку.
 	gateBlockAfter int32
 	gateCh         chan struct{}
 
@@ -68,7 +68,7 @@ func (m *mockTransportAE) AppendEntries(_ ServerID, args AppendEntriesArgs) (App
 		<-m.gateCh
 	}
 	if m.delay > 0 {
-		// poll-интервал condition-wait (не фиксированная пауза).
+		// фиксированная задержка вызова AppendEntries (имитация сети).
 		time.Sleep(m.delay)
 	}
 	if m.failReply {
@@ -136,17 +136,9 @@ func (m *mockTransportAE) DecodePeer(_ string) ServerAddress {
 	return ""
 }
 
-// TestLeaderSendAEs_Deduplication проверяет, что leaderSendAEs
-// запускает не более одной горутины на peer.
-//
-// Сценарий:
-//  1. ConsensusModule в состоянии Leader с inflightAE для peer 1.
-//  2. Установить inflightAE[1] = true (имитация активной горутины).
-//  3. Вызвать leaderSendAEs.
-//  4. Проверить, что AppendEntries НЕ вызван (дедупликация сработала).
-//  5. Сбросить inflightAE[1] = false.
-//  6. Вызвать leaderSendAEs.
-//  7. Проверить, что AppendEntries вызван (дедупликация разрешена).
+// TestLeaderSendAEs_Deduplication проверяет, что при установленном
+// флаге inflightAE лидер пропускает отправку соседу, а после сброса
+// флага следующий вызов leaderSendAEs приводит к отправке AppendEntries.
 func TestLeaderSendAEs_Deduplication(t *testing.T) {
 	mock := &mockTransportAE{}
 	cm := &ConsensusModule{
@@ -187,18 +179,18 @@ func TestLeaderSendAEs_Deduplication(t *testing.T) {
 	// Store — синхронная операция, отдельного ожидания не требуется.
 	cm.leaderState.inflightAE[1].Store(true)
 
-	// Вызвать leaderSendAEs — должен пропустить peer 1 (CAS=false).
+	// Вызвать leaderSendAEs — должен пропустить соседа 1 (CAS=false).
 	cm.leaderSendAEs()
 
-	// Негативный assert — budgeted negative window (классификация).
+	// Отрицательная проверка с временным окном.
 	// Бюджет выведен из протокольной константы DefaultHeartbeatTimeout:
-	// за интервал heartbeat сломанная дедупликация успела бы выполнить
+	// за интервал пульса сломанная дедупликация успела бы выполнить
 	// как минимум один AppendEntries.
 	//
-	// Инвариант окна: опрос НЕ доказывает отсутствия вызова — окно
+	// Инвариант окна: опрос не доказывает отсутствия вызова — окно
 	// осознанно временное и является единственным доступным способом
 	// проверить «ничего не произошло». Увеличение окна не усиливает
-	// assert, уменьшение — ослабляет его.
+	// проверку, уменьшение — ослабляет её.
 	// keep: timing — окно является предметом проверки в этом месте;
 	// наблюдаемого признака состояния здесь нет.
 	sleepMs(int(DefaultHeartbeatTimeout.Milliseconds()))
@@ -208,8 +200,8 @@ func TestLeaderSendAEs_Deduplication(t *testing.T) {
 	}
 
 	// Сбросить флаг — теперь leaderSendAEs должен запустить горутину.
-	// Позитивный assert — poll по наблюдаемому условию (calls >= 1)
-	// с дедлайном, а не фиксированная пауза.
+	// Ожидание наблюдаемого условия (calls >= 1) с лимитом времени,
+	// а не фиксированная пауза.
 	cm.leaderState.inflightAE[1].Store(false)
 	cm.leaderSendAEs()
 
@@ -223,13 +215,8 @@ func TestLeaderSendAEs_Deduplication(t *testing.T) {
 	}
 }
 
-// TestInflightAE_DeferReset проверяет, что leaderSendAEsToPeer
-// сбрасывает inflightAE[peerID] через defer при любом завершении.
-//
-// Сценарий:
-//  1. ConsensusModule в состоянии Leader, inflightAE[1] = true.
-//  2. Вызвать leaderSendAEsToPeer (mock transport с успешным ответом).
-//  3. После завершения проверить, что inflightAE[1] == false.
+// TestInflightAE_DeferReset проверяет, что после завершения
+// leaderSendAEsToPeer флаг inflightAE соседа сброшен.
 func TestInflightAE_DeferReset(t *testing.T) {
 	mock := &mockTransportAE{}
 	cm := &ConsensusModule{
@@ -279,18 +266,9 @@ func TestInflightAE_DeferReset(t *testing.T) {
 	}
 }
 
-// TestInflightAE_DeferResetOnSnapshotPath проверяет, что defer сбрасывает
-// inflightAE при выходе через путь снимка.
-//
-// Сценарий:
-//  1. ConsensusModule в состоянии Leader, lastSnapshotIndex = 3, журнал
-//     начинается после снимка (запись с индексом 4), nextIndex[1] = 3.
-//  2. Установить inflightAE[1] = true.
-//  3. Вызвать leaderSendAEsToPeer — предикат плана даёт _replicationSnapshot
-//     (prev = 2: 0 <= 2, 2 != lastSnapshotIndex = 3, 2 < first = 4), поэтому
-//     исполняется путь снимка (leaderSendSnapshot).
-//  4. Проверить, что InstallSnapshot действительно вызван (installCallCount
-//     >= 1) — путь снимка исполнен; после завершения inflightAE[1] == false.
+// TestInflightAE_DeferResetOnSnapshotPath проверяет вызов InstallSnapshot
+// и сброс флага inflightAE после отправки снимка. Предыдущая запись
+// с индексом 2 отсутствует в журнале, а граница снимка имеет индекс 3.
 func TestInflightAE_DeferResetOnSnapshotPath(t *testing.T) {
 	// Терм отправки AppendEntries в вызове теста — константа; сверяется с
 	// currentTerm приспособления ниже (терм отправки должен равняться currentTerm).
@@ -372,13 +350,8 @@ func TestInflightAE_DeferResetOnSnapshotPath(t *testing.T) {
 	}
 }
 
-// TestLeaderSendAEs_StateCheck проверяет, что leaderSendAEs
-// ничего не делает, если сервер не лидер.
-//
-// Сценарий:
-//  1. ConsensusModule в состоянии Follower.
-//  2. Вызвать leaderSendAEs.
-//  3. Проверить, что AppendEntries не вызван.
+// TestLeaderSendAEs_StateCheck проверяет, что вызов leaderSendAEs
+// у ведомого не приводит к отправке AppendEntries.
 func TestLeaderSendAEs_StateCheck(t *testing.T) {
 	mock := &mockTransportAE{}
 	cm := &ConsensusModule{
@@ -404,13 +377,8 @@ func TestLeaderSendAEs_StateCheck(t *testing.T) {
 	}
 }
 
-// TestInflightAE_NilSafe проверяет, что leaderSendAEs и
-// leaderSendAEsToPeer безопасны при nil в inflightAE.
-//
-// Сценарий:
-//  1. ConsensusModule с inflightAE = nil.
-//  2. Вызвать leaderSendAEs — не должно быть panic.
-//  3. Вызвать leaderSendAEsToPeer — не должно быть panic.
+// TestInflightAE_NilSafe проверяет, что leaderSendAEs и leaderSendAEsToPeer
+// завершаются без паники при inflightAE == nil.
 func TestInflightAE_NilSafe(t *testing.T) {
 	cm := &ConsensusModule{
 		leaderState: leaderState{
@@ -435,26 +403,15 @@ func TestInflightAE_NilSafe(t *testing.T) {
 	cm.leaderSendAEsToPeer(1, 1, 0, true)
 }
 
-// TestBecomeFollower_InflightAE_NilEntry проверяет, что becomeFollowerLocked
-// безопасна при наличии nil-элемента в inflightAE. Тот же защищённый
-// код используется и в defer блока runLeaderLoop при выходе из цикла
-// лидера, поэтому тест покрывает оба места сброса флагов.
-//
-// Сценарий:
-//  1. ConsensusModule в состоянии Leader, inflightAE = {1: nil, 2: true}.
-//     Элемент 1 (nil) имитирует peer, добавленного в конфигурацию, но
-//     не инициализированного через startStopReplicationLocked до момента
-//     завершения лидерства (реконфигурация не успела обработаться).
-//  2. Вызвать becomeFollowerLocked(1) — не должно быть panic: ранее вызов
-//     Store(false) на nil *atomic.Bool давал nil dereference.
-//  3. Проверить, что inflightAE[2] сброшен в false, а nil-элемент
-//     пропущен без паники.
+// TestBecomeFollower_InflightAE_NilEntry проверяет, что при переходе
+// в ведомые becomeFollowerLocked пропускает nil в карте inflightAE
+// и сбрасывает установленный флаг другого соседа.
 func TestBecomeFollower_InflightAE_NilEntry(t *testing.T) {
 	cm := &ConsensusModule{
 		leaderState: leaderState{
 			inflightAE: map[int]*atomic.Bool{
-				1: nil,              // peer вне конфигурации — элемент не инициализирован
-				2: new(atomic.Bool), // активный peer, флаг установлен
+				1: nil,              // сосед вне конфигурации — элемент не инициализирован
+				2: new(atomic.Bool), // активный сосед, флаг установлен
 			},
 		},
 		cmState: cmState{
@@ -482,15 +439,9 @@ func TestBecomeFollower_InflightAE_NilEntry(t *testing.T) {
 	}
 }
 
-// TestInflightAE_CASConcurrent проверяет, что atomic CAS
-// не вызывает data race при конкурентном доступе.
-//
-// Сценарий:
-//  1. Создать inflightAE с одним peer.
-//  2. Запустить 10 горутин, каждая делает CAS(false→true) и Store(false).
-//  3. Проверить, что нет panic и все операции завершаются.
-//
-// Запуск: только с -race флагом.
+// TestInflightAE_CASConcurrent запускает десять горутин, которые пытаются
+// установить общий флаг через CompareAndSwap и при успехе сбрасывают его.
+// Для обнаружения гонок данных тест запускают с параметром -race.
 func TestInflightAE_CASConcurrent(t *testing.T) {
 	flag := &atomic.Bool{}
 	var wg sync.WaitGroup
@@ -506,9 +457,8 @@ func TestInflightAE_CASConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
-// mockSnapshotStoreCfg — конфигурируемая реализация SnapshotStore для
-// тестов leaderSendSnapshot. Позволяет имитировать повреждённое хранилище:
-// nil-элемент в List(), пустой ID, ошибку List() и т.д.
+// mockSnapshotStoreCfg задаёт результаты вызовов List и Open
+// для проверки отправки снимков.
 type mockSnapshotStoreCfg struct {
 	SnapshotStore
 	listResult []*SnapshotMeta // результат List(); nil означает «снимков нет»
@@ -516,27 +466,18 @@ type mockSnapshotStoreCfg struct {
 	openMeta   *SnapshotMeta   // метаданные, возвращаемые Open()
 }
 
-// List возвращает предзаданный список снимков или ошибку.
+// List возвращает список снимков и ошибку, заданные в тесте.
 func (m *mockSnapshotStoreCfg) List() ([]*SnapshotMeta, error) {
 	return m.listResult, m.listErr
 }
 
-// Open возвращает предзаданные метаданные и пустой ридер — для проверки
-// корректности вызова важны лишь метаданные, содержимое не читается.
+// Open возвращает заданные в тесте метаданные и пустой поток данных.
 func (m *mockSnapshotStoreCfg) Open(_ string) (*SnapshotMeta, io.ReadCloser, error) {
 	return m.openMeta, io.NopCloser(bytes.NewReader(nil)), nil
 }
 
-// TestLeaderSendSnapshot_NilSnapshotStore проверяет, что leaderSendSnapshot
-// безопасна при nil-хранилище снимков.
-//
-// Сценарий:
-//  1. ConsensusModule в состоянии Leader, snapshotStore == nil.
-//  2. Вызвать leaderSendSnapshot — не должно быть panic.
-//  3. Проверить, что InstallSnapshot НЕ вызван.
-//
-// Функция выполняется в отдельной горутине (через leaderSendAEsToPeer),
-// поэтому паника здесь без recover() убила бы весь процесс.
+// TestLeaderSendSnapshot_NilSnapshotStore проверяет, что без хранилища
+// снимков leaderSendSnapshot завершается без вызова InstallSnapshot.
 func TestLeaderSendSnapshot_NilSnapshotStore(t *testing.T) {
 	transport := &mockTransportAE{}
 	cm := &ConsensusModule{
@@ -562,14 +503,8 @@ func TestLeaderSendSnapshot_NilSnapshotStore(t *testing.T) {
 	}
 }
 
-// TestLeaderSendSnapshot_NilMetaInList проверяет, что leaderSendSnapshot
-// безопасна, когда List() возвращает слайс с nil-элементом.
-//
-// Сценарий:
-//  1. snapshotStore.List() возвращает []*SnapshotMeta{nil}.
-//  2. Вызвать leaderSendSnapshot — не должно быть panic, иначе обращение
-//     snapshots[0].ID привело бы к nil dereference.
-//  3. Проверить, что InstallSnapshot НЕ вызван.
+// TestLeaderSendSnapshot_NilMetaInList проверяет, что при значении nil
+// в начале списка снимков лидер не вызывает InstallSnapshot.
 func TestLeaderSendSnapshot_NilMetaInList(t *testing.T) {
 	transport := &mockTransportAE{}
 	cm := &ConsensusModule{
@@ -596,14 +531,8 @@ func TestLeaderSendSnapshot_NilMetaInList(t *testing.T) {
 	}
 }
 
-// TestLeaderSendSnapshot_EmptyID проверяет, что leaderSendSnapshot
-// безопасна, когда snapshots[0].ID пуст.
-//
-// Сценарий:
-//  1. snapshotStore.List() возвращает снимок с пустым ID.
-//  2. Вызвать leaderSendSnapshot — не должно быть вызова snapshotStore.Open
-//     с некорректным ID (реализации хранилища могут паниковать на нём).
-//  3. Проверить, что InstallSnapshot НЕ вызван.
+// TestLeaderSendSnapshot_EmptyID проверяет, что при пустом идентификаторе
+// первого снимка лидер не вызывает InstallSnapshot.
 func TestLeaderSendSnapshot_EmptyID(t *testing.T) {
 	transport := &mockTransportAE{}
 	cm := &ConsensusModule{
@@ -630,18 +559,10 @@ func TestLeaderSendSnapshot_EmptyID(t *testing.T) {
 	}
 }
 
-// TestLeaderSendSnapshot_Success проверяет, что leaderSendSnapshot при
-// корректном хранилище отправляет InstallSnapshot и обновляет nextIndex
-// и matchIndex, а также уведомляет commitmentTracker
-// (симметрия с путём AE).
-//
-// Сценарий:
-//  1. snapshotStore.List() возвращает один снимок (Index=5, Term=2, Size=100).
-//  2. transport.InstallSnapshot возвращает Success=true, Term=1 — терм
-//     follower'а совпадает с термом запроса (реалистичный ответ).
-//  3. Проверить, что InstallSnapshot вызван ровно один раз.
-//  4. Проверить, что nextIndex[1] == 6, matchIndex[1] == 5 и
-//     commitmentTracker.matchIndex[1] == 5.
+// TestLeaderSendSnapshot_Success проверяет однократный вызов InstallSnapshot
+// и обновление индексов после успешного ответа. Для снимка с индексом 5
+// лидер устанавливает nextIndex в 6 и matchIndex в 5. В commitmentTracker
+// индекс соседа также становится равным 5.
 func TestLeaderSendSnapshot_Success(t *testing.T) {
 	transport := &mockTransportAE{replyTerm: 1}
 	tracker := newCommitmentTracker(0, 1, -1, make(chan int, 1))
@@ -683,19 +604,14 @@ func TestLeaderSendSnapshot_Success(t *testing.T) {
 	}
 }
 
-// TestLeaderSendSnapshot_InconsistentSuccessReplyGuard — защитная проверка
-// (страж) несогласованного ответа об успехе: сочетание Success:true, Term=1
-// при терме запроса 2 недостижимо от корректного соседа.
+// TestLeaderSendSnapshot_InconsistentSuccessReplyGuard проверяет, что
+// успешный ответ с неверным термом не меняет nextIndex, matchIndex
+// и индекс соседа в commitmentTracker.
 //
-// Производственный инвариант: при Success:true протокол гарантирует
-// равенство терма ответа терму запроса (reply.Term == term). Приведённое
-// ниже сочетание исключается этим инвариантом, поэтому тестовый сценарий
-// явно византийский: он проверяет, что защитная проверка не позволяет
-// несогласованному ответу изменить состояние репликации.
-//
-// Реалистичный сценарий (ответ из прошлого лидерства, когда узел снова стал
-// лидером другого терма) покрыт тестом
-// TestLeaderSendSnapshot_StaleTermReplyDoesNotResetFailures.
+// Тест намеренно моделирует византийский ответ с термом 1 на запрос
+// терма 2. У корректного соседа при Success == true терм ответа совпадает
+// с термом запроса. Успешную установку снимка с согласованными термами
+// проверяет TestLeaderSendSnapshot_Success.
 func TestLeaderSendSnapshot_InconsistentSuccessReplyGuard(t *testing.T) {
 	transport := &mockTransportAE{replyTerm: 1}
 	tracker := newCommitmentTracker(0, 2, -1, make(chan int, 1))
@@ -736,9 +652,10 @@ func TestLeaderSendSnapshot_InconsistentSuccessReplyGuard(t *testing.T) {
 	}
 }
 
-// TestLeaderSendSnapshot_SuccessNotLeader проверяет защиту от
-// запоздалого ответа после потери лидерства: при
-// state != Leader состояние репликации не изменяется.
+// TestLeaderSendSnapshot_SuccessNotLeader проверяет, что вызов
+// leaderSendSnapshot после потери лидерства сохраняет прежние значения
+// nextIndex, matchIndex и индекса соседа в commitmentTracker.
+// Узел уже стал ведомым, поэтому отправка прекращается до вызова транспорта.
 func TestLeaderSendSnapshot_SuccessNotLeader(t *testing.T) {
 	transport := &mockTransportAE{replyTerm: 1}
 	tracker := newCommitmentTracker(0, 1, -1, make(chan int, 1))
@@ -775,20 +692,10 @@ func TestLeaderSendSnapshot_SuccessNotLeader(t *testing.T) {
 	}
 }
 
-// TestLeaderSendSnapshot_StaleTermReplyDoesNotResetFailures проверяет, что
-// запоздавший успешный ответ InstallSnapshot чужого терма не применяется к
-// состоянию нового лидерства.
-//
-// Сценарий воспроизводит наблюдение стресс-прогона «matchIndex вырос, а
-// счётчик транспортных ошибок не сброшен»: узел был лидером терма 1, потерял
-// лидерство и снова стал лидером терма 3 со свежими картами репликации;
-// ответ на снимок, отправленный в терме 1, приходит после повторного
-// избрания.
-//
-//  1. Отправка выполняется в терме 1 (term=1), текущий терм узла — 3.
-//  2. Транспорт отвечает Success:true, Term:1.
-//  3. Проверить: nextIndex/matchIndex и индекс соседа в commitmentTracker не
-//     изменились, счётчик транспортных ошибок не сброшен.
+// TestLeaderSendSnapshot_StaleTermReplyDoesNotResetFailures проверяет,
+// что попытка отправить снимок от имени лидера терма 1 после избрания
+// в терме 3 не меняет индексы репликации и счётчик транспортных ошибок.
+// Проверка терма прерывает отправку до вызова InstallSnapshot.
 func TestLeaderSendSnapshot_StaleTermReplyDoesNotResetFailures(t *testing.T) {
 	transport := &mockTransportAE{replyTerm: 1}
 	tracker := newCommitmentTracker(0, 3, -1, make(chan int, 1))
@@ -832,9 +739,9 @@ func TestLeaderSendSnapshot_StaleTermReplyDoesNotResetFailures(t *testing.T) {
 	}
 }
 
-// newRejectionTestCM собирает литеральный CM-лидер для тестов обработки
-// отказа AppendEntries: nextIndex[1]=10, matchIndex[1]=5, журнал с
-// записями 9..10. Транспорт — mock с настраиваемым отказом.
+// newRejectionTestCM создаёт лидера для проверки отказов AppendEntries.
+// Журнал содержит записи 9 и 10. Для соседа 1 заданы nextIndex = 10
+// и matchIndex = 5.
 func newRejectionTestCM(transport *mockTransportAE) *ConsensusModule {
 	cm := &ConsensusModule{
 		leaderState: leaderState{
@@ -868,11 +775,12 @@ func newRejectionTestCM(transport *mockTransportAE) *ConsensusModule {
 	return cm
 }
 
-// TestLeaderSendAEsToPeer_RejectsImpossibleConflictIndex — тест 2:
-// mock-ответ Success:false ConflictIndex:0 ConflictTerm:-1 при известном
-// matchIndex[1]=5 (N > 0) — отказ невозможен, nextIndex не изменяется,
-// счётчик предохранителя увеличивается, InstallSnapshot не отправляется.
-// На HEAD до nextIndex стал бы 0 — тест падает.
+// TestLeaderSendAEsToPeer_RejectsImpossibleConflictIndex проверяет
+// защиту от противоречивого отказа. Сосед уже подтвердил запись 5,
+// поэтому ConflictIndex = 0 невозможен для корректного соседа.
+// Лидер учитывает отказ в счётчиках, сохраняет nextIndex и не отправляет
+// снимок. Допустимый отказ проверяет
+// TestLeaderSendAEsToPeer_AcceptsPlausibleRejection.
 func TestLeaderSendAEsToPeer_RejectsImpossibleConflictIndex(t *testing.T) {
 	mock := &mockTransportAE{failReply: true, failConflictIndex: 0, failConflictTerm: -1, replyTerm: 1}
 	cm := newRejectionTestCM(mock)
@@ -894,10 +802,9 @@ func TestLeaderSendAEsToPeer_RejectsImpossibleConflictIndex(t *testing.T) {
 	}
 }
 
-// TestLeaderSendAEsToPeer_AcceptsPlausibleRejection — контрольный случай
-// предохранителя: корректный отказ (ConflictIndex выше
-// matchIndex) НЕ отбраковывается — nextIndex обновляется штатно,
-// счётчик предохранителя остаётся нулевым.
+// TestLeaderSendAEsToPeer_AcceptsPlausibleRejection проверяет, что при
+// matchIndex = 5 лидер принимает отказ с ConflictIndex = 8, устанавливает
+// nextIndex в 8 и оставляет счётчик пропущенных отказов равным нулю.
 func TestLeaderSendAEsToPeer_AcceptsPlausibleRejection(t *testing.T) {
 	mock := &mockTransportAE{failReply: true, failConflictIndex: 8, failConflictTerm: -1, replyTerm: 1}
 	cm := newRejectionTestCM(mock)
@@ -912,12 +819,11 @@ func TestLeaderSendAEsToPeer_AcceptsPlausibleRejection(t *testing.T) {
 	}
 }
 
-// TestLeaderSendAEsToPeer_SnapshotPredicateBoundaries — граничные случаи
-// предиката «снимок или AE» (тест 3,):
-//   - prev == lastSnapshotIndex → AE (lookupTermLocked даёт lastSnapshotTerm
-//     по fallback);
-//   - prev == first → AE (запись физически в срезе);
-//   - prev == first-1 при first-1 != lastSnapshotIndex → снимок.
+// TestLeaderSendAEsToPeer_SnapshotPredicateBoundaries проверяет выбор RPC
+// по индексу предыдущей записи. На границе снимка и на первой записи
+// журнала лидер отправляет AppendEntries с термом из метаданных снимка
+// или из журнала соответственно. Если предыдущая запись находится между
+// ними, лидер отправляет InstallSnapshot.
 func TestLeaderSendAEsToPeer_SnapshotPredicateBoundaries(t *testing.T) {
 	tests := []struct {
 		name              string
@@ -957,8 +863,8 @@ func TestLeaderSendAEsToPeer_SnapshotPredicateBoundaries(t *testing.T) {
 			// replyTerm=1 (ответы AE обрабатываются); installReplyTerm=0 —
 			// ответ InstallSnapshot не совпадает с термом запроса, ветка
 			// обновления состояния репликации (и setMatch в
-			// commitmentTracker) пропускается — литеральный CM без трекера
-			// остаётся безопасным; проверяется только ветвление
+			// commitmentTracker) пропускается — собранный напрямую CM
+			// без трекера остаётся безопасным; проверяется только ветвление
 			// «снимок или AE».
 			mock := &mockTransportAE{
 				failReply: true, failConflictIndex: 0, failConflictTerm: -1,
@@ -1015,12 +921,9 @@ func TestLeaderSendAEsToPeer_SnapshotPredicateBoundaries(t *testing.T) {
 	}
 }
 
-// TestReplicationBackoffDelay_Clamp — проверка формулы задержки
-// delay = min(base·2^min(f,5), ceiling), где потолок вычисляется от базы:
-// max(_minReplicationBackoff, _replicationBackoffHeartbeats × base).
-// На умолчальном пульсе 33 мс потолок 30·33 = 990 < 1000 мс проходит через
-// нижнее ограничение и равен ровно 1000 мс; ступени f=1…5 —
-// 66/132/264/528/1000 мс.
+// TestReplicationBackoffDelay_Clamp проверяет рост задержки после
+// транспортных ошибок и её верхнюю границу при периодах пульса
+// 5, 33 и 100 мс.
 func TestReplicationBackoffDelay_Clamp(t *testing.T) {
 	if got := replicationBackoffDelay(DefaultHeartbeatTimeout, 0); got != 0 {
 		t.Fatalf("delay(0) = %v, want 0 (no backoff without failures)", got)
@@ -1035,7 +938,7 @@ func TestReplicationBackoffDelay_Clamp(t *testing.T) {
 		t.Fatalf("delay(50) = %v, want 1000ms (clamped ceiling)", got)
 	}
 
-	// Вычисляемый потолок на умолчании побитово равен нижнему ограничению:
+	// Вычисляемый потолок на умолчании равен нижнему ограничению:
 	// на f=5 и f=6 экспонента упирается в ровно 1000 мс.
 	if got := replicationBackoffDelay(DefaultHeartbeatTimeout, 5); got != 1000*time.Millisecond {
 		t.Fatalf("delay(DefaultHB, 5) = %v, want bitwise 1000ms", got)
@@ -1058,7 +961,7 @@ func TestReplicationBackoffDelay_Clamp(t *testing.T) {
 
 	// При базе MaxHeartbeatTimeout (100 мс — верх диапазона ValidateTiming)
 	// потолок 30·100 = 3000 мс связывает экспоненту на f=5:
-	// ступени 200/400/800/1600 мс, потолок побитово 3000 мс.
+	// ступени 200/400/800/1600 мс, потолок ровно 3000 мс.
 	baseMax := MaxHeartbeatTimeout
 	stepsMax := []time.Duration{200, 400, 800, 1600}
 	for i, want := range stepsMax {
@@ -1075,10 +978,9 @@ func TestReplicationBackoffDelay_Clamp(t *testing.T) {
 	}
 }
 
-// TestReplicationBackoff_LogicalRejectionsDoNotBackoff — тест 3:
-// пир доступен, но отвечает Success:false → задержка повторов не активируется,
-// частота попыток прежняя (каждый вызов доходит до транспорта),
-// replFailures остаётся нулевым.
+// TestReplicationBackoff_LogicalRejectionsDoNotBackoff проверяет,
+// что отказ соседа на AppendEntries не увеличивает счётчик транспортных
+// ошибок и не задерживает следующую попытку.
 func TestReplicationBackoff_LogicalRejectionsDoNotBackoff(t *testing.T) {
 	mock := &mockTransportAE{failReply: true, failConflictIndex: 0, failConflictTerm: -1, replyTerm: 1}
 	cm := &ConsensusModule{
@@ -1124,10 +1026,8 @@ func TestReplicationBackoff_LogicalRejectionsDoNotBackoff(t *testing.T) {
 	}
 }
 
-// TestReplicationBackoff_LeaderStateReinitialized — тест 4:
-// жизненный цикл полей задержки повторов строго следует роли Leader: startLeaderLocked
-// пересоздаёт карты replFailures/lastAttempt (утечки записей прошлого
-// лидерства исключены).
+// TestReplicationBackoff_LeaderStateReinitialized проверяет, что после
+// вызова startLeaderLocked карты replFailures и lastAttempt пусты.
 func TestReplicationBackoff_LeaderStateReinitialized(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1174,15 +1074,10 @@ func TestReplicationBackoff_LeaderStateReinitialized(t *testing.T) {
 	}
 }
 
-// TestReplicationBackoff_SkipsTransportAndDoesNotRecordAttempt — при активной
-// задержке повторов попытка репликации на соседа пропускается: транспорт не
-// вызывается, а момент последней попытки не обновляется.
-//
-// Защищаемый инвариант: задержка повторов вычисляется сравнением текущего
-// времени с моментом последней реальной попытки. Если бы момент попытки
-// обновлялся и на пути пропуска, каждый пульс сдвигал бы его вперёд, условие
-// пропуска стало бы вечно истинным, и сосед не получал бы ни AppendEntries,
-// ни снимок до смены лидера.
+// TestReplicationBackoff_SkipsTransportAndDoesNotRecordAttempt проверяет,
+// что во время задержки лидер пропускает отправку и сбрасывает inflightAE.
+// Счётчик ошибок и время последней попытки остаются прежними, поэтому
+// очередной пульс не продлевает задержку.
 func TestReplicationBackoff_SkipsTransportAndDoesNotRecordAttempt(t *testing.T) {
 	mock := &mockTransportAE{}
 	cm := &ConsensusModule{
@@ -1238,15 +1133,10 @@ func TestReplicationBackoff_SkipsTransportAndDoesNotRecordAttempt(t *testing.T) 
 	}
 }
 
-// TestLeaderSendAEsToPeer_HigherTermStepsDown — ответ соседа с бо́льшим термом
-// переводит лидера в ведомого: терм обновляется, голос сбрасывается,
-// состояние репликации не изменяется.
-//
-// becomeFollowerLocked вызывается под удерживаемой cm.mu: внутри она порождает
-// горутину таймера выборов, а контракт порождения требует, чтобы проверка
-// «узел не остановлен» и регистрация горутины выполнялись под одной
-// блокировкой. Поэтому тест держит открытыми каналы завершения и завершает
-// порождённую горутину через Stop().
+// TestLeaderSendAEsToPeer_HigherTermStepsDown проверяет, что при получении
+// ответа с большим термом лидер становится ведомым, обновляет терм
+// и сбрасывает голос. Индексы репликации сохраняются, флаг inflightAE
+// сбрасывается.
 func TestLeaderSendAEsToPeer_HigherTermStepsDown(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1315,14 +1205,10 @@ func TestLeaderSendAEsToPeer_HigherTermStepsDown(t *testing.T) {
 	}
 }
 
-// TestReplicationBackoff_TransportErrorIncrementsFailures — зеркальный случай
-// к отказу ведомого: транспортная ошибка включает задержку повторов, тогда как
-// логический отказ (Success: false) её не включает.
-//
-// Момент попытки фиксируется до обращения к транспорту, поэтому он заполнен
-// даже при ошибке; состояние репликации при этом не изменяется, а счётчик
-// отказов AppendEntries не растёт — транспортная ошибка отказом ведомого
-// не является.
+// TestReplicationBackoff_TransportErrorIncrementsFailures проверяет, что
+// при транспортной ошибке лидер учитывает попытку отправки и увеличивает
+// счётчик ошибок. Индексы репликации и число отказов AppendEntries
+// не меняются, флаг inflightAE сбрасывается.
 func TestReplicationBackoff_TransportErrorIncrementsFailures(t *testing.T) {
 	mock := &mockTransportAE{aeErr: errors.New("transport unavailable")}
 	cm := newRejectionTestCM(mock)
@@ -1350,22 +1236,14 @@ func TestReplicationBackoff_TransportErrorIncrementsFailures(t *testing.T) {
 	}
 }
 
-// TestLeaderSendAEsToPeer_StaleReplyDoesNotMutateState — запоздавший ответ не
-// изменяет состояние репликации.
+// TestLeaderSendAEsToPeer_StaleReplyDoesNotMutateState проверяет, что
+// при несогласованном ответе или после потери лидерства индексы
+// репликации сохраняются, а флаг inflightAE сбрасывается.
 //
-// Первый подслучай — защитная проверка (страж) несогласованного ответа об
-// успехе: reply.Term = 0 < терма отправки 1 при Success:true недостижим от
-// корректного соседа. Производственный инвариант: при Success:true терм
-// ответа равен терму запроса (и не меньше терма отправки). Сочетание ниже
-// исключается этим инвариантом, поэтому тестовый сценарий явно византийский:
-// он проверяет, что защитная проверка не даёт несогласованному ответу
-// изменить состояние репликации. Реалистичный сценарий (успех ответа из
-// прежнего лидерства, когда узел снова стал лидером другого терма) покрыт
-// тестом TestLeaderSendAEsToPeer_StaleTermSuccessDoesNotApply.
-//
-// Второй подслучай — ответ, пришедший после утраты лидерства: узел больше не
-// лидер, состояние репликации не изменяется. Иначе nextIndex и matchIndex
-// нового лидера откатились бы к значениям прошлого терма.
+// Первый случай намеренно моделирует византийский ответ с термом 0
+// на запрос терма 1. У корректного соседа при Success == true терм ответа
+// совпадает с термом запроса. Запоздалый ответ после повторного избрания
+// проверяет TestLeaderSendAEsToPeer_StaleTermSuccessDoesNotApply.
 func TestLeaderSendAEsToPeer_StaleReplyDoesNotMutateState(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -1408,15 +1286,10 @@ func TestLeaderSendAEsToPeer_StaleReplyDoesNotMutateState(t *testing.T) {
 	}
 }
 
-// TestLeaderSendAEsToPeer_StaleTermSuccessDoesNotApply проверяет, что успешный
-// ответ AppendEntries, отправленный в прежнем терме, не применяется к
-// состоянию нового лидерства.
-//
-// Сценарий: узел отправил AppendEntries в терме 1, затем потерял лидерство и
-// снова стал лидером — текущий терм 3. Успешный ответ терма 1 приходит после
-// повторного избрания: и nextIndex/matchIndex, и счётчик транспортных ошибок
-// остаются нетронутыми (recordPeerReplyLocked сверяет текущий терм, ветка
-// применения обязана сверять его так же).
+// TestLeaderSendAEsToPeer_StaleTermSuccessDoesNotApply проверяет, что
+// успешный ответ AppendEntries терма 1 после избрания лидера в терме 3
+// не меняет nextIndex, matchIndex и счётчик транспортных ошибок.
+// Флаг inflightAE сбрасывается.
 func TestLeaderSendAEsToPeer_StaleTermSuccessDoesNotApply(t *testing.T) {
 	mock := &mockTransportAE{replyTerm: 1}
 	cm := newRejectionTestCM(mock)

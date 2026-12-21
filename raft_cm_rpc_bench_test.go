@@ -6,26 +6,21 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/store"
 )
 
-// Размер базового журнала ведомого во всех трёх формах бенчмарка и размер
-// батча записей, приписываемых в форме с записями. Значения фиксированы,
-// чтобы база «до» и последующие измерения сравнивались при одинаковом
-// состоянии приспособления.
+// Исходный размер журнала ведомого и число записей в добавляемой группе
+// фиксированы, чтобы результаты замеров можно было сравнивать.
 const (
 	benchAppendInitialLog = 100
 	benchAppendBatch      = 16
 )
 
-// benchAppendData — небольшая полезная нагрузка записей батча.
-// Содержимое данных не влияет на измеряемый путь обработчика:
-// записи типа LogCommand не разбираются и не применяются.
+// benchAppendData содержит данные каждой добавляемой команды.
+// В ходе замера ведомый сохраняет команды без их применения.
 var benchAppendData = []byte("cmd")
 
-// newAppendEntriesBenchCM собирает ведомого с журналом из n записей
-// (индексы 1..n, терм 1, тип LogCommand) прямой инициализацией структуры,
-// без запущенных горутин. Индекс фиксации равен последнему индексу журнала,
-// поэтому LeaderCommit, не превосходящий его, не продвигает индекс фиксации,
-// и путь processLogs не входит. Приспособление повторяет поля ведомого из
-// тестов обработчика и не содержит недостижимых сочетаний.
+// newAppendEntriesBenchCM создаёт ведомого без запуска горутин.
+// Журнал содержит n записей LogCommand терма 1 с индексами от 1 до n.
+// Индекс фиксации равен n, поэтому при LeaderCommit ≤ n обработчик
+// не вызывает processLogs.
 func newAppendEntriesBenchCM(n int) *ConsensusModule {
 	cm := &ConsensusModule{}
 	cm.storage = store.NewMapStorage()
@@ -54,10 +49,8 @@ func newAppendEntriesBenchCM(n int) *ConsensusModule {
 	return cm
 }
 
-// makeAppendEntriesBatch формирует батч из n записей в терме term, начиная
-// с индекса startIndex. Используется как подготовка на итерацию в форме
-// с записями: батч пересоздаётся каждый раз, чтобы каждая итерация
-// выполняла настоящую вставку в журнал.
+// makeAppendEntriesBatch создаёт n записей терма term.
+// Индексы идут подряд, начиная с startIndex.
 func makeAppendEntriesBatch(startIndex, n, term int) []LogEntry {
 	entries := make([]LogEntry, n)
 	for i := range entries {
@@ -71,11 +64,9 @@ func makeAppendEntriesBatch(startIndex, n, term int) []LogEntry {
 	return entries
 }
 
-// BenchmarkCMAppendEntriesHeartbeat измеряет обработчик AppendEntries на
-// ведомом в ветке пульса: PrevLogIndex/PrevLogTerm совпадают с концом
-// журнала, батч записей пуст, LeaderCommit не продвигает индекс фиксации,
-// поэтому путь processLogs не входит. Измеряемый вызов — экспортируемый
-// обработчик cm.AppendEntries(args, &reply).
+// BenchmarkCMAppendEntriesHeartbeat измеряет время обработки пульса
+// на ведомом. Запрос AppendEntries без записей указывает на конец
+// журнала и не продвигает индекс фиксации.
 func BenchmarkCMAppendEntriesHeartbeat(b *testing.B) {
 	cm := newAppendEntriesBenchCM(benchAppendInitialLog)
 	args := AppendEntriesArgs{
@@ -95,13 +86,10 @@ func BenchmarkCMAppendEntriesHeartbeat(b *testing.B) {
 	}
 }
 
-// BenchmarkCMAppendEntriesEntries измеряет обработчик AppendEntries на
-// ведомом с приписыванием батча записей фиксированного размера
-// (benchAppendBatch). Батч пересоздаётся на каждой итерации, а журнал
-// возвращается к базовому состоянию вне измеряемого пути, чтобы каждая
-// итерация выполняла настоящую вставку и при этом журнал не рос
-// неограниченно (иначе перекодирование журнала в постоянном хранилище
-// доминировало бы над измеряемым эффектом).
+// BenchmarkCMAppendEntriesEntries измеряет время добавления группы
+// из benchAppendBatch записей на ведомом через AppendEntries.
+// Перед каждым вызовом исходный журнал восстанавливается и группа
+// формируется заново. Время подготовки исключено из замера.
 func BenchmarkCMAppendEntriesEntries(b *testing.B) {
 	cm := newAppendEntriesBenchCM(benchAppendInitialLog)
 	baseLog := cm.cmState.log

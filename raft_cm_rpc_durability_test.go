@@ -192,8 +192,9 @@ func TestAppendEntries_LogDurableWithCommitAdvance(t *testing.T) {
 	}
 }
 
-// TestAppendEntries_HeartbeatNoWrites проверяет, что пульс без записей и без
-// продвижения индекса фиксации не выполняет записей на диск.
+// TestAppendEntries_HeartbeatNoWrites проверяет, что пульс без записей
+// и без продвижения индекса фиксации не меняет содержимое log.dat
+// и не приводит к записи пакета сохранения состояния.
 func TestAppendEntries_HeartbeatNoWrites(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -221,9 +222,9 @@ func TestAppendEntries_HeartbeatNoWrites(t *testing.T) {
 	}
 }
 
-// TestAppendEntries_SingleWriteWithCommitAdvance проверяет, что приём записей
-// вместе с продвижением индекса фиксации выполняет ровно одну запись на диск,
-// несмотря на несколько вызовов сохранения состояния в одном обработчике.
+// TestAppendEntries_SingleWriteWithCommitAdvance проверяет, что при приёме
+// записи и одновременном продвижении индекса фиксации хранилище записывает
+// ровно один пакет сохранения состояния.
 func TestAppendEntries_SingleWriteWithCommitAdvance(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 

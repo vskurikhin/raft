@@ -6,9 +6,9 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// runRPCReader — горутина, читающая входящие RPC-запросы из транспорта
-// и отправленная их по типу команды. Ответ отправляется через RespChan.
-// Завершает работу при закрытии shutdownCh.
+// runRPCReader принимает входящие RPC и передаёт их обработчику.
+// Завершает работу при закрытии входного канала транспорта
+// или получении сигнала остановки узла.
 func (cm *ConsensusModule) runRPCReader() {
 	consumer := cm.transport.Consumer()
 	for {
@@ -24,9 +24,9 @@ func (cm *ConsensusModule) runRPCReader() {
 	}
 }
 
-// handleRPC отправляет один RPC-запрос по типу команды и отправляет ответ.
-// Ответ отправляется с защитой от закрытого канала (select/default).
-// timeoutNow и handleInstallSnapshot сами управляют RespChan.
+// handleRPC выбирает обработчик по типу команды и передаёт ответ
+// в respondRPC. Обработчики timeoutNow и handleInstallSnapshot
+// отправляют ответ самостоятельно.
 func (cm *ConsensusModule) handleRPC(rpc RPC) {
 	if traceEnabled(_traceLevelReplication) {
 		cm.traceLogf("handleRPC: %T", rpc.Command)
@@ -54,9 +54,9 @@ func (cm *ConsensusModule) handleRPC(rpc RPC) {
 	}
 }
 
-// respondRPC отправляет ответ через rpc.RespChan с защитой от закрытого канала.
-// Если канал закрыт или получатель недоступен — ответ теряется, что допустимо
-// при разрыве соединения.
+// respondRPC отправляет ответ через rpc.RespChan без ожидания.
+// Если отправка потребовала бы ожидания, ответ пропускается.
+// Канал должен оставаться открытым.
 func (cm *ConsensusModule) respondRPC(rpc RPC, reply any, err error) {
 	select {
 	case rpc.RespChan <- RPCResponse{Reply: reply, Error: err}:
@@ -283,8 +283,7 @@ func (cm *ConsensusModule) appendMatchingEntriesLocked(
 func (cm *ConsensusModule) buildConflictReplyLocked(args *AppendEntriesArgs, reply *AppendEntriesReply) {
 	// Не найдено совпадение для PrevLogIndex/PrevLogTerm.
 	if args.PrevLogIndex > cm.cmState.lastLogIndex {
-		// Нижняя граница по границе снимка
-		// follower никогда не
+		// Нижняя граница по границе снимка: ведомый никогда не
 		// запрашивает записи, покрытые его собственным снимком.
 		// Обе величины совпадают; правило —
 		// дополнительная линия защиты.
@@ -404,17 +403,16 @@ func (cm *ConsensusModule) RequestVote(args RequestVoteArgs, reply *RequestVoteR
 	return nil
 }
 
-// RequestPreVote обрабатывает входящий PreVote RPC (§4 Pre-Vote).
+// RequestPreVote обрабатывает запрос предварительного голосования.
+// Узел отклоняет запрос, если отправитель не имеет права голоса,
+// предложенный терм меньше текущего или журнал отправителя устарел.
 //
-// В отличие от RequestVote:
-//   - НЕ меняет votedFor, currentTerm
-//   - НЕ сохраняет состояние на диск
-//   - НЕ переводит в Follower при args.Term > cm.cmState.currentTerm
-//   - Добавляет проверку: знает ли получатель о действующем лидере
+// Если известен момент последнего контакта с лидером, узел заново
+// выбирает лимит времени ожидания выборов. Запрос от другого узла
+// отклоняется, если с момента контакта прошло меньше этого времени.
 //
-// PreVote использует ту же log-safety проверку, что и RequestVote (§5.4.1).
-// Если получатель недавно получал heartbeat от лидера или отстаёт по логу —
-// PreVote отклоняется, чтобы предотвратить лишние выборы.
+// Предварительное голосование не меняет текущий терм, роль узла
+// и отданный голос. Состояние не сохраняется.
 func (cm *ConsensusModule) RequestPreVote(args RequestPreVoteArgs, reply *RequestPreVoteReply) error {
 	startTimeNow := time.Now()
 	defer func() { cm.latency.requestPreVote.observe(time.Since(startTimeNow)) }()
@@ -438,8 +436,9 @@ func (cm *ConsensusModule) RequestPreVote(args RequestPreVoteArgs, reply *Reques
 	}
 
 	// Отклоняем PreVote, если отправитель не является голосующим в текущей
-	// конфигурации. Это defense-in-depth: runPreCandidate уже фильтрует
-	// голосующих на стороне отправителя, но получатель тоже должен проверять.
+	// конфигурации. Это защита в несколько слоёв: runPreCandidate уже
+	// фильтрует голосующих на стороне отправителя, но получатель тоже
+	// должен проверять.
 	if !hasVote(cm.cmState.configurations.latest, args.GetRPCHeader().ServerID) {
 		if traceEnabled(_traceLevelPreVote) {
 			cm.traceLogfLocked("... RequestPreVote denied: not a voter")
@@ -469,8 +468,8 @@ func (cm *ConsensusModule) RequestPreVote(args RequestPreVoteArgs, reply *Reques
 	}
 
 	// Отклоняем PreVote, если недавно был контакт с лидером (leaderLastContact
-	// обновлён в пределах election timeout). Это предотвращает выборы при
-	// кратковременных сетевых сбоях — кандидат явно не актуальный лидер.
+	// обновлён в пределах лимита времени выборов). Это предотвращает выборы
+	// при кратковременных сетевых сбоях — кандидат явно не актуальный лидер.
 	if !cm.cmState.leaderLastContact.IsZero() {
 		leaderKnown := time.Since(cm.cmState.leaderLastContact) < cm.electionTimeoutLocked()
 		if leaderKnown && args.GetRPCHeader().ServerID != cm.cmState.leaderID {
