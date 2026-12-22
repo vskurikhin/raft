@@ -810,9 +810,8 @@ func guardIdentNamed(expr ast.Expr, name string) bool {
 	return ok && id.Name == name
 }
 
-// guardEnqueueCallStmt сообщает, является ли оператор единственным
-// выражением прямого вызова cm.<name>(_traceWriter, …): постановочный
-// вызов обёртки с процессным писателем первым аргументом.
+// guardEnqueueCallStmt проверяет, что оператор представляет собой
+// прямой вызов cm.<name>(_traceWriter, …).
 func guardEnqueueCallStmt(stmt ast.Stmt, name string) bool {
 	expr, ok := stmt.(*ast.ExprStmt)
 	if !ok {
@@ -850,7 +849,7 @@ func guardCMMuCall(expr ast.Expr, name string) bool {
 	return true
 }
 
-// guardUnconditionalLockStmt сообщает, что тело начинается с безусловного
+// guardUnconditionalLockStmt сообщает, начинается ли тело с безусловного
 // захвата cm.mu и отложенного снятия сразу после него.
 func guardUnconditionalLockStmt(body *ast.BlockStmt) bool {
 	if body == nil || len(body.List) < 2 {
@@ -864,7 +863,7 @@ func guardUnconditionalLockStmt(body *ast.BlockStmt) bool {
 	return ok && guardCMMuCall(unlock.Call, "Unlock")
 }
 
-// guardSoleEnqueueStmt сообщает, что блок завершается ровно одним прямым
+// guardSoleEnqueueStmt сообщает, завершается ли блок ровно одним прямым
 // вызовом cm.<name>(_traceWriter, …): последний оператор — этот вызов,
 // и других таких вызовов в блоке нет. Для тела traceLogf это допускает
 // захват и отложенное снятие блокировки перед единственной постановкой.
@@ -904,10 +903,11 @@ func guardBlockHasConditional(block *ast.BlockStmt) bool {
 }
 
 // checkTraceWrapperBodies проверяет контракт тел трёх обёрток
-// трассировки: traceLogf — входная проверка level < _traceCM и
-// единственный прямой вызов enqueueTraceLocked; Locked-хелперы — один
-// вызов enqueue-метода без условных операторов. Тела проверяются
-// отдельными правилами, а не счётчиком прикладных мест.
+// трассировки: traceLogf — безусловный захват cm.mu, отложенное снятие
+// и единственный прямой вызов enqueueTraceLocked без условных
+// операторов; Locked-хелперы — один вызов enqueue-метода без условных
+// операторов. Тела проверяются отдельными правилами, а не счётчиком
+// прикладных мест.
 func checkTraceWrapperBodies(pkg *guardPackage) []string {
 	var errs []string
 
@@ -1072,8 +1072,9 @@ func guardGuardKVCondition(cond ast.Expr) bool {
 	return ok && lit.Kind == token.INT && lit.Value == "0"
 }
 
-// checkKVTraceGuards проверяет пять обёрнутых elapsed-мест и шесть
-// необёрнутых вызовов KV-трассировки.
+// checkKVTraceGuards проверяет, что каждый из пяти вызовов трассировки
+// с длительностью операции стоит один в блоке if _traceKV > 0, а
+// остальные пять вызовов выполняются без этой проверки.
 func checkKVTraceGuards(t *testing.T) []string {
 	t.Helper()
 	calls := collectKVTraceCalls(t, filepath.Join("pkg", "kvservice", "kvservice.go"))
@@ -1113,8 +1114,9 @@ func checkKVTraceGuards(t *testing.T) []string {
 	return errs
 }
 
-// TestTraceGuards — постоянный AST-гейт guards, тел обёрток, прямых
-// enqueue-вызовов и ссылочных аргументов.
+// TestTraceGuards — постоянная проверка по AST: защитные проверки мест
+// трассировки, тела обёрток, прямые enqueue-вызовы и ссылочные
+// аргументы.
 func TestTraceGuards(t *testing.T) {
 	pkg := parseGuardPackage(t)
 	places := collectGuardPlaces(pkg)
@@ -1173,8 +1175,8 @@ func TestTraceGuards(t *testing.T) {
 	})
 }
 
-// guardProbeWrongLevel подменяет уровень в guard первого асинхронного
-// вызова: место обязано выпасть из эталонного реестра уровней и форматов.
+// guardProbeWrongLevel подменяет уровень в guard первого места traceLogf:
+// место обязано выпасть из эталонного реестра уровней и форматов.
 func guardProbeWrongLevel(_ *guardPackage, places []*guardPlace) (func(), bool) {
 	return guardProbeGuardLevelMutation(places, "traceLogf")
 }
@@ -1209,9 +1211,9 @@ func guardProbeGuardLevelMutation(places []*guardPlace, callee string) (func(), 
 	return nil, false
 }
 
-// guardProbeOldSignatureW возвращает первому месту traceLogf первый
-// аргумент-уровень старой сигнатуры: формат места обязан перестать
-// совпадать с эталонным реестром.
+// guardProbeOldSignatureW возвращает первому месту traceLogf
+// аргумент-уровень старой сигнатуры первым аргументом: формат места
+// обязан перестать совпадать с эталонным реестром.
 func guardProbeOldSignatureW(_ *guardPackage, places []*guardPlace) (func(), bool) {
 	return guardProbeOldSignature(places, "traceLogf")
 }
@@ -1260,7 +1262,7 @@ func guardProbePlainNoUnlock(pkg *guardPackage, _ []*guardPlace) (func(), bool) 
 	})
 }
 
-// guardProbePlainLevelCheck возвращает сравнение уровня в тело traceLogf:
+// guardProbePlainLevelCheck вставляет в тело traceLogf сравнение уровня:
 // условный оператор с порогом обязан быть отвергнут правилом тела.
 func guardProbePlainLevelCheck(pkg *guardPackage, _ []*guardPlace) (func(), bool) {
 	return guardProbePlainBodyMutation(pkg, func(list []ast.Stmt) []ast.Stmt {
@@ -1308,8 +1310,8 @@ func guardProbeWrongBranch(_ *guardPackage, places []*guardPlace) (func(), bool)
 }
 
 // guardProbeNewMapAsync добавляет ссылочный аргумент (карту) в
-// асинхронный вызов: тип нового выражения отсутствует, гейт обязан
-// отвергнуть и это, и чтение ссылки.
+// асинхронный вызов: у нового выражения нет типа, проверка обязана
+// отклонить место — чтение ссылки в асинхронном вызове запрещено.
 func guardProbeNewMapAsync(_ *guardPackage, places []*guardPlace) (func(), bool) {
 	for _, place := range places {
 		if place.callee != "traceLogf" || place.guardKind != "traceEnabled" {

@@ -10,7 +10,9 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// initAtomicSnapshots вызывается до горутин и любых новых Create.
+// initAtomicSnapshots включает управляемое хранение снимков, если
+// хранилище задано. Режим включают до первого вызова Create и запуска
+// горутин. Отключить его нельзя.
 func (cm *ConsensusModule) initAtomicSnapshots() error {
 	if IsNilInterface(cm.snapshotStore) {
 		return nil
@@ -90,8 +92,11 @@ func (cm *ConsensusModule) restoreAtomicSnapshot() error {
 	return nil
 }
 
-// openSnapshotForSend удерживает snapshotMu только на выборе и Open.
-// После возврата reader принадлежит вызывающему до окончания сети.
+// openSnapshotForSend выбирает и открывает снимок под защитой snapshotMu.
+// При атомарном сохранении состояния метод также сверяет метаданные
+// снимка с сохранённой ссылкой. Блокировка снимается до отправки.
+// Вызывающий код обязан закрыть полученный поток даже при ошибке
+// подготовки запроса InstallSnapshot.
 func (cm *ConsensusModule) openSnapshotForSend(term int) (*SnapshotMeta, io.ReadCloser, error) {
 	cm.snapshotMu.Lock()
 	defer cm.snapshotMu.Unlock()
@@ -121,7 +126,7 @@ func (cm *ConsensusModule) openSnapshotForSend(term int) (*SnapshotMeta, io.Read
 	return meta, reader, nil
 }
 
-//nolint:nilnil // nil без ошибки обозначает legacy-выбор через List.
+//nolint:nilnil // nil без ошибки означает выбор через List в режиме без атомарного состояния.
 func (cm *ConsensusModule) snapshotReferenceForSend(term int) (*SnapshotMeta, error) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
@@ -138,7 +143,9 @@ func (cm *ConsensusModule) snapshotReferenceForSend(term int) (*SnapshotMeta, er
 	return &copied, nil
 }
 
-// reapActiveSnapshot вызывается внутри snapshotMu, после успешного WAL.
+// reapActiveSnapshot поручает хранилищу удалить устаревшие снимки,
+// сохранив активный. Вызывается под защитой snapshotMu. Если управляемое
+// хранение снимков отключено, метод возвращает nil без очистки.
 func (cm *ConsensusModule) reapActiveSnapshot() error {
 	if cm.managedSnapshots == nil {
 		return nil

@@ -10,15 +10,14 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// stressIterationBudget — граница одной итерации стресс-тестов:
-// нормальная итерация укладывается в секунды; превышение означает
-// зависание (deadlock), которое по AC обязано быть FAIL
-// (deadlock проявляется зависанием, а не паникой).
+// stressIterationBudget ограничивает время одной итерации
+// стресс-теста. Превышение лимита может указывать на взаимную
+// блокировку.
 const stressIterationBudget = 30 * time.Second
 
-// TestStopRepeatedAndParallel — постусловие идемпотентного Stop()
-// любой возврат из Stop(), включая повторный и параллельный,
-// гарантирует завершение всех горутин CM.
+// TestStopRepeatedAndParallel проверяет, что четыре одновременных
+// вызова Stop одного узла и последующий повторный вызов завершаются
+// без зависания.
 func TestStopRepeatedAndParallel(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -40,9 +39,8 @@ func TestStopRepeatedAndParallel(t *testing.T) {
 	h.cluster[0].Stop()
 }
 
-// TestStopDuringReplication — стресс: Stop() одновременно с активной
-// репликацией/выборами. Прогоняется через -count=100; нет паники
-// WaitGroup и зависаний (критерий завершения — R-N11).
+// TestStopDuringReplication проверяет параллельную остановку всех
+// узлов, пока отдельная горутина продолжает отправлять команды лидеру.
 func TestStopDuringReplication(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -85,10 +83,10 @@ func TestStopDuringReplication(t *testing.T) {
 	submitWG.Wait()
 }
 
-// TestHarnessShutdownCrashRestartStress — стресс 100×
-// NewHarness→Shutdown и CrashPeer→RestartPeer→Shutdown. Прогон обязан
-// завершаться в пределах таймаута теста; зависание = FAIL (R-N11 —
-// deadlock по / проявляется зависанием, а не паникой).
+// TestHarnessShutdownCrashRestartStress выполняет 100 итераций с
+// отдельным лимитом времени на каждую. Если лидер найден, тест
+// отправляет ему команду, останавливает и заново запускает ведомый
+// узел, затем вызывает Shutdown.
 func TestHarnessShutdownCrashRestartStress(t *testing.T) {
 	const iterations = 100
 	for i := 0; i < iterations; i++ {
@@ -114,10 +112,10 @@ func TestHarnessShutdownCrashRestartStress(t *testing.T) {
 	}
 }
 
-// TestJoinFiniteWhenReceiverStopped — порядок Stop/Close:
-// CM-получатель остановлен, его транспорт открыт; отправитель
-// шлёт AE. Enqueue-timeout делает блокировку отправителя конечной
-// (≤ t.timeout), поэтому join в Stop() конечен при любом порядке вызовов.
+// TestJoinFiniteWhenReceiverStopped проверяет отправку AppendEntries
+// после остановки получателя с открытым транспортом. Вызов должен
+// вернуть contract.ErrEnqueueTimeout за время не более
+// 2*_inmemRPCTimeout. Затем тест останавливает отправителя.
 func TestJoinFiniteWhenReceiverStopped(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 2)
@@ -140,10 +138,9 @@ func TestJoinFiniteWhenReceiverStopped(t *testing.T) {
 	h.cluster[0].Stop()
 }
 
-// TestCrashPeerQuiesce — CrashPeer + in-flight commit
-// после CrashPeer h.commits[id] пуст и остаётся пустым —
-// коллектор старой incarnation присоединён до очистки, поэтому
-// «висячая» запись в полёте не может попасть в срез после очистки.
+// TestCrashPeerQuiesce проверяет, что срез зафиксированных записей
+// ведомого узла пуст сразу после CrashPeer и через 100 мс. Обработчик
+// предыдущего экземпляра узла должен завершиться до очистки среза.
 func TestCrashPeerQuiesce(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -182,10 +179,10 @@ func TestCrashPeerQuiesce(t *testing.T) {
 	checkEmpty("after window")
 }
 
-// waitLeader — poll Report() всех подключённых узлов до появления лидера.
-// Не вызывает t.Fatal (в отличие от CheckSingleLeader) — используется из
-// вспомогательных горутин стресс-тестов; недостижимость условия
-// выражается возвратом -1.
+// waitLeader опрашивает подключённые узлы и возвращает идентификатор
+// лидера или -1, если за отведённое время лидер не найден. Функцию
+// можно вызывать из вспомогательных горутин, поскольку она не вызывает
+// t.Fatal.
 func (h *Harness) waitLeader() int {
 	deadline := time.Now().Add(_commitBudgetAfterFailover)
 	for time.Now().Before(deadline) {

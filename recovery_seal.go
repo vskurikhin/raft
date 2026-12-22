@@ -18,10 +18,14 @@ type recoverySource interface {
 	PublishRecoveryManifest(string, []byte) (string, error)
 }
 
-// RecoveryManifest связывает подтверждённую границу с проверенными файлами.
-// Происхождение требует независимого инвентаря оператора, а не только хэшей.
+// RecoveryManifest связывает подтверждённое состояние исходного узла
+// с проверенным набором его файлов. При замене узла происхождение
+// данных проверяют по независимым сведениям оператора. Одних
+// контрольных сумм файлов для этого недостаточно.
 //
-//nolint:tagliatelle // Manifest сохраняет точные имена полей Go, включая ID и UTC.
+// Manifest сохраняет точные имена полей Go, включая ID и UTC.
+//
+//nolint:tagliatelle
 type RecoveryManifest struct {
 	Version         int                  `json:"Version"`
 	RequestID       string               `json:"RequestID"`
@@ -36,7 +40,9 @@ type RecoveryManifest struct {
 	LastLogIndex    int                  `json:"LastLogIndex"`
 }
 
-//nolint:gocritic // Проверяется независимое значение запроса или набора.
+// Функция принимает значение запроса и не изменяет его.
+//
+//nolint:gocritic
 func (s *Server) sealRecoverySource(ctx context.Context, r RecoveryRequest) (string, string, error) {
 	revision, modified := recoveryProgramRevision()
 	if s.recoveryRevision != nil {
@@ -103,7 +109,9 @@ func (s *Server) sealRecoverySource(ctx context.Context, r RecoveryRequest) (str
 	return path, hex.EncodeToString(sum[:]), nil
 }
 
-//nolint:gocritic // Проверяется независимое значение запроса или набора.
+// Функция принимает значение запроса и не изменяет его.
+//
+//nolint:gocritic
 func (cm *ConsensusModule) recoveryCheckpoint(ctx context.Context, r RecoveryRequest) (RecoveryStatus, error) {
 	for !cm.mu.TryLock() {
 		select {
@@ -158,7 +166,9 @@ func recoveryNonvoter(cfg Configuration, id int) bool {
 	return false
 }
 
-//nolint:gocritic // Проверяется независимое значение запроса или набора.
+// Состояние и набор файлов принимаются по значению и не изменяются.
+//
+//nolint:gocritic
 func validateRecoveryCheckpoint(c RecoveryStatus, id int, set contract.RecoverySet) error {
 	if c.AppliedIndex < c.CommitIndex || c.CommittedIndex != c.LatestIndex || !recoveryNonvoter(c.Committed, id) {
 		return errors.New("invalid recovery checkpoint")

@@ -6,9 +6,9 @@ import (
 	"time"
 )
 
-// TestValidateTiming_Boundaries проверяет, что каждая граница принимается
-// ValidateTiming в составе явно указанной валидной четвёрки, а выход за границу
-// отвергается с именем параметра.
+// TestValidateTiming_Boundaries проверяет, что ValidateTiming принимает
+// граничные значения каждого интервала при допустимых остальных
+// параметрах. При выходе за границу ошибка должна содержать имя параметра.
 func TestValidateTiming_Boundaries(t *testing.T) {
 	valid := []struct {
 		name string
@@ -66,8 +66,10 @@ func TestValidateTiming_Boundaries(t *testing.T) {
 	}
 }
 
-// TestValidateTiming_CrossChecks проверяет межпараметрические нарушения
-// C1, C2 и C4: ошибка называет оба участвующих параметра.
+// TestValidateTiming_CrossChecks проверяет, что ошибка называет оба
+// параметра при нарушении каждого из трёх условий. Значение Reelection
+// должно быть не меньше 10 × Heartbeat, Ticker — не больше Reelection / 10,
+// а ApplyBatch — не больше Reelection.
 func TestValidateTiming_CrossChecks(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -93,9 +95,9 @@ func TestValidateTiming_CrossChecks(t *testing.T) {
 	}
 }
 
-// TestValidateTiming_AllViolationsTogether проверяет, что несколько
-// нарушений возвращаются одной ошибкой (errors.Join) и все присутствуют
-// в её тексте.
+// TestValidateTiming_AllViolationsTogether проверяет, что при четырёх
+// недопустимых интервалах ValidateTiming перечисляет в одной ошибке
+// все четыре параметра.
 func TestValidateTiming_AllViolationsTogether(t *testing.T) {
 	tc := TimerConfig{Heartbeat: 4 * time.Millisecond, Ticker: 1001 * time.Millisecond, Reelection: 199 * time.Millisecond, ApplyBatch: 5001 * time.Millisecond}
 	err := ValidateTiming(tc)
@@ -109,8 +111,8 @@ func TestValidateTiming_AllViolationsTogether(t *testing.T) {
 	}
 }
 
-// TestValidateTiming_FractionalMilliseconds проверяет отказ дробного
-// значения с требованием целого числа миллисекунд.
+// TestValidateTiming_FractionalMilliseconds проверяет, что ValidateTiming
+// отклоняет значение Ticker в 0,5 мс и указывает в ошибке ticker-timeout.
 func TestValidateTiming_FractionalMilliseconds(t *testing.T) {
 	err := ValidateTiming(TimerConfig{Heartbeat: 30 * time.Millisecond, Ticker: 500 * time.Microsecond, Reelection: 430 * time.Millisecond, ApplyBatch: 50 * time.Millisecond})
 	if err == nil {
@@ -121,8 +123,9 @@ func TestValidateTiming_FractionalMilliseconds(t *testing.T) {
 	}
 }
 
-// TestValidateTiming_MessageHeartbeat проверяет текст сообщения B1 для
-// входа heartbeat=200ms: содержит имя параметра и значение 100 (не 100.5).
+// TestValidateTiming_MessageHeartbeat проверяет сообщение об ошибке
+// при периоде пульса 200 мс. Оно должно содержать «heartbeat-timeout»
+// и «100». Значение «100.5» недопустимо.
 func TestValidateTiming_MessageHeartbeat(t *testing.T) {
 	err := ValidateTiming(TimerConfig{Heartbeat: 200 * time.Millisecond, Ticker: 20 * time.Millisecond, Reelection: 430 * time.Millisecond, ApplyBatch: 50 * time.Millisecond})
 	if err == nil {
@@ -151,10 +154,9 @@ func TestValidateTiming_MaxHeartbeatTimeoutIntegral(t *testing.T) {
 	}
 }
 
-// TestValidateTiming_NoPermutation проверяет, что TimerConfig передаётся
-// именованными полями: перестановка одноимённых по типу аргументов
-// невозможна. Прямой тест перестановки на функции не нужен —
-// сигнатура принимает структуру.
+// TestValidateTiming_NoPermutation проверяет, что ValidateTiming
+// принимает сочетание Heartbeat = 21 мс и Ticker = 33 мс,
+// заданное именованными полями TimerConfig.
 func TestValidateTiming_NoPermutation(t *testing.T) {
 	swapped := TimerConfig{Heartbeat: 21 * time.Millisecond, Ticker: 33 * time.Millisecond, Reelection: 430 * time.Millisecond, ApplyBatch: 50 * time.Millisecond}
 	if err := ValidateTiming(swapped); err != nil {

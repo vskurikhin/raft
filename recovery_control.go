@@ -23,8 +23,9 @@ const (
 	recoveryUnknown   = "unknown"
 )
 
-// RecoveryRequest описывает одну локальную операцию обслуживания.
-// Timeout ограничивает ожидание, но не отменяет принятую запись журнала.
+// RecoveryRequest описывает одну операцию обслуживания, выполняемую
+// узлом. Timeout ограничивает ожидание результата, но не отменяет
+// принятую запись журнала.
 type RecoveryRequest struct {
 	Operation           string
 	RequestID           string
@@ -35,7 +36,8 @@ type RecoveryRequest struct {
 	Timeout             time.Duration
 }
 
-// RecoveryStatus содержит независимые копии состояния и обоих составов.
+// RecoveryStatus содержит независимые копии состояния узла, метаданных
+// снимка, границ подтверждения соседей и обоих составов кластера.
 //
 //nolint:tagliatelle // Локальный протокол использует согласованные имена lowerCamelCase.
 type RecoveryStatus struct {
@@ -54,7 +56,8 @@ type RecoveryStatus struct {
 	MatchIndex     map[int]int   `json:"matchIndex"`
 }
 
-// RecoveryResult различает подтверждённый результат и неизвестный исход.
+// RecoveryResult различает подтверждённый исход (success, error)
+// и неизвестный исход (unknown).
 //
 //nolint:tagliatelle // Локальный протокол использует согласованные имена lowerCamelCase.
 type RecoveryResult struct {
@@ -119,17 +122,22 @@ func (cm *ConsensusModule) recoveryStatusContext(ctx context.Context) (RecoveryS
 	return cm.recoveryStatusLocked(), nil
 }
 
+// recoveryStatusLocked копирует сведения о состоянии узла для отчёта.
 // Требует удержания cm.mu.
 func (cm *ConsensusModule) recoveryStatusLocked() RecoveryStatus {
 	s := RecoveryStatus{
-		ServerID: cm.id, Term: cm.cmState.currentTerm, Role: cm.cmState.state.String(),
+		ServerID:       cm.id,
+		Term:           cm.cmState.currentTerm,
+		Role:           cm.cmState.state.String(),
 		Committed:      copySnapshotConfiguration(cm.cmState.configurations.committed),
 		CommittedIndex: cm.cmState.configurations.committedIndex,
 		Latest:         copySnapshotConfiguration(cm.cmState.configurations.latest),
 		LatestIndex:    cm.cmState.configurations.latestIndex,
-		CommitIndex:    cm.cmState.commitIndex, AppliedIndex: cm.cmState.fsmAppliedIndex,
-		SnapshotIndex: cm.cmState.lastSnapshotIndex, SnapshotTerm: cm.cmState.lastSnapshotTerm,
-		MatchIndex: maps.Clone(cm.leaderState.matchIndex),
+		CommitIndex:    cm.cmState.commitIndex,
+		AppliedIndex:   cm.cmState.fsmAppliedIndex,
+		SnapshotIndex:  cm.cmState.lastSnapshotIndex,
+		SnapshotTerm:   cm.cmState.lastSnapshotTerm,
+		MatchIndex:     maps.Clone(cm.leaderState.matchIndex),
 	}
 	if cm.cmState.snapshotMeta != nil {
 		meta := copySnapshotMeta(cm.cmState.snapshotMeta)
@@ -138,7 +146,9 @@ func (cm *ConsensusModule) recoveryStatusLocked() RecoveryStatus {
 	return s
 }
 
-//nolint:containedctx // Запрос в очереди хранит срок допуска до окончательной проверки в цикле лидера.
+// Запрос в очереди хранит контекст для проверки времени ожидания перед допуском в цикле лидера.
+//
+//nolint:containedctx
 type recoveryAdmission struct {
 	ctx               context.Context
 	term, configIndex int
@@ -155,6 +165,9 @@ func (a *recoveryAdmission) cancelBeforeAcceptance() bool {
 	return a.state.CompareAndSwap(recoveryWaiting, recoveryCancelled)
 }
 
+// checkRecoveryAdmissionLocked проверяет, что запрос ещё действителен,
+// узел остаётся лидером, а терм и конфигурация соответствуют ожидаемым.
+// Запрос на удаление самого лидера отклоняется.
 // Требует удержания cm.mu.
 func (cm *ConsensusModule) checkRecoveryAdmissionLocked(a *recoveryAdmission, id int, remove bool) error {
 	if err := a.ctx.Err(); err != nil {
@@ -173,7 +186,9 @@ func (cm *ConsensusModule) checkRecoveryAdmissionLocked(a *recoveryAdmission, id
 	return nil
 }
 
-//nolint:gocritic // Значение запроса не изменяется в течение операции.
+// Значение запроса не изменяется в течение операции.
+//
+//nolint:gocritic
 func (cm *ConsensusModule) recoveryChange(ctx context.Context, r RecoveryRequest) (IndexFuture, *recoveryAdmission) {
 	command := AddNonvoter
 	switch r.Operation {
@@ -196,10 +211,15 @@ func (cm *ConsensusModule) recoveryChange(ctx context.Context, r RecoveryRequest
 	return f, a
 }
 
-// RecoveryControl выполняет одну операцию без сетевого административного API.
-// После unknown вызывающий обязан сверить status и VerifyLeader до повтора.
+// RecoveryControl выполняет одну операцию обслуживания на локальном узле.
+// Операция seal-source останавливает сервер перед чтением файлов
+// и созданием манифеста. Если исход операции неизвестен (unknown),
+// перед повтором нужно запросить состояние узла (status) и проверить
+// лидерство (verify).
 //
-//nolint:gocritic // Публичный контракт принимает значение запроса.
+// Публичный контракт принимает значение запроса.
+//
+//nolint:gocritic
 func (s *Server) RecoveryControl(ctx context.Context, r RecoveryRequest) (RecoveryResult, error) {
 	result := RecoveryResult{RequestID: r.RequestID, Outcome: recoveryError}
 	if err := r.Validate(); err != nil {

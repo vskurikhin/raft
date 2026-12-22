@@ -35,15 +35,16 @@ type snapshotHarness struct {
 	isCounters *isReceivedCounters
 }
 
-// isReceivedCounters — общие счётчики InstallSnapshot, отправленных
-// каждому узлу кластера. Разделяются всеми тестовыми транспортами
-// harness; инкремент — atomic, чтение из теста — Load.
+// isReceivedCounters хранит общие для всех узлов стенда счётчики
+// попыток отправки InstallSnapshot. Для каждого получателя ведётся
+// отдельный счётчик.
 type isReceivedCounters struct {
 	mu       sync.Mutex
 	byTarget map[int]*atomic.Int64
 }
 
-// target возвращает счётчик узла-получателя, лениво его создавая.
+// target возвращает счётчик для получателя id и создаёт его
+// при первом обращении.
 func (c *isReceivedCounters) target(id int) *atomic.Int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -58,10 +59,9 @@ func (c *isReceivedCounters) target(id int) *atomic.Int64 {
 	return v
 }
 
-// snapshotCountingTransport — обёртка InmemTransport, подсчитывающая
-// InstallSnapshot по узлу-получателю. Consumer() и Connect/Disconnect
-// работают с нижележащим транспортом без изменений; перехватывается
-// только исходящий вызов InstallSnapshot.
+// snapshotCountingTransport учитывает каждую попытку отправки
+// InstallSnapshot до вызова InmemTransport.InstallSnapshot.
+// В счётчик попадают и неудачные попытки.
 type snapshotCountingTransport struct {
 	*transp.InmemTransport
 	counters *isReceivedCounters
@@ -143,7 +143,7 @@ func newSnapshotHarness(t *testing.T, n int) *snapshotHarness {
 	return h
 }
 
-// Shutdown останавливает все серверы.
+// Shutdown останавливает все узлы стенда и закрывает транспорты.
 func (h *snapshotHarness) Shutdown() {
 	for i := 0; i < h.n; i++ {
 		if h.alive[i] {
@@ -165,7 +165,7 @@ func (h *snapshotHarness) DisconnectPeer(id int) {
 	h.connected[id] = false
 }
 
-// ReconnectPeer повторно подключает узел ко всем остальным.
+// ReconnectPeer повторно подключает узел ко всем живым узлам.
 func (h *snapshotHarness) ReconnectPeer(id int) {
 	for j := 0; j < h.n; j++ {
 		if j != id && h.alive[j] {
@@ -176,7 +176,8 @@ func (h *snapshotHarness) ReconnectPeer(id int) {
 	h.connected[id] = true
 }
 
-// CrashPeer «аварийно завершает» узел, сохраняя storage.
+// CrashPeer имитирует сбой узла: отключает его, останавливает модуль
+// и закрывает транспорт. Хранилища сохраняются для перезапуска.
 func (h *snapshotHarness) CrashPeer(id int) {
 	h.DisconnectPeer(id)
 	h.alive[id] = false
@@ -184,7 +185,8 @@ func (h *snapshotHarness) CrashPeer(id int) {
 	h.transports[id].Close()
 }
 
-// RestartPeer перезапускает узел из того же storage.
+// RestartPeer запускает узел с прежними хранилищами журнала и снимков,
+// новой машиной состояний и новым транспортом.
 func (h *snapshotHarness) RestartPeer(id int) {
 	if h.alive[id] {
 		h.t.Fatalf("id=%d is alive in RestartPeer", id)
@@ -230,7 +232,8 @@ func (h *snapshotHarness) RestartPeer(id int) {
 	sleepMs(20)
 }
 
-// SubmitToServer отправляет команду серверу и возвращает индекс.
+// SubmitToServer отправляет команду серверу и возвращает её индекс
+// либо -1 при ошибке или превышении времени ожидания.
 func (h *snapshotHarness) SubmitToServer(serverID int, cmd string) int {
 	future := h.cluster[serverID].Apply([]byte(cmd), 0)
 	errCh := make(chan error, 1)
@@ -248,8 +251,8 @@ func (h *snapshotHarness) SubmitToServer(serverID int, cmd string) int {
 	}
 }
 
-// waitForSnapshot ждёт, пока указанный узел создаст снимок
-// (lastSnapshotIndex > 0), или до таймаута.
+// waitForSnapshot ждёт, пока lastSnapshotIndex узла станет положительным.
+// Если время ожидания истекло, возвращает false.
 func (h *snapshotHarness) waitForSnapshot(serverID int, timeout time.Duration) bool {
 	deadline := time.After(timeout)
 	for {
@@ -276,8 +279,7 @@ func (h *snapshotHarness) getSnapshotIndex(serverID int) int {
 	return h.cluster[serverID].cmState.lastSnapshotIndex
 }
 
-// getLastSnapshotIndex — синоним getSnapshotIndex (единое имя аксессора
-// для матрицы Case A…F,).
+// getLastSnapshotIndex — синоним getSnapshotIndex.
 func (h *snapshotHarness) getLastSnapshotIndex(serverID int) int {
 	return h.getSnapshotIndex(serverID)
 }
@@ -310,8 +312,8 @@ func (h *snapshotHarness) getLastApplied(serverID int) int {
 	return h.cluster[serverID].cmState.lastApplied
 }
 
-// getFsmAppliedIndex возвращает отметку фактически применённого к машине
-// состояний индекса узла.
+// getFsmAppliedIndex возвращает индекс, до которого узел обработал
+// записи журнала в runFSM или восстановил состояние из снимка.
 func (h *snapshotHarness) getFsmAppliedIndex(serverID int) int {
 	h.cluster[serverID].mu.Lock()
 	defer h.cluster[serverID].mu.Unlock()
@@ -325,8 +327,9 @@ func (h *snapshotHarness) getCommitIndex(serverID int) int {
 	return h.cluster[serverID].cmState.commitIndex
 }
 
-// installSnapshotCount возвращает число InstallSnapshot, отправленных
-// указанному узлу с момента старта harness (перехват в тестовом транспорте).
+// installSnapshotCount возвращает число попыток отправки InstallSnapshot
+// указанному узлу с момента запуска стенда. Прямые вызовы через
+// sendInstallSnapshotManually в счётчик не входят.
 func (h *snapshotHarness) installSnapshotCount(serverID int) int64 {
 	return h.isCounters.target(serverID).Load()
 }
@@ -349,9 +352,9 @@ func (h *snapshotHarness) getLogLength(serverID int) int {
 // Тесты
 // ============================================================
 
-// TestSnapshot_Creation проверяет, что runSnapshots создаёт снимок
-// при достижении threshold. Устанавливаем низкий SnapshotThreshold (8),
-// отправляем 10 команд, ждём фиксации и проверяем lastSnapshotIndex.
+// TestSnapshot_Creation проверяет, что при пороге в 8 записей
+// после отправки 15 команд у лидера появляется снимок с положительным
+// индексом, а длина журнала не превышает 20 записей.
 func TestSnapshot_Creation(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -391,8 +394,9 @@ func TestSnapshot_Creation(t *testing.T) {
 	}
 }
 
-// TestSnapshot_NoSnapshotStore проверяет, что nil SnapshotStore
-// не вызывает ошибок и снимки отключены.
+// TestSnapshot_NoSnapshotStore проверяет, что без хранилища снимков
+// лидер принимает команды, а lastSnapshotIndex каждого узла остаётся
+// равным -1.
 func TestSnapshot_NoSnapshotStore(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -423,14 +427,11 @@ func TestSnapshot_NoSnapshotStore(t *testing.T) {
 	}
 }
 
-// TestSnapshot_Install проверяет, что отставший follower получает
-// InstallSnapshot RPC, пост-условия установки корректны (монотонность lastApplied/commitIndex),
-// а репликация продолжается обычным AppendEntries.
-//
-// Усилен по: верхняя граница числа InstallSnapshot после
-// переподключения (≤2) исключает цикл IS↔AE-fail; журнал follower'а
-// совпадает с лидерским на пересечении. На HEAD до тест обязан
-// падать (lastLogIndex == -1 при установленном снимке).
+// TestSnapshot_Install проверяет, что после установки снимка
+// lastLogIndex, lastApplied и commitIndex ведомого не меньше индекса
+// снимка. После восстановления связи допускается не более двух попыток
+// отправки InstallSnapshot. Тест сравнивает содержимое машин состояний
+// и термы записей с общими индексами в журналах лидера и ведомого.
 func TestSnapshot_Install(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -479,17 +480,12 @@ func TestSnapshot_Install(t *testing.T) {
 	h.waitForFSMStateEqual(leaderID, followerID, 10*time.Second)
 }
 
-// driveSnapshotInstall выполняет базовый сценарий догона через снимок:
-// синхронизацию follower'а с лидером (seed-запись), отключение follower'а,
-// накопление numCmds команд на лидере до создания снимка,
-// переподключение follower'а. Возвращает ID лидера, ID follower'а,
-// индекс снимка лидера и число InstallSnapshot до переподключения.
-//
-// Seed-запись делает сценарий детерминированным: follower гарантированно
-// имеет записи журнала до отключения (nextIndex > 0), поэтому после
-// переподключения догон идёт через InstallSnapshot. Без seed'а возможен
-// случай prev == -1 (полностью пустой follower), обрабатываемый особым
-// случаем AE — см. blocker DEV-001 (.ai/developer/).
+// driveSnapshotInstall подготавливает установку снимка на отставшем
+// ведомом. Сначала тест ждёт, пока в журнал ведомого попадёт начальная
+// запись лидера. Затем отключает ведомого, отправляет лидеру numCmds
+// команд, ждёт появления снимка и восстанавливает связь.
+// Метод возвращает идентификаторы лидера и ведомого, индекс снимка лидера
+// и число попыток отправки InstallSnapshot ведомому до восстановления связи.
 func (h *snapshotHarness) driveSnapshotInstall(threshold, trailing, numCmds int) (int, int, int, int64) {
 	for i := 0; i < h.n; i++ {
 		h.cluster[i].SetSnapshotConfig(threshold, trailing, 50*time.Millisecond)
@@ -527,8 +523,9 @@ func (h *snapshotHarness) driveSnapshotInstall(threshold, trailing, numCmds int)
 	return leaderID, followerID, snapIdx, isBefore
 }
 
-// waitForCatchUp ждёт (опросом с дедлайном), пока follower догонит лидера
-// по lastLogIndex.
+// waitForCatchUp ждёт, пока lastLogIndex ведомого достигнет значения
+// lastLogIndex лидера. При превышении времени ожидания тест завершается
+// с ошибкой.
 func (h *snapshotHarness) waitForCatchUp(leaderID, followerID int, timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -544,8 +541,8 @@ func (h *snapshotHarness) waitForCatchUp(leaderID, followerID int, timeout time.
 	}
 }
 
-// checkLogIntersection проверяет, что журналы двух узлов совпадают на
-// пересечении диапазонов индексов (Log Matching Property на пересечении).
+// checkLogIntersection проверяет совпадение термов записей
+// с одинаковыми индексами в журналах двух узлов.
 func (h *snapshotHarness) checkLogIntersection(a, b int) {
 	la := h.getLogEntries(a)
 	lb := h.getLogEntries(b)
@@ -567,8 +564,8 @@ func (h *snapshotHarness) checkLogIntersection(a, b int) {
 	}
 }
 
-// fsmStateEqual сравнивает состояния FSM двух узлов (без Fatalf —
-// используется опросом).
+// fsmStateEqual сообщает, совпадают ли данные в машинах состояний
+// двух узлов.
 func (h *snapshotHarness) fsmStateEqual(a, b int) bool {
 	fsmA := h.fsms[a]
 	fsmB := h.fsms[b]
@@ -587,17 +584,17 @@ func (h *snapshotHarness) fsmStateEqual(a, b int) bool {
 	return true
 }
 
-// checkFSMStateEqual — утверждение равенства FSM двух узлов.
+// checkFSMStateEqual завершает тест с ошибкой, если данные
+// в машинах состояний двух узлов различаются.
 func (h *snapshotHarness) checkFSMStateEqual(a, b int) {
 	if !h.fsmStateEqual(a, b) {
 		h.t.Fatalf("FSM state mismatch between nodes %d and %d", a, b)
 	}
 }
 
-// waitForFSMStateEqual ждёт (опросом с дедлайном), пока FSM узла b
-// сравняется с FSM узла a. Применение записей к FSM отстаёт от
-// репликации журнала (процесс apply асинхронен), поэтому равенства
-// lastLogIndex недостаточно для утверждения о FSM.
+// waitForFSMStateEqual ждёт совпадения данных в машинах состояний
+// двух узлов. Даже при равных lastLogIndex узлы могут ещё применять
+// команды.
 func (h *snapshotHarness) waitForFSMStateEqual(a, b int, timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
 	for !h.fsmStateEqual(a, b) {
@@ -609,7 +606,9 @@ func (h *snapshotHarness) waitForFSMStateEqual(a, b int, timeout time.Duration) 
 	}
 }
 
-// TestCompactLog_Basic проверяет базовое сжатие журнала.
+// TestCompactLog_Basic проверяет, что сжатие журнала до индекса 3
+// удаляет записи с индексами 1 и 2 и сохраняет записи с индексами
+// от 3 до 5.
 func TestCompactLog_Basic(t *testing.T) {
 	// Создаём CM с 5 записями в логе (Index: 1, 2, 3, 4, 5).
 	storage := store.NewMapStorage()
@@ -648,7 +647,8 @@ func TestCompactLog_Basic(t *testing.T) {
 	cm.Stop()
 }
 
-// TestCompactLog_All проверяет очистку всех старых записей.
+// TestCompactLog_All проверяет, что сжатие до индекса за последней
+// записью оставляет журнал пустым.
 func TestCompactLog_All(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -664,8 +664,9 @@ func TestCompactLog_All(t *testing.T) {
 	}
 }
 
-// TestCompactLog_Nothing проверяет, что сжатие до индекса,
-// меньшего чем первая запись, не меняет лог.
+// TestCompactLog_Nothing проверяет, что при сжатии до индекса,
+// предшествующего первой записи, длина журнала и индекс первой
+// записи остаются прежними.
 func TestCompactLog_Nothing(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -697,7 +698,8 @@ func TestCompactLog_Empty(t *testing.T) {
 	}
 }
 
-// TestLogPosition_Exact проверяет точное совпадение индекса.
+// TestLogPosition_Exact проверяет logPositionLocked для индексов,
+// присутствующих в журнале.
 func TestLogPosition_Exact(t *testing.T) {
 	cm := &ConsensusModule{}
 	cm.cmState.log = []LogEntry{
@@ -722,7 +724,9 @@ func TestLogPosition_Exact(t *testing.T) {
 	cm.mu.Unlock()
 }
 
-// TestLogPosition_NotFound проверяет поиск отсутствующего индекса.
+// TestLogPosition_NotFound проверяет, что для отсутствующего индекса
+// logPositionLocked возвращает позицию, куда можно вставить запись
+// с сохранением порядка индексов.
 func TestLogPosition_NotFound(t *testing.T) {
 	cm := &ConsensusModule{}
 	cm.cmState.log = []LogEntry{
@@ -747,8 +751,8 @@ func TestLogPosition_NotFound(t *testing.T) {
 	cm.mu.Unlock()
 }
 
-// TestLogPosition_AfterCompact проверяет, что logPositionLocked работает
-// после сжатия.
+// TestLogPosition_AfterCompact проверяет, что после сжатия журнала
+// logPositionLocked отсчитывает позиции от первой оставшейся записи.
 func TestLogPosition_AfterCompact(t *testing.T) {
 	cm := &ConsensusModule{}
 	cm.cmState.log = []LogEntry{
@@ -776,7 +780,8 @@ func TestLogPosition_AfterCompact(t *testing.T) {
 	cm.mu.Unlock()
 }
 
-// Helper: waitForSingleLeader ждёт появления лидера в snapshotHarness.
+// waitForSingleLeader ждёт появления лидера среди подключённых узлов
+// и возвращает -1 при превышении времени ожидания.
 func (h *snapshotHarness) waitForSingleLeader() int {
 	for r := 0; r < 20; r++ {
 		for i := 0; i < h.n; i++ {
@@ -794,12 +799,9 @@ func (h *snapshotHarness) waitForSingleLeader() int {
 	return -1
 }
 
-// waitForReElection ждёт повторного выбора лидера после аварийного останова
-// (используется только после CrashPeer в TestSnapshot_LeaderCrash). Бюджет —
-// _leaderElectionBudget (2580 мс при тестовой базе 430 мс): два интервала
-// выборов и раунд pre-vote. Немедленный первый опрос, паузы до 66 мс в
-// пределах оставшегося времени, единое предельное время; -1 при его
-// истечении. Исходный waitForSingleLeader и его прочие вызовы сохраняются.
+// waitForReElection ждёт избрания нового лидера после остановки
+// прежнего. Возвращает идентификатор лидера или -1, если за время
+// _leaderElectionBudget лидер не найден.
 func (h *snapshotHarness) waitForReElection() int {
 	deadline := time.Now().Add(_leaderElectionBudget)
 	for {
@@ -824,18 +826,10 @@ func (h *snapshotHarness) waitForReElection() int {
 	}
 }
 
-// TestSnapshot_MultipleSnapshots проверяет, что при множественных снимках
-// InmemSnapshot хранит только последний, а журнал сжимается.
-//
-// Порог снимков 1: при любом lastSnapshotIndex < lastLogIndex выполняется
-// delta >= 1, и ближайший тик цикла снимков создаёт снимок — процесс
-// сходится к lastSnapshotIndex == lastLogIndex, после чего снимки
-// прекращаются. При пороге 5 и 30 командах существовала бы необратимая
-// зона S ∈ {26..29}, из которой система по своим правилам не выходит.
-//
-// Бюджет каждого ожидания — _snapshotConvergenceBudget: худший случай
-// схождения при интервале снимков 50 мс — DefaultApplyBatchInterval + 2 интервала
-// снимков = 150 мс, запас более чем 14-кратный.
+// TestSnapshot_MultipleSnapshots проверяет создание снимков после
+// двух серий по 15 команд. В конце теста InmemSnapshot должен хранить
+// только последний снимок, а журнал — три записи. После восстановления
+// из снимка тест проверяет значение ключа k29.
 func TestSnapshot_MultipleSnapshots(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -985,11 +979,10 @@ func TestSnapshot_MultipleSnapshots(t *testing.T) {
 	}
 }
 
-// TestSnapshot_RestartRestoresFSM — регрессионный тест P0-1: после
-// снимка, сжатия журнала на диске и полного рестарта узла FSM
-// обязан восстановиться из снимка на диске (включая ключи до линии
-// сжатия), а суффикс лога — доиграться существующим механизмом.
-// Используются реальные FileStorage и FileSnapshot в одной директории.
+// TestSnapshot_RestartRestoresFSM проверяет восстановление узла из
+// FileStorage и FileSnapshot после сжатия журнала. Сразу после запуска
+// тест проверяет ключ из снимка и индексы применения, а после выборов
+// и фиксации новой команды — все ключи.
 func TestSnapshot_RestartRestoresFSM(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1084,7 +1077,8 @@ func TestSnapshot_RestartRestoresFSM(t *testing.T) {
 	waitForAllKeys(t, fsm2, numCommands+1, 10*time.Second)
 }
 
-// TestSnapshot_LeaderCrash проверяет, что снимок переживает смену лидера.
+// TestSnapshot_LeaderCrash проверяет, что после сбоя узла с созданным
+// снимком кластер выбирает нового лидера.
 func TestSnapshot_LeaderCrash(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1127,7 +1121,7 @@ func TestSnapshot_LeaderCrash(t *testing.T) {
 }
 
 // TestInmemTransport_InstallSnapshot проверяет InstallSnapshot через
-// in-memory транспорт без участия CM.
+// внутрипроцессный транспорт без участия модуля.
 func TestInmemTransport_InstallSnapshot(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1178,10 +1172,9 @@ func TestInmemTransport_InstallSnapshot(t *testing.T) {
 // Матрица Case A…F (architecture-2.md §18)
 // ============================================================
 
-// sendInstallSnapshotManually отправляет InstallSnapshot напрямую через
-// сырой транспорт узла (в обход counting-обёртки — ручные отправки не
-// учитываются в installSnapshotCount). Данные и метаданные — из
-// снимок-стора отправителя.
+// sendInstallSnapshotManually отправляет последний снимок через
+// транспорт узла, подставляя заданный lastLogIndex в поле LastLogIndex
+// запроса. Такие отправки не учитываются в installSnapshotCount.
 func (h *snapshotHarness) sendInstallSnapshotManually(from, to, lastLogIndex int) InstallSnapshotResponse {
 	snaps, err := h.stores[from].List()
 	if err != nil || len(snaps) == 0 {
@@ -1219,10 +1212,9 @@ func (h *snapshotHarness) sendInstallSnapshotManually(from, to, lastLogIndex int
 	return reply
 }
 
-// TestSnapshot_CatchUpWithinTrailingWindow — Case A:
-// follower отставал в пределах trailing-окна (≤128) → InstallSnapshot не
-// отправляется ни разу, догон — обычным AppendEntries. Заготовка создана
-// в, рабочая реализация активируется.
+// TestSnapshot_CatchUpWithinTrailingWindow проверяет, что при
+// trailingLogs = 128 ведомый получает 10 пропущенных команд
+// через AppendEntries без вызовов InstallSnapshot.
 func TestSnapshot_CatchUpWithinTrailingWindow(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1275,11 +1267,10 @@ func TestSnapshot_CatchUpWithinTrailingWindow(t *testing.T) {
 	h.checkLogIntersection(leaderID, followerID)
 }
 
-// TestSnapshot_CatchUpBehindSnapshot — Case B (/004): follower
-// отставал за границу снимка → ровно один InstallSnapshot, затем
-// догон через AppendEntries. Прямая проверка, что отвергнутая Option A
-// (кламп nextIndex по lastSnapshotIndex+1, отключающий InstallSnapshot)
-// не реализована.
+// TestSnapshot_CatchUpBehindSnapshot проверяет, что после восстановления
+// связи лидер вызывает InstallSnapshot ровно один раз, если нужные
+// ведомому записи уже удалены из журнала. Затем тест сравнивает данные
+// в машинах состояний и термы записей с общими индексами.
 func TestSnapshot_CatchUpBehindSnapshot(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1307,11 +1298,10 @@ func TestSnapshot_CatchUpBehindSnapshot(t *testing.T) {
 	h.checkLogIntersection(leaderID, followerID)
 }
 
-// TestSnapshot_InstallPostConditions — Case C (/004): после
-// установки снимка, покрывающего весь лог follower'а, выполнены
-// lastLogIndexAndTermLocked() согласован с метаданными
-// снимка (защита Leader Completeness: logOk в RequestVote/PreVote
-// считается против корректной пары, а не (-1,-1)).
+// TestSnapshot_InstallPostConditions проверяет, что после установки
+// снимка lastLogIndex не меньше индекса снимка, lastApplied и commitIndex.
+// Метод lastLogIndexAndTermLocked должен вернуть lastLogIndex и lastLogTerm.
+// При пустом журнале эта пара должна совпасть с индексом и термом снимка.
 func TestSnapshot_InstallPostConditions(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1353,9 +1343,10 @@ func TestSnapshot_InstallPostConditions(t *testing.T) {
 	}
 }
 
-// TestSnapshot_InstallThenAppendEntries —  сразу после установки снимка
-// AppendEntries с PrevLogIndex == meta.Index обязан завершиться Success:true,
-// а журнал follower'а — достроиться записями meta.Index+1….
+// TestSnapshot_InstallThenAppendEntries проверяет, что после установки
+// снимка ведомый принимает AppendEntries с PrevLogIndex, равным индексу
+// снимка. Тест сравнивает последние индексы журналов и термы записей
+// с общими индексами.
 func TestSnapshot_InstallThenAppendEntries(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1402,9 +1393,9 @@ func TestSnapshot_InstallThenAppendEntries(t *testing.T) {
 	h.checkLogIntersection(leaderID, followerID)
 }
 
-// TestSnapshot_InstallRestartFollowUp — Case E: рестарт
-// follower'а после установки снимка: persistent-состояние консистентно
-// (стартовый путь не отказывает), FSM восстановлен из снимка, догон продолжается.
+// TestSnapshot_InstallRestartFollowUp проверяет, что после перезапуска
+// ведомый восстанавливает состояние из установленного снимка и продолжает
+// принимать записи от лидера.
 func TestSnapshot_InstallRestartFollowUp(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1443,10 +1434,11 @@ func TestSnapshot_InstallRestartFollowUp(t *testing.T) {
 	h.waitForFSMStateEqual(leaderID, followerID, 10*time.Second)
 }
 
-// TestSnapshot_InstallIdempotency — Case F (/004,):
-// повторная отправка того же и более старого снимка — no-op с
-// Success:true; commitIndex/lastApplied не откатываются; цикла нет
-// (число InstallSnapshot не растёт за окно наблюдения).
+// TestSnapshot_InstallIdempotency проверяет, что ведомый успешно
+// отвечает на повторный запрос InstallSnapshot и на запрос с индексом
+// на единицу меньше. В обоих случаях ведомый пропускает установку.
+// Индексы commitIndex и lastApplied не уменьшаются, а лидер за время
+// наблюдения не отправляет новых снимков.
 func TestSnapshot_InstallIdempotency(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1503,10 +1495,10 @@ func TestSnapshot_InstallIdempotency(t *testing.T) {
 	}
 }
 
-// TestSnapshot_InstallQuorumFiveNodes — тест 1: кластер из пяти
-// узлов, два follower'а догнаны исключительно через InstallSnapshot —
-// commitIndex продвигается, Apply-future разрешаются (кворум учитывает
-// догнанных снимком).
+// TestSnapshot_InstallQuorumFiveNodes проверяет, что в кластере
+// из пяти узлов лидер и два ведомых, восстановивших состояние
+// с помощью снимков, образуют кворум и фиксируют новую команду
+// после отключения двух остальных узлов.
 func TestSnapshot_InstallQuorumFiveNodes(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1576,10 +1568,9 @@ func TestSnapshot_InstallQuorumFiveNodes(t *testing.T) {
 	}
 }
 
-// TestReplicationBackoff_BoundsAttemptsToUnavailablePeer — тест 1:
-// недоступный пир, отставший за границу снимка: число попыток
-// InstallSnapshot за фиксированное окно ограничено сверху задержкой повторов
-// (до изменения — попытка на каждый heartbeat, ~30/с).
+// TestReplicationBackoff_BoundsAttemptsToUnavailablePeer проверяет,
+// что за 3 с лидер делает от 1 до 12 попыток отправить InstallSnapshot
+// недоступному соседу, которому уже не хватает записей в журнале лидера.
 func TestReplicationBackoff_BoundsAttemptsToUnavailablePeer(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1632,21 +1623,10 @@ func TestReplicationBackoff_BoundsAttemptsToUnavailablePeer(t *testing.T) {
 	}
 }
 
-// TestReplicationBackoff_RecoveryAfterReconnect — тест 2: пир
-// становится доступен — первый успешный RPC происходит вскоре после
-// переподключения, replFailures обнуляется после успеха. Потолок
-// задержки (1000 мс) проверяется детерминированно в
-// TestReplicationBackoffDelay_Clamp; здесь дедлайн 3 с — запас на
-// contention полного набора тестов (in-memory harness, один процесс).
-//
-// Обнуление счётчика проверяется как ограниченное во времени условие:
-// между ростом matchIndex и опросом проходят интервал опроса, задержки
-// планировщика под -race и легитимные новые транспортные ошибки, поэтому
-// на возврат счётчика к нулю отводится окно 1500 мс = потолок задержки
-// повторов (1000 мс) + таймаут inmem-транспорта (500 мс). Сверх окна —
-// отказ: органический рост счётчика с нуля до наблюдаемых значений
-// занимает больше этого окна, то есть невозврат означает дефект, а не
-// переходное состояние.
+// TestReplicationBackoff_RecoveryAfterReconnect проверяет возобновление
+// репликации после восстановления связи с соседом. На рост matchIndex
+// отводится 3 с. Если в момент обнаружения роста счётчик replFailures
+// положителен, на его обнуление отводится ещё 1500 мс.
 func TestReplicationBackoff_RecoveryAfterReconnect(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
