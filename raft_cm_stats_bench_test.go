@@ -14,16 +14,15 @@ import (
 // -- различается только выбором вывода: сбор и сброс латентности выполняются
 // -- в обоих режимах, приспособление и приёмник совпадают. --
 
-// statsBenchSink — приёмник бенчмарка: пишет в /dev/null и считает вызовы
-// и байты строк. Для enabled и disabled используется один и тот же тип,
-// поэтому различие сводится к стоимости форматирования и записи.
+// statsBenchSink направляет вывод отчёта в os.DevNull и подсчитывает
+// вызовы Write и записанные байты.
 type statsBenchSink struct {
 	file   *os.File
 	writes int
 	bytes  int
 }
 
-// Write записывает строку в /dev/null и учитывает её размер.
+// Write учитывает вызов и число байтов, фактически записанных в файл.
 func (s *statsBenchSink) Write(p []byte) (int, error) {
 	n, err := s.file.Write(p)
 	s.writes++
@@ -31,7 +30,7 @@ func (s *statsBenchSink) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// newStatsBenchSink открывает приёмник бенчмарка вне измеряемого цикла.
+// newStatsBenchSink открывает os.DevNull до начала измерений.
 func newStatsBenchSink(b *testing.B) *statsBenchSink {
 	b.Helper()
 	file, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
@@ -42,9 +41,8 @@ func newStatsBenchSink(b *testing.B) *statsBenchSink {
 	return &statsBenchSink{file: file}
 }
 
-// newStatsBenchCM собирает лидера с двумя соседями, наполненной матрицей
-// сохранений и грязными периодами — типовой объём трёх строк на живой узел.
-// Приспособление детерминировано; различается только выбор вывода.
+// newStatsBenchCM задаёт режим вывода отчёта и заполняет статистику
+// сохранений и периодов, когда в журнале оставались незаписанные изменения.
 func newStatsBenchCM(disabled bool) *ConsensusModule {
 	cm := newStatsTestCM()
 	cm.disableStatsOutput = disabled
@@ -62,9 +60,11 @@ func newStatsBenchCM(disabled bool) *ConsensusModule {
 	return cm
 }
 
-// benchStatsPublish измеряет один выпуск периодического отчёта: снимок под
-// cm.mu, сброс латентности, при разрешённом выводе — сортировку, форматирование
-// и запись трёх строк; при выключенном — только снимок и сброс.
+// benchStatsPublish измеряет время и выделение памяти на один вызов
+// publishStats. В обоих режимах узел собирает статистику под защитой cm.mu
+// и сбрасывает накопленные измерения времени. При включённом выводе он
+// также проверяет доступность диагностики хранилища, увеличивает номер
+// отчёта, сортирует данные и записывает три строки в os.DevNull.
 func benchStatsPublish(b *testing.B, disabled bool) {
 	cm := newStatsBenchCM(disabled)
 	sink := newStatsBenchSink(b)
@@ -79,15 +79,14 @@ func benchStatsPublish(b *testing.B, disabled bool) {
 	b.ReportMetric(float64(sink.writes)/float64(b.N), "lines/op")
 }
 
-// BenchmarkStatsPublishEnabled измеряет выпуск с разрешённым выводом
-// (stats-output=true): полный путь трёх строк, включая запись в приёмник.
+// BenchmarkStatsPublishEnabled измеряет сбор статистики, подготовку
+// и запись трёх строк отчёта.
 func BenchmarkStatsPublishEnabled(b *testing.B) {
 	benchStatsPublish(b, false)
 }
 
-// BenchmarkStatsPublishDisabled измеряет выпуск с выключенным выводом
-// (stats-output=false): снимок и сброс выполняются, форматирование и запись
-// пропускаются. Сравнение с Enabled даёт цену форматирования и stdout.
+// BenchmarkStatsPublishDisabled измеряет сбор статистики и сброс
+// накопленных измерений времени при выключенном выводе отчёта.
 func BenchmarkStatsPublishDisabled(b *testing.B) {
 	benchStatsPublish(b, true)
 }

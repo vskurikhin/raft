@@ -24,17 +24,17 @@ func (cm *ConsensusModule) SetSnapshotConfig(threshold, trailing int, interval t
 	}
 }
 
-// handleFsmSnapshot обрабатывает запрос на создание снимка от runFSM.
-// Вызывается из горутины runFSM при получении reqSnapshotFuture.
-// Захватывает фактически применённый индекс и терм, вызывает fsm.Snapshot().
+// handleFsmSnapshot создаёт снимок по запросу, который runFSM получает
+// от takeSnapshot через небуферизированный канал fsmSnapshotCh.
 //
-// Источник индекса — cmState.fsmAppliedIndex, а не cmState.lastApplied:
-// lastApplied означает «диапазон отправлен в очередь машины состояний»
-// и продвигается в processLogs до отправки батча, поэтому снимок,
-// созданный по нему, мог не содержать результата применения записи с
-// этим индексом. fsmAppliedIndex публикует та же горутина runFSM после
-// возврата из вызова машины состояний, поэтому опережение невозможно
-// по построению, независимо от планировщика.
+// Индекс снимка берётся из fsmAppliedIndex. Горутина runFSM обновляет его
+// после обработки группы записей. Поле lastApplied может опережать этот
+// индекс, поскольку processLogs обновляет его ещё до отправки группы.
+//
+// Если применённых записей нет или их уже охватывает предыдущий снимок,
+// обработчик отвечает ErrNothingNewToSnapshot. Иначе он определяет терм
+// и конфигурацию для выбранного индекса под защитой cm.mu и освобождает
+// блокировку перед вызовом fsm.Snapshot.
 func (cm *ConsensusModule) handleFsmSnapshot(req *reqSnapshotFuture) {
 	startTimeNow := time.Now()
 	defer func() { cm.latency.handleFsmSnapshot.observe(time.Since(startTimeNow)) }()
@@ -93,8 +93,11 @@ func (cm *ConsensusModule) handleFsmSnapshot(req *reqSnapshotFuture) {
 	req.respond(nil)
 }
 
-// Получает снимок от лидера, сохраняет в SnapshotStore,
-// восстанавливает FSM и заменяет журнал.
+// handleInstallSnapshot принимает снимок от лидера. Если индекс снимка
+// не превышает commitIndex, узел может подтвердить запрос без восстановления
+// машины состояний. В этом случае узел отклоняет снимок, если терм записи
+// с тем же индексом известен и отличается от LastLogTerm.
+// Для нового снимка узел сохраняет данные и запрашивает восстановление.
 func (cm *ConsensusModule) handleInstallSnapshot(rpc RPC, req *InstallSnapshotRequest) {
 	startTimeNow := time.Now()
 	defer func() { cm.latency.installSnapshot.observe(time.Since(startTimeNow)) }()
@@ -188,9 +191,10 @@ func (cm *ConsensusModule) handleInstallSnapshot(rpc RPC, req *InstallSnapshotRe
 	}
 }
 
-// beginInstallSnapshotLocked снимает терм для ответа, отклоняет запрос
-// с устаревшим термом и обновляет отметки контакта с лидером. Возвращает
-// false, если снимок принимать не нужно.
+// beginInstallSnapshotLocked возвращает false для остановленного узла
+// или запроса с устаревшим термом. При большем терме узел становится
+// ведомым. Узел запоминает лидера и время контакта по принятому запросу.
+// Перед отправкой ответа finishInstallSnapshotRPC заново читает терм.
 // Требует удержания cm.mu.
 func (cm *ConsensusModule) beginInstallSnapshotLocked(
 	req *InstallSnapshotRequest, resp *InstallSnapshotResponse,
@@ -214,9 +218,13 @@ func (cm *ConsensusModule) beginInstallSnapshotLocked(
 	return true
 }
 
-// installSnapshotStateLocked заменяет состояние узла метаданными
-// принятого снимка: водяные знаки журнала и снимка, отметки применения
-// и фиксации, уплотнение журнала и запись постоянного состояния.
+// installSnapshotStateLocked сохраняет состояние узла перед восстановлением
+// машины состояний. Если в журнале есть запись с индексом и термом снимка,
+// оставляет записи после неё. Иначе очищает журнал.
+//
+// Обновляет метаданные снимка и конфигурацию, доводит commitIndex
+// и lastApplied как минимум до индекса снимка. После успешного восстановления
+// handleFsmRestore присваивает этот индекс полю fsmAppliedIndex.
 // Требует удержания cm.mu.
 func (cm *ConsensusModule) installSnapshotStateLocked(meta *SnapshotMeta) error {
 	var suffix []LogEntry
@@ -256,8 +264,10 @@ func (cm *ConsensusModule) installSnapshotStateLocked(meta *SnapshotMeta) error 
 	return nil
 }
 
-// receiveSnapshot пишет тело во временный sink без блокировки снимков.
-// Владение готовым временным объектом получает публикующая функция.
+// receiveSnapshot создаёт SnapshotSink и копирует в него тело запроса
+// без удержания snapshotMu. Проверяет размер данных и наличие идентификатора.
+// При ошибке после создания вызывает Cancel. При успехе вызывающий код
+// передаёт открытый SnapshotSink в publishInstalledSnapshot.
 func (cm *ConsensusModule) receiveSnapshot(
 	rpc RPC, req *InstallSnapshotRequest, cfg Configuration,
 ) (SnapshotSink, error) {
@@ -319,8 +329,9 @@ func (cm *ConsensusModule) runSnapshots() {
 	}
 }
 
-// takeSnapshot создаёт снимок и сжимает журнал.
-// Вызывается только из runSnapshots.
+// takeSnapshot запрашивает снимок у runFSM через fsmSnapshotCh,
+// сохраняет его и вызывает publishLocalSnapshot для публикации и уплотнения
+// журнала. Если runFSM отвечает ErrNothingNewToSnapshot, возвращает nil.
 func (cm *ConsensusModule) takeSnapshot() error {
 	startTimeNow := time.Now()
 	defer func() { cm.latency.takeSnapshot.observe(time.Since(startTimeNow)) }()
@@ -373,9 +384,9 @@ func (cm *ConsensusModule) takeSnapshot() error {
 	return cm.publishLocalSnapshot(sink, snapReq)
 }
 
-// shouldSnapshot проверяет, нужно ли создать снимок.
-// Снимок нужен, если с момента последнего снимка накопилось
-// больше snapshotThreshold записей.
+// shouldSnapshot проверяет, достигла ли разность lastLogIndex
+// и lastSnapshotIndex порога snapshotThreshold. Без хранилища снимков
+// или при отрицательном lastLogIndex возвращает false.
 func (cm *ConsensusModule) shouldSnapshot() bool {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()

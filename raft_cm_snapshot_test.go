@@ -18,8 +18,8 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// failingSnapshotStore — тестовый двойник SnapshotStore, чей Create
-// всегда возвращает ошибку и подсчитывает вызовы.
+// failingSnapshotStore подсчитывает вызовы Create и при каждом
+// возвращает ошибку.
 type failingSnapshotStore struct {
 	*store.InmemSnapshot
 	mu      sync.Mutex
@@ -47,11 +47,8 @@ func (f *failingSnapshotStore) createCount() int {
 	return f.creates
 }
 
-// TestRunSnapshots_TakeSnapshotErrorDoesNotCrash проверяет,
-// что ошибка takeSnapshot не роняет процесс: цикл снимков продолжает
-// работать и повторяет попытки (Create вызывается снова). Сама ошибка
-// логируется через traceLogf(_traceLevelKeyEvents, ...) — проверка через перехват лога
-// не выполняется, чтобы не изменять глобальный логгер из теста.
+// TestRunSnapshots_TakeSnapshotErrorDoesNotCrash проверяет, что runSnapshots
+// хотя бы один раз вызывает Create у хранилища, которое возвращает ошибку.
 func TestRunSnapshots_TakeSnapshotErrorDoesNotCrash(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -91,9 +88,10 @@ func TestRunSnapshots_TakeSnapshotErrorDoesNotCrash(t *testing.T) {
 	t.Fatal("takeSnapshot was never attempted: failing store Create not called")
 }
 
-// TestLeaderSendSnapshot_EmptyListSignalsSnapshot проверяет,
-// что при пустом List() у лидера с lastSnapshotIndex >= 0 вызов не
-// паникует, не меняет nextIndex и отправляет сигнал в snapshotCh.
+// TestLeaderSendSnapshot_EmptyListSignalsSnapshot проверяет, что при ошибке
+// openSnapshotForSend узел посылает сигнал в snapshotCh и сохраняет nextIndex.
+// В этом тесте узел не является лидером указанного терма, поэтому
+// openSnapshotForSend возвращает ErrLeadershipLost до вызова List.
 func TestLeaderSendSnapshot_EmptyListSignalsSnapshot(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -118,8 +116,7 @@ func TestLeaderSendSnapshot_EmptyListSignalsSnapshot(t *testing.T) {
 
 // -- Тесты идемпотентности InstallSnapshot. ---
 
-// countingSnapshotStore — обёртка над InmemSnapshot, считающая
-// вызовы Create: признак «снимок действительно применялся».
+// countingSnapshotStore подсчитывает вызовы Create у InmemSnapshot.
 type countingSnapshotStore struct {
 	*store.InmemSnapshot
 	creates atomic.Int64
@@ -130,9 +127,9 @@ func (s *countingSnapshotStore) Create(index, term, configIndex int, configurati
 	return s.InmemSnapshot.Create(index, term, configIndex, configuration)
 }
 
-// newInstallSnapshotCM собирает литеральный CM с уже установленным
-// снимком (lastSnapshotIndex=10, term 2, пустой журнал) для прямого
-// вызова handleInstallSnapshot.
+// newInstallSnapshotCM создаёт ведомого с пустым журналом для проверки
+// InstallSnapshot. Задаёт границу снимка с индексом 10 и термом 2,
+// оставляя хранилище снимков пустым.
 func newInstallSnapshotCM() (*ConsensusModule, *countingSnapshotStore) {
 	countingStore := &countingSnapshotStore{InmemSnapshot: store.NewInmemSnapshot()}
 	cm := &ConsensusModule{
@@ -158,7 +155,7 @@ func newInstallSnapshotCM() (*ConsensusModule, *countingSnapshotStore) {
 	return cm, countingStore
 }
 
-// installSnapshotRequestData — gob-данные снимка для snapshotTestFSM.
+// installSnapshotRequestData кодирует состояние snapshotTestFSM в формате gob.
 func installSnapshotRequestData(t *testing.T, state map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -168,8 +165,8 @@ func installSnapshotRequestData(t *testing.T, state map[string]string) []byte {
 	return buf.Bytes()
 }
 
-// installSnapshotRequest формирует InstallSnapshotRequest с валидной
-// конфигурацией и размером тела.
+// installSnapshotRequest формирует запрос с конфигурацией из одного
+// голосующего узла и указывает размер данных снимка в байтах.
 func installSnapshotRequest(leaderID, lastLogIndex, lastLogTerm int, data []byte) *InstallSnapshotRequest {
 	cfgData, _ := EncodeConfiguration(Configuration{ConfigServers: []ConfigServer{{ID: 0, Address: "0", Suffrage: Voter}}})
 	return &InstallSnapshotRequest{
@@ -202,11 +199,9 @@ func driveInstallSnapshotRPC(t *testing.T, cm *ConsensusModule, req *InstallSnap
 	return *reply
 }
 
-// TestInstallSnapshot_RepeatedIsNoOp — тест 1: два подряд
-// InstallSnapshot с одинаковым индексом — второй обрабатывается как
-// no-op: Success:true, snapshotStore.Create не вызывается повторно,
-// состояние не изменяется. На HEAD до второй вызов создавал
-// бы новый снимок (Create) — тест падает.
+// TestInstallSnapshot_RepeatedIsNoOp проверяет, что ведомый подтверждает
+// повторный запрос без второго вызова Create. Значения lastSnapshotIndex,
+// commitIndex и lastApplied остаются равными 12.
 func TestInstallSnapshot_RepeatedIsNoOp(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -240,9 +235,10 @@ func TestInstallSnapshot_RepeatedIsNoOp(t *testing.T) {
 	}
 }
 
-// TestInstallSnapshot_StaleDoesNotRollBack — тест 2: InstallSnapshot
-// с LastLogIndex меньше текущего lastSnapshotIndex — no-op, commitIndex и
-// lastApplied не уменьшаются (монотонность по построению,).
+// TestInstallSnapshot_StaleDoesNotRollBack проверяет, что ведомый подтверждает
+// запрос со старым индексом и учитывает его в installSnapshotSkippedStale.
+// Create не вызывается, lastSnapshotIndex, commitIndex и lastApplied
+// остаются равными 10.
 func TestInstallSnapshot_StaleDoesNotRollBack(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -269,8 +265,7 @@ func TestInstallSnapshot_StaleDoesNotRollBack(t *testing.T) {
 	}
 }
 
-// countingReader — ридер, считающий прочитанные байты: проверка drain
-// тела запроса при no-op.
+// countingReader подсчитывает число прочитанных байтов.
 type countingReader struct {
 	r io.Reader
 	n atomic.Int64
@@ -282,9 +277,8 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// TestInstallSnapshot_NoOpDrainsBody — тест 3 (часть 1): при no-op
-// тело запроса обязано быть вычитано существующим drain-механизмом в defer
-// иначе на TCP-транспорте соединение рассинхронизируется.
+// TestInstallSnapshot_NoOpDrainsBody проверяет, что при пропуске устаревшего
+// снимка finishInstallSnapshotRPC дочитывает тело запроса до конца.
 func TestInstallSnapshot_NoOpDrainsBody(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -306,9 +300,8 @@ func TestInstallSnapshot_NoOpDrainsBody(t *testing.T) {
 	}
 }
 
-// TestInstallSnapshot_NoOpKeepsTransportUsable — тест 3
-// (TCP): после no-op новый обычный RPC корректно кадрируется.
-// Соединение снимка закрыто, транспорт остаётся работоспособным.
+// TestInstallSnapshot_NoOpKeepsTransportUsable проверяет, что после запроса
+// с устаревшим снимком следующий вызов AppendEntries по TCP проходит успешно.
 func TestInstallSnapshot_NoOpKeepsTransportUsable(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -359,9 +352,9 @@ func TestInstallSnapshot_NoOpKeepsTransportUsable(t *testing.T) {
 	}
 }
 
-// commandIndexMap — соответствие «индекс записи журнала → ключ команды».
-// Вычисляется из ApplyFuture.Index(), а не задаётся константой: индекс
-// зависит от noop-записи лидера и от истории узла.
+// commandIndexMap связывает индекс записи журнала с ключом команды.
+// Индекс берётся из ApplyFuture.Index(), поскольку на него влияют
+// запись LogNoop при выборе лидера и предыдущие записи журнала.
 type commandIndexMap map[int]string
 
 // decodeSnapshotState декодирует состояние snapshotTestFSM из снимка.
@@ -383,9 +376,8 @@ func decodeSnapshotState(t *testing.T, store SnapshotStore, id string) map[strin
 	return state
 }
 
-// checkSnapshotsContainAppliedCommands проверяет инвариант снимка по содержимому:
-// снимок с meta.Index = N обязан содержать результат применения всех
-// команд, записи которых имеют индекс ≤ N.
+// checkSnapshotsContainAppliedCommands проверяет, что в каждом снимке
+// есть ключи всех команд из byIndex с индексом не выше meta.Index.
 func checkSnapshotsContainAppliedCommands(t *testing.T, store SnapshotStore, byIndex commandIndexMap) {
 	t.Helper()
 	metas, err := store.List()
@@ -414,10 +406,9 @@ func checkSnapshotsContainAppliedCommands(t *testing.T, store SnapshotStore, byI
 	}
 }
 
-// waitForAllKeys ждёт (condition-wait), пока в машине состояний окажутся
-// все ключи k0..kN-1 со значениями v0..vN-1. При неуспехе перечисляет
-// именно потерянные ключи: проверка «только последний ключ» недооценивает
-// потерю подтверждённых записей.
+// waitForAllKeys ждёт, пока у каждого из n ключей вида k0, k1, … появится
+// ожидаемое значение с тем же номером (v0, v1, …). По истечении времени
+// перечисляет отсутствующие ключи и ключи с неверными значениями.
 func waitForAllKeys(t *testing.T, fsm *snapshotTestFSM, n int, budget time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(budget)
@@ -439,11 +430,9 @@ func waitForAllKeys(t *testing.T, fsm *snapshotTestFSM, n int, budget time.Durat
 	t.Fatalf("keys lost after restart: %v (of k0..k%d)", missing, n-1)
 }
 
-// TestSnapshotContent_MatchesMetaIndex — валидация содержимого снимков:
-// сценарий аналитика (10 команд, порог 4, интервал 50 мс, хвост 2) на
-// FileStorage + FileSnapshot. Каждый снимок обязан содержать
-// результат применения всех команд с индексом не выше своего meta.Index.
-// На коде до исправления новейший снимок регулярно оказывается дефектным.
+// TestSnapshotContent_MatchesMetaIndex отправляет десять команд и проверяет
+// в каждом сохранённом снимке наличие ключей команд с индексом до meta.Index
+// включительно.
 func TestSnapshotContent_MatchesMetaIndex(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -480,15 +469,15 @@ func TestSnapshotContent_MatchesMetaIndex(t *testing.T) {
 	checkSnapshotsContainAppliedCommands(t, stor, byIndex)
 }
 
-// TestSnapshotIndexProperty_BothSelectBranches — property-тест обоих
-// исходов select в runFSM (варианты A и B).
+// TestSnapshotIndexProperty_BothSelectBranches проверяет, что индекс
+// снимка не превышает MaxApplied на момент вызова Snapshot.
 //
-// В каждой итерации: первая команда стоит на шлюзе внутри Apply, вторая
-// ждёт в буфере fsmMutateCh, запрос снимка — на рандеву fsmSnapshotCh.
-// После открытия шлюза оба канала готовы, и выбор ветви случаен.
-// Проверяемое свойство истинно при любом выборе: meta.Index созданного
-// снимка не превышает максимальный индекс, применение которого к машине
-// состояний завершилось к моменту вызова Snapshot().
+// Пока первая команда ждёт внутри Apply, вторая уже в fsmMutateCh.
+// Запрос снимка отправляется через небуферизированный канал fsmSnapshotCh.
+// После завершения Apply горутина runFSM может получить запрос снимка
+// до или после обработки второй команды. Если за 30 попыток отставания
+// машины состояний не было, тест завершается ошибкой. Если отставание
+// было, но наблюдался только один порядок, тест пропускается.
 func TestSnapshotIndexProperty_BothSelectBranches(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -597,12 +586,9 @@ func TestSnapshotIndexProperty_BothSelectBranches(t *testing.T) {
 	}
 }
 
-// TestSnapshot_RestartFromSnapshotProducesNewSnapshot — Путь 2 и риск
-// «тихой остановки создания снимков»: после перезапуска из снимка отметка
-// применения синхронизирована со снимком, и новые команды приводят к
-// новому снимку со строго большим индексом. Без инициализации отметки на
-// пути восстановления запрос снимка навсегда отвечал бы
-// ErrNothingNewToSnapshot.
+// TestSnapshot_RestartFromSnapshotProducesNewSnapshot проверяет, что после
+// перезапуска fsmAppliedIndex равен индексу восстановленного снимка,
+// а после новых команд индекс следующего снимка строго больше.
 func TestSnapshot_RestartFromSnapshotProducesNewSnapshot(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -676,11 +662,10 @@ func TestSnapshot_RestartFromSnapshotProducesNewSnapshot(t *testing.T) {
 	t.Fatalf("no new snapshot after restart: lastSnapshotIndex still %d", restoredSnapIdx)
 }
 
-// TestSnapshot_InstallSyncsFollowerWatermark — канал распространения
-// дефектного снимка (отставший follower получает InstallSnapshot):
-// после установки отметка применения приёмника не отстаёт от индекса
-// снимка, индексы сходятся между собой, а состояние машины состояний
-// follower'а совпадает с лидерским.
+// TestSnapshot_InstallSyncsFollowerWatermark проверяет, что у ведомого
+// fsmAppliedIndex достигает индекса принятого снимка и затем совпадает
+// с lastApplied и commitIndex. Тест также проверяет, что машины состояний
+// ведомого и лидера содержат одинаковые данные.
 func TestSnapshot_InstallSyncsFollowerWatermark(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -712,10 +697,10 @@ func TestSnapshot_InstallSyncsFollowerWatermark(t *testing.T) {
 	h.waitForFSMStateEqual(leaderID, followerID, 10*time.Second)
 }
 
-// TestSnapshot_UnappliedBatchesReplayedAfterRestart — записи, оставшиеся
-// в очереди машины состояний на момент остановки, не теряются: отметка
-// применения их не учитывает, снимок их не фиксирует, а после
-// перезапуска они переигрываются из журнала.
+// TestSnapshot_UnappliedBatchesReplayedAfterRestart проверяет восстановление
+// восьми пар «ключ — значение». После первых пяти команд узел создаёт снимок.
+// Вызов abortApplies не даёт трём оставшимся командам изменить состояние
+// до остановки. После перезапуска тест проверяет значения всех восьми ключей.
 func TestSnapshot_UnappliedBatchesReplayedAfterRestart(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -826,9 +811,8 @@ func TestSnapshot_UnappliedBatchesReplayedAfterRestart(t *testing.T) {
 	t.Fatalf("after restart keys are missing from the FSM: %v", missing)
 }
 
-// newFsmSnapshotCM собирает литеральный CM для прямого вызова
-// handleFsmSnapshot: журнал из одной записи, счётчики и латентность —
-// нулевые значения (готовы к использованию).
+// newFsmSnapshotCM создаёт узел с одной записью в журнале и заданными
+// индексами для прямого вызова handleFsmSnapshot.
 func newFsmSnapshotCM(fsmApplied, dispatched, lastSnapshotIndex int) *ConsensusModule {
 	cm := &ConsensusModule{
 		storage:    store.NewMapStorage(),
@@ -846,8 +830,9 @@ func newFsmSnapshotCM(fsmApplied, dispatched, lastSnapshotIndex int) *ConsensusM
 	return cm
 }
 
-// TestSnapshotCounter_NotIncrementedWhenFSMInSync — счётчик прохождения
-// окна не растёт, когда машина состояний не отстаёт от диспетчеризации.
+// TestSnapshotCounter_NotIncrementedWhenFSMInSync проверяет, что при равных
+// fsmAppliedIndex и lastApplied счётчик snapshotIndexBehindDispatched
+// остаётся нулевым.
 func TestSnapshotCounter_NotIncrementedWhenFSMInSync(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -869,9 +854,9 @@ func TestSnapshotCounter_NotIncrementedWhenFSMInSync(t *testing.T) {
 	}
 }
 
-// TestSnapshotCounter_IncrementedWhenFSMBehind — счётчик растёт ровно на
-// единицу за запрос снимка, когда машина состояний отстаёт от
-// диспетчеризации, а индекс снимка берётся из отметки применения.
+// TestSnapshotCounter_IncrementedWhenFSMBehind проверяет, что при отставании
+// машины состояний снимок получает индекс fsmAppliedIndex, а счётчик
+// snapshotIndexBehindDispatched увеличивается на единицу.
 func TestSnapshotCounter_IncrementedWhenFSMBehind(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -893,10 +878,9 @@ func TestSnapshotCounter_IncrementedWhenFSMBehind(t *testing.T) {
 	}
 }
 
-// TestSnapshotGuard_NothingNewAtSnapshotIndex — предохранитель
-// монотонности: если с момента прошлого снимка машина состояний не
-// применила ни одной новой записи, takeSnapshot возвращает nil и не
-// обращается к хранилищу снимков.
+// TestSnapshotGuard_NothingNewAtSnapshotIndex проверяет, что при равных
+// fsmAppliedIndex и lastSnapshotIndex метод takeSnapshot возвращает nil
+// без вызова Create.
 func TestSnapshotGuard_NothingNewAtSnapshotIndex(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -925,8 +909,8 @@ func TestSnapshotGuard_NothingNewAtSnapshotIndex(t *testing.T) {
 	}
 }
 
-// gatedFSMCase — вариант машины состояний для сценариев со шлюзом:
-// покрываются обе ветви runFSM (applySingle и applyBatch).
+// gatedFSMCase задаёт вариант машины состояний с управляемой приостановкой
+// обработки команд в Apply или ApplyBatch.
 type gatedFSMCase struct {
 	name  string
 	fsm   FSM
@@ -949,16 +933,11 @@ func readWatermarks(cm *ConsensusModule) (int, int) {
 	return cm.cmState.lastApplied, cm.cmState.fsmAppliedIndex
 }
 
-// TestSnapshotIndexNotAheadOfFSM_Deterministic — ключевой тест исправления.
-//
-// Детерминированно воспроизводит окно «диапазон отправлен в очередь машины
-// состояний, но ещё не применён»: горутина runFSM стоит внутри Apply на
-// шлюзе, тогда как lastApplied уже продвинут processLogs до индекса
-// следующей записи. В этот момент из горутины теста запрашивается снимок.
-//
-// Требуемое свойство: индекс снимка не превышает максимальный индекс,
-// применение которого к машине состояний завершилось. На коде до
-// исправления индекс брался из lastApplied, и тест падает.
+// TestSnapshotIndexNotAheadOfFSM_Deterministic приостанавливает обработку
+// второй команды внутри Apply или ApplyBatch. К этому моменту lastApplied
+// уже опережает fsmAppliedIndex. Тест напрямую вызывает handleFsmSnapshot
+// и проверяет, что снимок получил индекс первой команды, а счётчик
+// snapshotIndexBehindDispatched увеличился на единицу.
 func TestSnapshotIndexNotAheadOfFSM_Deterministic(t *testing.T) {
 	for _, tc := range gatedFSMCases(8) {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1031,10 +1010,9 @@ func TestSnapshotIndexNotAheadOfFSM_Deterministic(t *testing.T) {
 	}
 }
 
-// TestFsmAppliedIndex_EmptyStartHasNothingToSnapshot — Путь 1 (пустой
-// старт) и граница -1: пока машина состояний ничего не применила,
-// handleFsmSnapshot отвечает ErrNothingNewToSnapshot, а takeSnapshot
-// трактует это как «не ошибка» и не обращается к хранилищу снимков.
+// TestFsmAppliedIndex_EmptyStartHasNothingToSnapshot проверяет, что до
+// первого применения записи при fsmAppliedIndex = −1 метод takeSnapshot
+// возвращает nil без вызова Create.
 func TestFsmAppliedIndex_EmptyStartHasNothingToSnapshot(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1061,9 +1039,9 @@ func TestFsmAppliedIndex_EmptyStartHasNothingToSnapshot(t *testing.T) {
 	}
 }
 
-// TestFsmAppliedIndex_FreshStartAdvancesOnFirstBatch — Путь 1: до первого
-// применения отметка равна -1, после применения первой команды совпадает
-// с индексом её записи журнала.
+// TestFsmAppliedIndex_FreshStartAdvancesOnFirstBatch проверяет, что у нового
+// узла fsmAppliedIndex равен −1, а после применения первой команды достигает
+// индекса её записи в журнале.
 func TestFsmAppliedIndex_FreshStartAdvancesOnFirstBatch(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1100,10 +1078,10 @@ func TestFsmAppliedIndex_FreshStartAdvancesOnFirstBatch(t *testing.T) {
 	}
 }
 
-// TestFsmAppliedIndex_InstallSnapshotSyncsWatermark — Путь 3: после
-// успешной установки снимка отметка фактически применённого индекса
-// совпадает с lastApplied, commitIndex и индексом снимка; запрос
-// устаревшего снимка значений не меняет.
+// TestFsmAppliedIndex_InstallSnapshotSyncsWatermark проверяет, что после
+// установки снимка с индексом 12 значения fsmAppliedIndex, lastApplied
+// и commitIndex равны 12. После запроса с индексом 5 тест проверяет,
+// что fsmAppliedIndex остался равен 12.
 func TestFsmAppliedIndex_InstallSnapshotSyncsWatermark(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1131,9 +1109,9 @@ func TestFsmAppliedIndex_InstallSnapshotSyncsWatermark(t *testing.T) {
 	}
 }
 
-// TestPublishFsmApplied_Monotonic — продвижение отметки монотонно:
-// запоздалый батч со старыми индексами не откатывает её назад, пустой
-// батч значение не меняет.
+// TestPublishFsmApplied_Monotonic проверяет, что пустая группа и группа
+// со старой записью не меняют fsmAppliedIndex. Для группы новых записей
+// он принимает индекс последней записи.
 func TestPublishFsmApplied_Monotonic(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
