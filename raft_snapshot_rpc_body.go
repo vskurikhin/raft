@@ -7,8 +7,9 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// snapshotRPCBody считает принятые байты, включая данные перед ошибкой Write.
-// Сокетом владеет транспорт; эта обёртка его не закрывает.
+// snapshotRPCBody ограничивает чтение тела снимка объявленным размером,
+// учитывает число оставшихся байтов и сохраняет последнюю ошибку чтения.
+// Сокет закрывает транспорт.
 type snapshotRPCBody struct {
 	limited  io.LimitedReader
 	shutdown <-chan struct{}
@@ -36,8 +37,10 @@ func (b *snapshotRPCBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// finishInstallSnapshotRPC читает остаток только живого потока, без mutex.
-// После дочитывания ответ отражает текущий терм, а не терм начала Restore.
+// finishInstallSnapshotRPC дочитывает остаток тела снимка без удержания
+// cm.mu, если узел не останавливается и ранее не было ошибки чтения.
+// Перед отправкой ответа метод указывает текущий терм и сбрасывает
+// Success при ошибке, остановке узла или несовпадении терма с запросом.
 func (cm *ConsensusModule) finishInstallSnapshotRPC(
 	rpc RPC, req *InstallSnapshotRequest, resp *InstallSnapshotResponse, rpcErr error, body *snapshotRPCBody,
 ) {

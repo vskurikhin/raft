@@ -16,8 +16,10 @@ func copySnapshotMeta(meta *SnapshotMeta) SnapshotMeta {
 	return copied
 }
 
-// configurationAtIndexLocked начинает с основы снимка либо начального
-// состава. Запись конфигурации с индексом 0 заменяет начальное значение.
+// configurationAtIndexLocked возвращает конфигурацию на заданном
+// индексе и индекс её последнего изменения. За основу берётся
+// конфигурация снимка или начальный состав кластера. Во втором случае
+// запись конфигурации с индексом 0 заменяет начальный состав.
 // Требует удержания cm.mu.
 func (cm *ConsensusModule) configurationAtIndexLocked(index int) (Configuration, int, error) {
 	if index < 0 {
@@ -76,8 +78,9 @@ func checkRetainedSnapshotConfiguration(meta *SnapshotMeta, entries []LogEntry) 
 	return nil
 }
 
-// snapshotConfigurations формирует committed из снимка, latest из суффикса.
-// Наличие более поздней записи само по себе не доказывает её фиксацию.
+// snapshotConfigurations восстанавливает committed и latest из снимка.
+// Записи LogConfiguration после индекса снимка обновляют только latest,
+// поскольку их наличие в журнале не доказывает фиксацию.
 func snapshotConfigurations(meta *SnapshotMeta, entries []LogEntry) (configurations, error) {
 	result := configurations{
 		committed: copySnapshotConfiguration(meta.Configuration), committedIndex: meta.ConfigIndex,

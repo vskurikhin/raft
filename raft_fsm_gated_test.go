@@ -10,17 +10,11 @@ import (
 	"time"
 )
 
-// gatedTestFSM — тестовая машина состояний с управляемым шлюзом.
-//
-// Каждый вызов Apply для записи типа LogCommand забирает один пропуск из
-// шлюза; пока пропусков нет, вызов стоит внутри Apply. Это позволяет
-// детерминированно, без зависимости от планировщика, воспроизвести
-// состояние «диапазон отправлен в очередь машины состояний, но ещё не
-// применён», в котором раньше создавался снимок с завышенным индексом.
-//
-// Всё изменяемое состояние защищено mu: запись выполняется из горутины
-// runFSM, чтение — из горутины теста и из Snapshot. Ожидание пропуска
-// выполняется без удержания mu, иначе Snapshot встал бы вместе с Apply.
+// gatedTestFSM позволяет тесту задерживать применение команд.
+// Каждый вызов Apply ждёт отдельного разрешения из канала gate
+// или сигнала остановки. Так тест может проверить, что индекс снимка
+// учитывает только обработанные записи, даже если следующие уже
+// переданы в очередь. Во время ожидания Apply не удерживает mu.
 type gatedTestFSM struct {
 	mu         sync.Mutex
 	state      map[string]string
@@ -30,16 +24,16 @@ type gatedTestFSM struct {
 	abort      chan struct{}
 }
 
-// gatedSnapshotState — сериализуемое содержимое снимка gatedTestFSM.
-// MaxApplied позволяет тесту сверить содержимое снимка с его meta.Index.
+// gatedSnapshotState хранит копию состояния и наибольший индекс
+// применённой записи. Тест сравнивает MaxApplied с индексом снимка.
 type gatedSnapshotState struct {
 	State      map[string]string
 	MaxApplied int
 }
 
-// newGatedTestFSM создаёт машину состояний с ёмкостью шлюза gateCapacity.
-// Ёмкость должна покрывать максимальное число пропусков, выданных до того,
-// как их заберёт runFSM: release не должен блокировать горутину теста.
+// newGatedTestFSM задаёт ёмкость канала gate. Чтобы release
+// не блокировал тест, канал должен вмещать все разрешения,
+// которые тест выдаёт заранее.
 func newGatedTestFSM(gateCapacity int) *gatedTestFSM {
 	return &gatedTestFSM{
 		state:      make(map[string]string),
@@ -49,16 +43,14 @@ func newGatedTestFSM(gateCapacity int) *gatedTestFSM {
 	}
 }
 
-// abortApplies переводит машину состояний в режим завершения: все вызовы
-// Apply, стоящие на шлюзе и приходящие далее, возвращаются немедленно и
-// состояние не меняют. Нужен для сценария остановки узла с записями,
-// отправленными в очередь, но не применёнными: контракт FSM требует, чтобы
-// Apply завершался, иначе Stop() не дождался бы горутины runFSM.
+// abortApplies закрывает канал abort, чтобы при остановке узла
+// Apply мог завершиться без разрешения из gate. Если Apply получает
+// сигнал из abort, состояние остаётся прежним.
 func (f *gatedTestFSM) abortApplies() {
 	close(f.abort)
 }
 
-// release выдаёт n пропусков: столько вызовов Apply смогут завершиться.
+// release выдаёт разрешения на применение n записей.
 func (f *gatedTestFSM) release(n int) {
 	for i := 0; i < n; i++ {
 		f.gate <- struct{}{}
@@ -134,8 +126,8 @@ func (f *gatedTestFSM) maxAppliedIndex() int {
 	return f.maxApplied
 }
 
-// enteredCount возвращает число вызовов Apply, дошедших до шлюза.
-// Наблюдаемый признак для condition-wait вместо фиксированной паузы.
+// enteredCount возвращает число вызовов Apply, включая те,
+// которые ещё ждут разрешения на применение команды.
 func (f *gatedTestFSM) enteredCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -148,10 +140,9 @@ func (f *gatedTestFSM) getState(key string) string {
 	return f.state[key]
 }
 
-// gatedBatchingTestFSM — вариант gatedTestFSM, реализующий BatchingFSM,
-// чтобы обе ветви runFSM (applyBatch и applySingle) проверялись одними и
-// теми же сценариями. Каждая запись батча забирает свой пропуск, поэтому
-// шлюз управляет батчем так же по-записно.
+// gatedBatchingTestFSM реализует [BatchingFSM] для тех же сценариев,
+// что и gatedTestFSM. Метод ApplyBatch вызывает Apply для каждой
+// команды, поэтому тест управляет применением команд по одной.
 type gatedBatchingTestFSM struct {
 	*gatedTestFSM
 }
@@ -168,9 +159,9 @@ func (f *gatedBatchingTestFSM) ApplyBatch(logs []*LogEntry) []any {
 	return responses
 }
 
-// waitForCondition — condition-wait с poll-интервалом (не фиксированная
-// пауза): ждёт выполнения cond до истечения budget, иначе валит тест с
-// сообщением msg.
+// waitForCondition проверяет условие cond с интервалом 2 мс.
+// Если за время budget условие не выполнено, тест завершается
+// с ошибкой и сообщением msg.
 func waitForCondition(t *testing.T, budget time.Duration, msg string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(budget)

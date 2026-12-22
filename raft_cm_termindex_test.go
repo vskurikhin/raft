@@ -8,10 +8,9 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// mockTransportConflict — минимальная реализация Transport для тестов
-// обработки ConflictTerm в leaderSendAEsToPeer.
-// Позволяет задать фиксированный ответ AppendEntries с указанными
-// replyTerm (должен совпадать с currentTerm лидера), Success, ConflictTerm.
+// mockTransportConflict возвращает заданные Term, Success и ConflictTerm
+// в ответ на AppendEntries. Для проверки обработки конфликта терм ответа
+// должен совпадать с текущим термом лидера.
 type mockTransportConflict struct {
 	Transport
 	replyTerm    int
@@ -27,19 +26,9 @@ func (m *mockTransportConflict) AppendEntries(_ ServerID, _ AppendEntriesArgs) (
 	}, nil
 }
 
-// TestTermIndexMap_AppendEntries проверяет инкрементальное обновление
-// termIndexMap в dispatchLogsLocked при добавлении записей в конец лога.
-//
-// Сценарий:
-//  1. Создать CM с пустым логом, currentTerm=1.
-//  2. Вызвать dispatchLogsLocked с 3 записями — все получают Term=1.
-//  3. Проверить termIndexMap[1] == 3 (последний Index с Term=1).
-//  4. Сменить currentTerm на 2.
-//  5. Вызвать dispatchLogsLocked с 1 записью — получает Term=2.
-//  6. Проверить termIndexMap[2] == 4 (обновлён).
-//  7. Проверить termIndexMap[1] == 3 (не изменился).
-//
-// Ожидание: termIndexMap корректно отражает последний индекс каждого терма.
+// TestTermIndexMap_AppendEntries проверяет, что dispatchLogsLocked
+// обновляет в termIndexMap индекс последней записи текущего терма
+// и сохраняет индексы предыдущих термов.
 func TestTermIndexMap_AppendEntries(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -102,16 +91,9 @@ func TestTermIndexMap_AppendEntries(t *testing.T) {
 	}
 }
 
-// TestTermIndexMap_CompactLogs проверяет перестройку termIndexMap
-// после сжатия начала журнала.
-//
-// Сценарий:
-//  1. Создать CM с логом: T1/I1, T1/I2, T2/I3, T3/I4, T4/I5.
-//  2. Проверить начальное состояние termIndexMap.
-//  3. compactLogsLocked(3) — удалить записи с Index < 3.
-//  4. Проверить: T1 удалён из карты, T2/I3, T3/I4, T4/I5 сохранены.
-//
-// Ожидание: после сжатия карта содержит только оставшиеся термы.
+// TestTermIndexMap_CompactLogs проверяет, что после сжатия журнала
+// termIndexMap содержит индекс последней записи каждого оставшегося
+// терма. Термы, все записи которых удалены, исчезают из карты.
 func TestTermIndexMap_CompactLogs(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -159,17 +141,9 @@ func TestTermIndexMap_CompactLogs(t *testing.T) {
 	}
 }
 
-// TestTermIndexMap_AppendEntriesConflict проверяет перестройку termIndexMap
-// при обрезке лога в AppendEntries handler из-за несовпадения термов.
-//
-// Сценарий:
-//  1. Создать CM (Follower) с логом: T1/I1, T1/I2, T2/I3.
-//  2. Вызвать AppendEntries с PrevLogIndex=2, PrevLogTerm=1,
-//     Entries=[{Index:3, Term:3}] — конфликт на Index=3.
-//  3. После обработки: лог обрезан на logInsertPos, Term=2 удалён.
-//  4. Проверить: termIndexMap[T2] не существует, termIndexMap[T3]==3.
-//
-// Ожидание: termIndexMap корректно отражает новый состав лога.
+// TestTermIndexMap_AppendEntriesConflict проверяет обновление termIndexMap
+// при конфликте в AppendEntries. После замены записи с индексом 3
+// из карты исчезает терм 2, а терму 3 соответствует индекс 3.
 func TestTermIndexMap_AppendEntriesConflict(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -247,15 +221,9 @@ func TestTermIndexMap_AppendEntriesConflict(t *testing.T) {
 	}
 }
 
-// TestTermIndexMap_RestoreFromStorage проверяет перестройку termIndexMap
-// после загрузки состояния из storage.
-//
-// Сценарий:
-//  1. Создать CM, заполнить лог, сохранить (persistToStorage).
-//  2. Создать новый CM с тем же storage, вызвать restoreFromStorage.
-//  3. Проверить: termIndexMap восстановлен из log.
-//
-// Ожидание: termIndexMap содержит все термы из восстановленного лога.
+// TestTermIndexMap_RestoreFromStorage проверяет, что при повторном
+// создании узла с тем же хранилищем termIndexMap содержит индекс
+// последней записи каждого терма из восстановленного журнала.
 func TestTermIndexMap_RestoreFromStorage(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -308,17 +276,9 @@ func TestTermIndexMap_RestoreFromStorage(t *testing.T) {
 	}
 }
 
-// TestTermIndexMap_LeaderSendAEsConflictLookup проверяет, что
-// leaderSendAEsToPeer использует termIndexMap для ConflictTerm lookup
-// и устанавливает корректный nextIndex (LogEntry.Index, не slice position).
-//
-// Сценарий:
-//  1. Создать CM-лидер с логом: T1/I1, T2/I2, T2/I3.
-//  2. nextIndex[peerID] = 3, currentTerm = 2.
-//  3. Вызвать leaderSendAEsToPeer с mock, возвращающим ConflictTerm=2.
-//  4. Проверить: nextIndex[peerID] = I3 + 1 = 4.
-//
-// Ожидание: O(1) lookup в termIndexMap даёт correct raft index.
+// TestTermIndexMap_LeaderSendAEsConflictLookup проверяет, что лидер
+// вычисляет nextIndex как termIndexMap[ConflictTerm] + 1, если
+// в его журнале есть записи указанного терма.
 func TestTermIndexMap_LeaderSendAEsConflictLookup(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -380,21 +340,10 @@ func TestTermIndexMap_LeaderSendAEsConflictLookup(t *testing.T) {
 	}
 }
 
-// TestTermIndexMap_SlicePositionBug проверяет, что скрытый баг со slice
-// position исправлен: после сжатия журнала termIndexMap возвращает
-// LogEntry.Index, а не slice position.
-//
-// Старое поведение (slices.Backward):
-//   - cm.cmState.log = [{I100,T1}, {I200,T2}, {I300,T2}]
-//   - compactLogsLocked(100) → log не меняется (pos=0)
-//   - slices.Backward даёт i=2 для последней записи T2
-//   - nextIndex = 2+1 = 3 — НЕВЕРНО (должно быть 301)
-//
-// Новое поведение (termIndexMap):
-//   - termIndexMap[T2] = 300 (LogEntry.Index)
-//   - nextIndex = 300 + 1 = 301 — ВЕРНО
-//
-// Ожидание: nextIndex = 301, подтверждающий исправление бага.
+// TestTermIndexMap_SlicePositionBug проверяет расчёт nextIndex
+// по индексу записи журнала. В тесте заданы индексы 100, 200 и 300.
+// Последняя запись терма 2 занимает позицию 2 в срезе, но её индекс
+// равен 300, поэтому nextIndex должен стать равным 301.
 func TestTermIndexMap_SlicePositionBug(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -458,9 +407,9 @@ func TestTermIndexMap_SlicePositionBug(t *testing.T) {
 	}
 }
 
-// TestTermIndexMap_NoSlicesImport подтверждает, что пакет slices
-// удалён из импорта raft_cm_replication.go и больше не используется
-// в логике репликации.
+// TestTermIndexMap_NoSlicesImport не содержит проверок.
+// Компиляция пакета не подтверждает отсутствие импорта slices
+// или использование termIndexMap.
 func TestTermIndexMap_NoSlicesImport(t *testing.T) {
 	// Импорт "slices" был удалён в пользу прямого map lookup.
 	// Перекомпиляция пакета подтверждает отсутствие ошибок.

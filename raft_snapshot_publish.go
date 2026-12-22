@@ -30,8 +30,10 @@ func (cm *ConsensusModule) snapshotInstallDecision(term, index, boundaryTerm int
 	return true, result
 }
 
-// publishInstalledSnapshot владеет snapshotMu до окончания Restore/очистки.
-// Данные RPC к этому моменту уже прочитаны, сетевых операций здесь нет.
+// publishInstalledSnapshot удерживает snapshotMu во время публикации
+// принятого снимка, ожидания результата восстановления и очистки
+// хранилища. При остановке узла ожидание может завершиться, пока
+// Restore ещё выполняется. Данные RPC прочитаны до взятия блокировки.
 func (cm *ConsensusModule) publishInstalledSnapshot(
 	sink SnapshotSink, req *InstallSnapshotRequest, cfg Configuration,
 ) fsmRestoreResult {
@@ -81,7 +83,10 @@ func (cm *ConsensusModule) canPublishSnapshot(index int) (bool, error) {
 	return index > cm.cmState.lastSnapshotIndex, nil
 }
 
-// publishLocalSnapshot защищает Close, выбор WAL и очистку одним snapshotMu.
+// publishLocalSnapshot под защитой snapshotMu завершает запись снимка,
+// обновляет его метаданные и сохраняет состояние узла после сжатия
+// журнала с учётом trailingLogs. Если хранилище поддерживает очистку,
+// узел запрашивает удаление устаревших снимков до снятия блокировки.
 func (cm *ConsensusModule) publishLocalSnapshot(sink SnapshotSink, req *reqSnapshotFuture) error {
 	cm.snapshotMu.Lock()
 	defer cm.snapshotMu.Unlock()

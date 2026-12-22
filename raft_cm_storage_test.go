@@ -12,8 +12,8 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// writeSnapshotData записывает снимок с gob-кодированным map в
-// FileSnapshot и возвращает его метаданные.
+// writeSnapshotData сохраняет состояние в FileSnapshot в формате gob
+// и возвращает метаданные созданного снимка.
 func writeSnapshotData(t *testing.T, store *store.FileSnapshot, index, term int, state map[string]string) *SnapshotMeta {
 	t.Helper()
 	sink, err := store.Create(index, term, index, Configuration{})
@@ -39,8 +39,8 @@ func writeSnapshotData(t *testing.T, store *store.FileSnapshot, index, term int,
 	return nil
 }
 
-// waitForSnapshotAndCompaction ждёт, пока узел создаст снимок и
-// фактически сжимает журнал.
+// waitForSnapshotAndCompaction возвращает индекс снимка, когда он
+// положителен и в журнале осталось меньше originalLogLen записей.
 func waitForSnapshotAndCompaction(t *testing.T, cm *ConsensusModule, originalLogLen int) int {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -59,12 +59,9 @@ func waitForSnapshotAndCompaction(t *testing.T, cm *ConsensusModule, originalLog
 	return -1
 }
 
-// waitForSnapshotQuiescence ждёт, пока цикл снимков узла гарантированно
-// завершит все записи: persisted lastSnapshotIndex совпадает с in-memory
-// значением и порог нового снимка не достигнут. Необходимо перед
-// созданием второго FileStorage на той же директории при in-process
-// рестарте — иначе поздний persistToStorage из runSnapshots смог бы
-// пересечься с записью нового экземпляра (общий <key>.dat.tmp).
+// waitForSnapshotQuiescence ждёт совпадения lastSnapshotIndex в памяти
+// и хранилище. При этом разность lastLogIndex и lastSnapshotIndex
+// должна быть меньше порога создания нового снимка.
 func waitForSnapshotQuiescence(t *testing.T, cm *ConsensusModule, storage Storage, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -87,10 +84,10 @@ func waitForSnapshotQuiescence(t *testing.T, cm *ConsensusModule, storage Storag
 	t.Fatal("timeout waiting for snapshot quiescence")
 }
 
-// TestRestoreFromSnapshotStore_RestoresFSMAndIndex — рестарт узла с
-// FileStorage + FileSnapshot: FSM восстанавливается из снимка,
-// lastApplied/commitIndex соответствуют индексу снимка, суффикс лога
-// реплицируется после выборов.
+// TestRestoreFromSnapshotStore_RestoresFSMAndIndex проверяет, что после
+// перезапуска узел восстанавливает состояние и индексы lastApplied,
+// fsmAppliedIndex и commitIndex из снимка. После выборов и фиксации новой
+// команды тест проверяет все ключи, включая записанные после снимка.
 func TestRestoreFromSnapshotStore_RestoresFSMAndIndex(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -184,8 +181,9 @@ func TestRestoreFromSnapshotStore_RestoresFSMAndIndex(t *testing.T) {
 	waitForAllKeys(t, fsm2, numCommands+1, 10*time.Second)
 }
 
-// TestRestoreFromSnapshotStore_EmptyStoreNoSnapshots — старт без снимков
-// не падает (свежий узел).
+// TestRestoreFromSnapshotStore_EmptyStoreNoSnapshots проверяет, что
+// при отсутствии снимков восстановление на новом узле завершается
+// без ошибки и lastApplied остаётся равным -1.
 func TestRestoreFromSnapshotStore_EmptyStoreNoSnapshots(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -208,10 +206,10 @@ func TestRestoreFromSnapshotStore_EmptyStoreNoSnapshots(t *testing.T) {
 	}
 }
 
-// TestRestoreFromSnapshotStore_FailFastGap проверяет детектирование
-// нарушений инвариантов: пустой store при усечённом логе, снимок старее
-// lastSnapshotIndex, дыра между снимком и логом, безусловный инвариант
-// при пустом журнале.
+// TestRestoreFromSnapshotStore_FailFastGap проверяет отказ при отсутствии
+// нужного снимка, устаревшем снимке или пропуске записей между снимком
+// и журналом. Даже при пустом журнале lastLogIndex не может быть меньше
+// lastSnapshotIndex.
 func TestRestoreFromSnapshotStore_FailFastGap(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -268,10 +266,9 @@ func TestRestoreFromSnapshotStore_FailFastGap(t *testing.T) {
 	}
 }
 
-// TestRestoreFromSnapshotStore_SelfHealsStalePersistKey — ветка
-// самовосстановления (ревью HIGH-2): снимок в постоянном хранилище
-// новее lastSnapshotIndex на диске (окно сбоя) — конструктор не
-// падает, метаданные считываются из хранилища и актуализируются на диске.
+// TestLegacyRestoreFromSnapshotStore_SelfHealsStalePersistKey проверяет,
+// что при устаревшем значении lastSnapshotIndex узел восстанавливает
+// состояние из более нового снимка и обновляет индекс на диске.
 func TestLegacyRestoreFromSnapshotStore_SelfHealsStalePersistKey(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -361,9 +358,10 @@ func TestLegacyRestoreFromSnapshotStore_SelfHealsStalePersistKey(t *testing.T) {
 	}
 }
 
-// TestRestoreFromSnapshotStore_EmptyLogWithSnapshot — пустой журнал +
-// валидный снимок (ревью HIGH-1): lastLogIndex/lastLogTerm синхронизируются
-// с meta, инвариант lastApplied <= lastLogIndex держится.
+// TestLegacyRestoreFromSnapshotStore_EmptyLogWithSnapshot проверяет,
+// что при пустом журнале узел восстанавливает состояние, индекс и терм
+// последней записи из снимка. Значения lastApplied и commitIndex
+// должны совпасть с индексом снимка.
 func TestLegacyRestoreFromSnapshotStore_EmptyLogWithSnapshot(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -410,10 +408,8 @@ func TestLegacyRestoreFromSnapshotStore_EmptyLogWithSnapshot(t *testing.T) {
 	}
 }
 
-// recordingStorage — обёртка над LogStorage, фиксирующая последовательность
-// операций сохранения: скалярные Set и обе операции записи журнала.
-// Журнальная операция отражается псевдоключом "log", чтобы проверка порядка
-// «снимок-ключи до журнала» осталась прежней.
+// recordingStorage запоминает порядок вызовов Set, StoreLogEntries
+// и RewriteLog. Обе операции записи журнала обозначаются ключом "log".
 type recordingStorage struct {
 	LogStorage
 	mu   sync.Mutex
@@ -447,22 +443,19 @@ func (r *recordingStorage) keysSnapshot() []string {
 	return append([]string{}, r.keys...)
 }
 
-// persistKeys — операции, которые вправе выполнять сохранение: четыре
-// скалярных ключа и запись журнала (отражается псевдоключом "log").
+// persistKeys перечисляет допустимые ключи для проверки порядка записи.
+// Ключ "log" обозначает запись журнала.
 var persistKeys = []string{"currentTerm", "votedFor", "lastSnapshotIndex", "lastSnapshotTerm", "log"}
 
-// journalWritesOf возвращает накопленное число фактических записей журнала
-// из матрицы сохранений CM: источник истины для «сколько реально записей
-// журнала сделал узел», независимый от счётчика скалярных записей хранилища.
-// Прямые вызовы с источником приспособления в публикуемые суммы не входят —
-// для них используется journalCountingStorage.
+// journalWritesOf возвращает число записей журнала по статистике узла.
+// Прямые вызовы с persistSourceTest в неё не входят. Для их учёта
+// используется journalCountingStorage.
 func journalWritesOf(cm *ConsensusModule) int64 {
 	return persistenceSnapshotOf(cm).logWrites
 }
 
-// journalCountingStorage — обёртка LogStorage, суммирующая Writes из
-// результатов операций журнала. Наблюдение не зависит от источника
-// сохранения и пригодно для приспособлений с прямым вызовом.
+// journalCountingStorage суммирует значения Writes, которые возвращают
+// StoreLogEntries и RewriteLog, в том числе при прямых вызовах из тестов.
 type journalCountingStorage struct {
 	LogStorage
 	mu     sync.Mutex
@@ -491,26 +484,17 @@ func (c *journalCountingStorage) journalWrites() uint64 {
 	return c.writes
 }
 
-// persistToStorageForTest выполняет прямое сохранение в приспособлении.
-// Локальный захват и снятие cm.mu выполняются здесь же; источник test
-// предназначен только для прямых вызовов и не является производственной
-// точкой.
+// persistToStorageForTest сохраняет состояние узла под блокировкой cm.mu
+// с указанием источника persistSourceTest.
 func persistToStorageForTest(cm *ConsensusModule) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	cm.persistToStorageLocked(persistSourceTest)
 }
 
-// assertPersistKeyOrder проверяет инвариант отказоустойчивости
-// на основе наблюдаемой последовательности ключей: ключи снимка
-// идут до ключей журнала, журнал зафиксирован последним.
-// Гарантируется, что каждый ключ встречается в последовательности
-// не более одного раза.
-//
-// Число ключей не входит в инвариант: слой хранения может
-// пропускать повторную запись, если значение уже присутствует
-// на диске. Отсутствие ключа в последовательности допустимо —
-// его значение уже является долговечным.
+// assertPersistKeyOrder проверяет, что все ключи известны и каждый
+// встречается не более одного раза. Неизменившиеся значения можно
+// пропустить. Если журнал записан, его ключ должен быть последним.
 func assertPersistKeyOrder(t *testing.T, keys []string) {
 	t.Helper()
 
@@ -544,9 +528,10 @@ func assertPersistKeyOrder(t *testing.T, keys []string) {
 	}
 }
 
-// TestPersistToStorage_LogWrittenLast проверяет относительный порядок записи:
-// ключи снимка записываются ДО усечённого журнала, чтобы сбой между операциями
-// не привёл к состоянию «журнал усечён, а lastSnapshotIndex старый».
+// TestPersistToStorage_LogWrittenLast проверяет, что журнал записывается
+// последним. К этому моменту индекс снимка уже должен быть сохранён,
+// иначе после сбоя на диске может остаться сжатый журнал со старым
+// индексом снимка.
 func TestPersistToStorage_LogWrittenLast(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -564,9 +549,9 @@ func TestPersistToStorage_LogWrittenLast(t *testing.T) {
 	assertPersistKeyOrder(t, keys)
 }
 
-// skippingStorage — хранилище, пропускающее запись части ключей: имитирует
-// слой, который не переписывает значения, уже лежащие на диске. Журнальная
-// операция отражается ключом "log" и при запрете не выполняется.
+// skippingStorage разрешает запись только ключей из allowed,
+// имитируя пропуск неизменившихся значений. Ключ "log" разрешает
+// обе операции записи журнала.
 type skippingStorage struct {
 	LogStorage
 	allowed map[string]bool
@@ -593,9 +578,9 @@ func (s *skippingStorage) RewriteLog(entries []LogEntry) LogWriteResult {
 	return s.LogStorage.RewriteLog(entries)
 }
 
-// TestPersistToStorage_KeyOrderWithSkippedWrites проверяет, что пропуск записи
-// неизменившихся ключей инвариант порядка не нарушает: наблюдаются только
-// currentTerm и журнал.
+// TestPersistToStorage_KeyOrderWithSkippedWrites проверяет порядок
+// записи при пропуске части ключей. В хранилище сначала записывается
+// currentTerm, затем журнал.
 func TestPersistToStorage_KeyOrderWithSkippedWrites(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -617,10 +602,11 @@ func TestPersistToStorage_KeyOrderWithSkippedWrites(t *testing.T) {
 	assertPersistKeyOrder(t, keys)
 }
 
-// TestPersistToStorage_NoWritesWhenUnchanged проверяет, что сохранение
-// неизменившегося состояния не выполняет записей на диск, а изменение журнала
-// выполняет ровно одну запись журнала. Скалярные записи считает FileStorage,
-// записи журнала — матрица сохранений CM (счётчик FileStorage их не видит).
+// TestPersistToStorage_NoWritesWhenUnchanged проверяет, что при повторном
+// сохранении без изменений узел ничего не пишет на диск. Добавление
+// команды должно вызвать ровно одну запись в журнал без перезаписи
+// ключей. Записи по ключам считает FileStorage, а записи в журнал —
+// journalCountingStorage.
 func TestPersistToStorage_NoWritesWhenUnchanged(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -665,8 +651,8 @@ func TestPersistToStorage_NoWritesWhenUnchanged(t *testing.T) {
 	}
 }
 
-// TestCheckSnapshotKeysConsistency проверяет fail-fast при отсутствии
-// снимок-ключей для сжатого журнала.
+// TestCheckSnapshotKeysConsistency проверяет немедленный отказ при
+// отсутствии ключей снимка для сжатого журнала.
 func TestCheckSnapshotKeysConsistency(t *testing.T) {
 	// Сжатый журнал без снимок-ключей → ошибка.
 	storage := store.NewMapStorage()
@@ -693,9 +679,9 @@ func TestCheckSnapshotKeysConsistency(t *testing.T) {
 	}
 }
 
-// TestRestoreFromSnapshotStore_RestoresConfiguration проверяет,
-// что конфигурация кластера восстанавливается из метаданных снимка,
-// если она новее конфигурации из сжатого суффикса лога.
+// TestRestoreFromSnapshotStore_RestoresConfiguration проверяет, что
+// узел берёт конфигурацию из снимка. Более поздняя запись конфигурации
+// в журнале обновляет latest, сохраняя committedIndex из снимка.
 func TestRestoreFromSnapshotStore_RestoresConfiguration(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 

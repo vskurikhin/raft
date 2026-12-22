@@ -11,9 +11,10 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// restoreReader имеет одного владельца чтения. Пользовательская FSM может
-// закрыть его; окончательный владелец проверяет тот же результат Close.
-// Конкурентные Read/Close и удержание reader после Restore не разрешены.
+// restoreReader позволяет машине состояний и узлу вызвать Close
+// для одного потока. Поток закрывается один раз, и оба вызова
+// возвращают один и тот же результат. После закрытия Read возвращает
+// fs.ErrClosed. Одновременно читать и закрывать поток нельзя.
 type restoreReader struct {
 	reader io.ReadCloser
 	once   sync.Once
@@ -51,8 +52,10 @@ type fsmRestoreResult struct {
 	err     error
 }
 
-// requestFsmRestore передаёт reader без буфера. После передачи shutdown
-// прекращает ожидание, но не передаёт владение reader обратно отправителю.
+// requestFsmRestore передаёт запрос и поток в runFSM через канал
+// без буфера. При остановке узла до передачи отправитель сам закрывает
+// поток. После передачи он лишь прекращает ждать ответа, а поток
+// остаётся в распоряжении runFSM.
 func (cm *ConsensusModule) requestFsmRestore(meta *SnapshotMeta, reader io.ReadCloser, term int) fsmRestoreResult {
 	wrapped := &restoreReader{reader: reader}
 	req := &fsmRestoreRequest{reader: wrapped, term: term, result: make(chan fsmRestoreResult, 1)}
@@ -78,8 +81,10 @@ func (cm *ConsensusModule) requestFsmRestore(meta *SnapshotMeta, reader io.ReadC
 	}
 }
 
-// handleFsmRestore вызывается только из runFSM, после текущего Apply.
-// Возвращает true только после замещения FSM; её ошибку откатить нельзя.
+// handleFsmRestore возвращает true, если машина состояний восстановлена
+// из снимка. Тогда runFSM исключает из следующих групп записи, вошедшие
+// в снимок, даже если за время восстановления сменился терм и подтвердить
+// успех RPC уже нельзя.
 func (cm *ConsensusModule) handleFsmRestore(req *fsmRestoreRequest) bool {
 	restore, result := cm.prepareFsmRestore(req)
 	if !restore {
@@ -158,8 +163,9 @@ func validateInstallMeta(meta *SnapshotMeta, currentTerm int) error {
 	return checkConfiguration(meta.Configuration)
 }
 
-// filterSnapshotBatch не применяет повторно покрытые снимком записи.
-// Результат команды из снимка неизвестен, поэтому успешный nil запрещён.
+// filterSnapshotBatch исключает записи с индексом не выше barrierIndex.
+// Результаты этих команд по снимку определить нельзя, поэтому ожидающие
+// их запросы завершаются с ошибкой ErrLeadershipLost.
 func filterSnapshotBatch(batch []*commitTuple, barrierIndex int) []*commitTuple {
 	kept := batch[:0]
 	for _, ct := range batch {
