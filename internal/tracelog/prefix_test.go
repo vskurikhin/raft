@@ -9,14 +9,13 @@ import (
 	"time"
 )
 
-// tracePrefixFormatLiteral — единственная production-строка формата
-// обязательного префикса трассировки. Проверяется как единый источник:
-// вторая копия формата в пакете недопустима.
+// tracePrefixFormatLiteral — строка формата префикса трассировки,
+// число вхождений которой проверяет TestTracePrefixSingleProductionFormat.
 const tracePrefixFormatLiteral = "[%c,N:%d,T:%03d] "
 
-// TestTracePrefix проверяет табличный контракт формата префикса:
-// буква состояния (F/L/C и отметка «?» для неизвестного состояния),
-// идентификатор узла 0/1/99 и терм типа int, включая значение больше 999.
+// TestTracePrefix проверяет букву состояния, идентификатор узла
+// и терм в префиксе трассировки. Терм должен занимать не менее трёх
+// цифр, а значения больше 999 должны выводиться полностью.
 func TestTracePrefix(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -43,8 +42,8 @@ func TestTracePrefix(t *testing.T) {
 }
 
 // TestTracePrefixSingleProductionFormat проверяет, что строка формата
-// префикса встречается в production-файлах пакета ровно один раз:
-// единый источник формата, дубликат обязан провалить тест.
+// префикса встречается ровно один раз во всех файлах Go пакета
+// за исключением тестовых.
 func TestTracePrefixSingleProductionFormat(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -71,26 +70,23 @@ func TestTracePrefixSingleProductionFormat(t *testing.T) {
 	}
 }
 
-// tracePrefixCorpusPattern — разбор строки трассировки уровня 5 из
-// снимка стенда: метка с микросекундами, обязательный префикс и начало
-// тела. Терм принимается из трёх и более цифр: тип int не ограничен
-// сотнями.
+// tracePrefixCorpusPattern описывает начало строки трассировки.
+// За меткой времени с шестью знаками после точки следует префикс
+// с буквой F, L, C или знаком «?», номером узла и термом из трёх
+// или более цифр. После префикса обязателен пробел.
 var tracePrefixCorpusPattern = regexp.MustCompile(
 	`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{6} \[[FLC?],N:\d+,T:\d{3,}\] `)
 
-// tracePrefixCorpusTermPattern — вспомогательный образец поля терма.
+// tracePrefixCorpusTermPattern выделяет поле терма из трёх и более цифр.
 var tracePrefixCorpusTermPattern = regexp.MustCompile(`T:\d{3,}`)
 
-// traceCorpusLine — реальная строка снимка стенда уровня 5.
-//
-// Источник: data/reports/2026-09-15.P-PERF-2-stage1/debug-l5_raftcm-1.trace:1
-// (первая строка файла узла 1). Строка встроена в тест, чтобы проверка
-// не зависела от игнорируемого git каталога данных.
+// traceCorpusLine — эталонная строка трассировки узла 1, полученная
+// на стенде при уровне трассировки 5. Тест использует её без чтения файла.
 const traceCorpusLine = `2026/09/15 11:19:37.830656 [F,N:1,T:000] election timer started (712ms), term=0`
 
-// TestTracePrefixCorpusLine сверяет формат с реальной строкой снимка:
-// метка, префикс и терм из трёх цифр; проверяет, что терм больше 999
-// печатается полностью, а двузначный терм образцом не принимается.
+// TestTracePrefixCorpusLine побайтово сверяет строку с эталоном
+// и проверяет, что терм 1000 выводится полностью, а поле терма
+// из двух цифр не соответствует формату.
 func TestTracePrefixCorpusLine(t *testing.T) {
 	if !tracePrefixCorpusPattern.MatchString(traceCorpusLine) {
 		t.Fatalf("строка снимка не соответствует формату: %q", traceCorpusLine)
@@ -128,10 +124,9 @@ func TestTracePrefixCorpusLine(t *testing.T) {
 	}
 }
 
-// TestTracePrefixLineLabel проверяет метку полной строки побайтово:
-// прямые ожидаемые строки и независимый оракул time.Time.Format;
-// часовой пояс отличается от UTC, микросекунды усекаются (7000 нс и
-// 999999999 нс), проверяются границы суток и года.
+// TestTracePrefixLineLabel сверяет результат time.Time.Format и полную
+// строку трассировки с заданными образцами. Проверяются разные часовые
+// пояса, границы суток и года, усечение наносекунд до микросекунд.
 func TestTracePrefixLineLabel(t *testing.T) {
 	zonePlus3 := time.FixedZone("test+03", 3*60*60)
 	zoneMinus5 := time.FixedZone("test-05", -5*60*60)
@@ -214,8 +209,8 @@ func TestTracePrefixNewlineRules(t *testing.T) {
 	}
 }
 
-// writeSingleTraceLine записывает одну готовую строку через отдельный
-// писатель с фиксированными часами и возвращает её побайтово.
+// writeSingleTraceLine возвращает строку трассировки, записанную
+// с заданной меткой времени, префиксом и текстом.
 func writeSingleTraceLine(t *testing.T, at time.Time, letter rune, id, term int, body string) string {
 	t.Helper()
 	sink := &traceTestSink{}

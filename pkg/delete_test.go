@@ -10,11 +10,10 @@ import (
 	"github.com/vskurikhin/raft/pkg/api"
 )
 
-// TestDeleteOnLeaderRemovesKey — удаление существующего ключа на лидере:
-// сначала ключ кладётся через PUT, затем удаляется через DELETE, после чего
-// чтение GET возвращает StatusOK с KeyFound=false и пустым значением.
-// Ответ DELETE на существующий ключ несёт StatusOK, KeyFound=true и прежнее
-// значение в PrevValue.
+// TestDeleteOnLeaderRemovesKey проверяет удаление ключа на лидере.
+// После записи через POST /put/ запрос POST /delete/ должен вернуть
+// StatusOK, KeyFound=true и прежнее значение в PrevValue. Следующий
+// запрос POST /get/ должен вернуть StatusOK, KeyFound=false и пустое значение.
 func TestDeleteOnLeaderRemovesKey(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -43,9 +42,9 @@ func TestDeleteOnLeaderRemovesKey(t *testing.T) {
 	}
 }
 
-// TestDeleteMissingKeyIdempotent — удаление несуществующего ключа дважды:
-// оба ответа равны (side-by-side дисциплина) и несут StatusOK, KeyFound=false
-// и пустое прежнее значение. Повторное удаление не является ошибкой.
+// TestDeleteMissingKeyIdempotent проверяет, что два запроса POST /delete/
+// для отсутствующего ключа дают одинаковый ответ со статусом StatusOK,
+// признаком KeyFound=false и пустым полем PrevValue.
 func TestDeleteMissingKeyIdempotent(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -71,9 +70,8 @@ func TestDeleteMissingKeyIdempotent(t *testing.T) {
 	}
 }
 
-// TestDeleteToFollowerReportsNotLeader — удаление на узле, не являющемся
-// лидером, отвергается со статусом StatusNotLeader. Статус формирует ветка
-// ошибки future от Apply, а не предваряющая проверка лидерства.
+// TestDeleteToFollowerReportsNotLeader проверяет, что ведомый отвечает
+// на POST /delete/ со статусом StatusNotLeader.
 func TestDeleteToFollowerReportsNotLeader(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -91,12 +89,9 @@ func TestDeleteToFollowerReportsNotLeader(t *testing.T) {
 	}
 }
 
-// TestBasicPutDeleteSingleClient — базовый сценарий через клиента:
-// put → delete → чтения WeakGet/Get возвращают found=false; ПОВТОРНЫЙ
-// delete отсутствующего ключа завершается успехом без ошибки. Равенство
-// первого и повторного ответов здесь не утверждается (первый вернул
-// (prev, found=true), повторный — ("", false)); равенство — свойство
-// двух удалений отсутствующего ключа (см. TestDeleteMissingKeyIdempotentViaClient).
+// TestBasicPutDeleteSingleClient проверяет запись и удаление ключа одним
+// клиентом. После удаления WeakGet и ConsensusGet должны сообщить об отсутствии
+// ключа, а повторное удаление должно завершиться без ошибки.
 func TestBasicPutDeleteSingleClient(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -118,10 +113,8 @@ func TestBasicPutDeleteSingleClient(t *testing.T) {
 	h.CheckDelete(client, "k")
 }
 
-// TestDeleteMissingKeyIdempotentViaClient — удаление несуществующего
-// ключа через клиента дважды: оба раза ("", false, nil) и ответы равны.
-// Имя не префиксный близнец прямого HTTP-теста задачи 01
-// (TestDeleteMissingKeyIdempotent): здесь предмет — клиентская половина.
+// TestDeleteMissingKeyIdempotentViaClient проверяет, что при двух удалениях
+// отсутствующего ключа клиент оба раза возвращает ("", false, nil).
 func TestDeleteMissingKeyIdempotentViaClient(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -155,14 +148,9 @@ func TestDeleteMissingKeyIdempotentViaClient(t *testing.T) {
 	}
 }
 
-// TestDeleteToFollowerTimesOutThenLeaderSucceeds — клиент НЕ возвращает
-// ошибку на StatusNotLeader: send ротирует и повторяет, а у клиента на
-// один адрес nextLeader — no-op, поэтому повторы идут без задержки
-// (горячий цикл) до исчерпания короткого бюджета контекста. После этого
-// обычный клиент успешно удаляет ключ через лидера, и ответ несёт прежнее
-// значение и признак существования. Проверка «ведомый отвечает
-// StatusNotLeader» остаётся за прямым HTTP-тестом задачи 01
-// (TestDeleteToFollowerReportsNotLeader), где она детерминирована.
+// TestDeleteToFollowerTimesOutThenLeaderSucceeds проверяет, что при обращении
+// только к ведомому время ожидания Delete истекает. Затем клиент лидера
+// успешно удаляет ключ и получает прежнее значение и признак наличия ключа.
 func TestDeleteToFollowerTimesOutThenLeaderSucceeds(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -195,9 +183,9 @@ func TestDeleteToFollowerTimesOutThenLeaderSucceeds(t *testing.T) {
 	}
 }
 
-// TestPutDeleteGetDifferentClients — операции над одним ключом разными
-// клиентами: put, delete и weak-get (found=false) через отдельные
-// экземпляры клиента.
+// TestPutDeleteGetDifferentClients проверяет, что после записи ключа
+// одним клиентом и удаления другим третий клиент при слабом чтении
+// получает признак отсутствия ключа.
 func TestPutDeleteGetDifferentClients(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 

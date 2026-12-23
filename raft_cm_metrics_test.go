@@ -23,7 +23,7 @@ import (
 // Ни один тест не изменяет _traceCM и не вызывает SetTrace
 // (.doc/flaky-test.md).
 
-// TestLatencyObserveNonBlockingExactMean — (литеральный CM).
+// TestLatencyObserveNonBlockingExactMean — (CM, созданный напрямую).
 // Серия > 8192 последовательных observe в один агрегат завершается;
 // snapshotAndReset возвращает точное среднее заданной выборки; повторное
 // снятие сразу после сброса даёт 0. Stats не запущена ⇒ обнулению нечему
@@ -54,11 +54,11 @@ func TestLatencyObserveNonBlockingExactMean(t *testing.T) {
 	}
 }
 
-// TestLatencyCarryBackPreservesSum — литеральный CM;
-// Состояние агрегата задаётся напрямую (sumUs.Store/count.Store),
+// TestLatencyCarryBackPreservesSum — CM, созданный напрямую;
+// состояние агрегата задаётся напрямую (sumUs.Store/count.Store),
 // интерливинг не эмулируется: при count == 0 и sumUs != 0 снятие обязано
-// вернуть 0, НО сохранить сумму (carry-back) — следующее снятие с count == 1
-// даёт исходный замер. Без carry-back тест падает.
+// вернуть 0, но сохранить сумму — следующее снятие с count == 1 даёт
+// исходный замер. Без возврата суммы в следующее окно тест падает.
 func TestLatencyCarryBackPreservesSum(t *testing.T) {
 	cm := new(ConsensusModule)
 
@@ -84,7 +84,8 @@ func TestLatencyCarryBackPreservesSum(t *testing.T) {
 	}
 }
 
-// TestLatencyObserveUnderMutexDoesNotBlock — (прямой регресс на deadlock).
+// TestLatencyObserveUnderMutexDoesNotBlock — (прямой регресс на взаимную
+// блокировку).
 // Наблюдение при удержанном cm.mu завершается и из горутины теста,
 // и из отдельной горутины, пока мьютекс удерживает тест.
 // Утверждение — о поведении, не о значениях;
@@ -113,10 +114,11 @@ func TestLatencyObserveUnderMutexDoesNotBlock(t *testing.T) {
 	}
 }
 
-// TestLatencyZeroValueCMMetricPaths — (литеральный CM по образцу newAliasTestCM).
+// TestLatencyZeroValueCMMetricPaths — (CM, созданный напрямую, по образцу
+// newAliasTestCM).
 // CM без конструктора и без инициализации метрик проходит метрические пути
-// AppendEntries → processLogs → sendBatch и наблюдение election-агрегата без паники
-// и блокировки. Положительные утверждения о счётчиках допустимы:
+// AppendEntries → processLogs → sendBatch и наблюдение election-агрегата
+// без паники и блокировки. Положительные утверждения о счётчиках допустимы:
 // stats на таком CM не запущена.
 func TestLatencyZeroValueCMMetricPaths(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
@@ -181,8 +183,8 @@ func TestLatencyZeroValueCMMetricPaths(t *testing.T) {
 	}
 }
 
-// TestLatencyAttributionPerCM — (два литеральных CM). После observe
-// на CM1 обязаны выполняться одновременно CM1.count > 0 И CM2.count == 0:
+// TestLatencyAttributionPerCM — (два CM, созданных напрямую). После observe
+// на CM1 обязаны выполняться одновременно CM1.count > 0 и CM2.count == 0:
 // парное положительное утверждение исключает вакуумный проход.
 // Проверка по значениям агрегатов, без печатного вывода и без изменения _traceCM.
 func TestLatencyAttributionPerCM(t *testing.T) {
@@ -227,7 +229,8 @@ func TestLatencyReportFormat(t *testing.T) {
 	}
 }
 
-// TestLatencyTraceEnabledPredicate — (read-only проверка гейта).
+// TestLatencyTraceEnabledPredicate — (проверка порога трассировки без
+// изменения состояния).
 // Значение _traceCM не изменяется: ценность теста — фиксация
 // направления сравнения (<, а не <=) относительно текущего порога.
 func TestLatencyTraceEnabledPredicate(t *testing.T) {
@@ -239,12 +242,11 @@ func TestLatencyTraceEnabledPredicate(t *testing.T) {
 	}
 }
 
-// TestFailedAETraceReportsActualNextIndex — тест 4
-// текст трассировки неудачного AE печатает фактически
-// присвоенное значение nextIndex (не ni-1) и поля matchIndex/ConflictIndex/
-// ConflictTerm — ровно тот набор, которого не хватило при разборе обоих
-// инцидентов. Формат проверяется через чистую функцию: изменение _traceCM и
-// _traceLogger в тестах запрещено.
+// TestFailedAETraceReportsActualNextIndex — текст трассировки неудачного
+// AppendEntries печатает фактически присвоенное значение nextIndex (не ni-1)
+// и поля matchIndex/ConflictIndex/ConflictTerm — ровно тот набор, которого
+// не хватило при разборе обоих инцидентов. Формат проверяется через чистую
+// функцию: изменение _traceCM и _traceLogger в тестах запрещено.
 func TestFailedAETraceReportsActualNextIndex(t *testing.T) {
 	// Значения инцидента: фактически присвоенный nextIndex = 0 при
 	// matchIndex = 13490; старая трасса печатала бы «13490» (ni-1).
@@ -255,12 +257,12 @@ func TestFailedAETraceReportsActualNextIndex(t *testing.T) {
 	}
 }
 
-// TestRaftCountersReportFormat — тест 1 (новая строка отчёта):
+// TestRaftCountersReportFormat — новая строка отчёта:
 // счётчики и показатели по каждому соседу nextIndex/matchIndex форматируются
-// детерминированно (пиры — по возрастанию ID). Строка собирается из
+// детерминированно (соседи — по возрастанию ID). Строка собирается из
 // согласованного снимка: суммы карт уже сведены, сортировка выполняется
 // форматтером. Существующая строка латентности защищена отдельно
-// (TestLatencyReportFormat, /005).
+// (TestLatencyReportFormat).
 func TestRaftCountersReportFormat(t *testing.T) {
 	cm := &ConsensusModule{
 		counters: raftCounters{
@@ -291,13 +293,13 @@ func TestRaftCountersReportFormat(t *testing.T) {
 	}
 }
 
-// TestCounters_DistinguishSnapshotLoop — тест 2
-// (Validation): искусственно смоделированный цикл
-// «InstallSnapshot → AppendEntries-failure» делает наблюдаемым рост
+// TestCounters_DistinguishSnapshotLoop — искусственно смоделированный цикл
+// «InstallSnapshot → отказ AppendEntries» делает наблюдаемым рост
 // installSnapshotSent и appendEntriesRejected — однозначно отличимый
 // от нормального догона (ISsent=1, AErej=0). Одновременно проверяется
-// предохранитель: повторная отсылка снимка блокируется,
-// nextIndex остаётся согласованным (snapshotIndex+1, а не 0).
+// защитная проверка невозможных отказов: отказ отбраковывается и
+// учитывается (nextIndexRejectionIgnored), nextIndex остаётся согласованным
+// (snapshotIndex+1, а не 0).
 func TestCounters_DistinguishSnapshotLoop(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -395,10 +397,10 @@ func TestLatencyStopShutdownLifecycle(t *testing.T) {
 	// Горутина stats вышла по shutdownCh — проверяется leaktest в defer.
 }
 
-// TestLatencyRPCStormSmoke — (нагрузочный smoke на Harness).
-// Поток входящих AppendEntries (heartbeat-терма лидера) на follower-ов в
-// течение короткого интервала: все хендлеры завершаются, кластер сохраняет
-// лидера. Искусственная остановка потребителя метрик не эмулируется
+// TestLatencyRPCStormSmoke — (короткий нагрузочный прогон на Harness).
+// Поток входящих AppendEntries (терма лидера) на ведомых в течение короткого
+// интервала: все обработчики завершаются, кластер сохраняет лидера.
+// Искусственная остановка потребителя метрик не эмулируется
 // (буфера больше нет).
 func TestLatencyRPCStormSmoke(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
@@ -435,10 +437,11 @@ func TestLatencyRPCStormSmoke(t *testing.T) {
 	h.CheckLeaderIs(leaderID)
 }
 
-// TestLatencyFsmApplyCountsBatches: проверка метрики fsmApply.
-// При >= 2 применённых батчах получаем >= 2 замера: метрика считает применения,
-// а не время жизни горутины. После Stop() новые замеры не появляются.
-// Тест использует ручной запуск runFSM (паттерн raft_cm_apply_test.go),
+// TestLatencyFsmApplyCountsBatches — проверка метрики fsmApply.
+// При >= 2 применённых батчах получаем >= 2 замера: метрика считает
+// применения, а не время жизни горутины. После Stop() новые замеры не
+// появляются.
+// Тест использует ручной запуск runFSM (по образцу raft_cm_apply_test.go),
 // статистика не запущена — агрегат не обнуляется.
 func TestLatencyFsmApplyCountsBatches(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
@@ -545,8 +548,8 @@ func (f *countBatchesFSM) appliedCount() int {
 // runFSM вызывает только ApplyBatch.
 func (f *countBatchesFSM) Apply(*LogEntry) any { return nil }
 
-// Snapshot — заглушка; в T9 снимки не используются.
+// Snapshot — заглушка; в тесте снимки не используются.
 func (f *countBatchesFSM) Snapshot() (FSMSnapshot, error) { return nil, contract.ErrNotImplemented }
 
-// Restore — заглушка; в T9 восстановление не используется.
+// Restore — заглушка; в тесте восстановление не используется.
 func (f *countBatchesFSM) Restore(io.ReadCloser) error { return contract.ErrNotImplemented }

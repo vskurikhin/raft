@@ -23,7 +23,7 @@ func frameBytes(payload []byte) []byte {
 	return raw
 }
 
-// writeDatFile кладёт сырые байты в файл данных ключа.
+// writeDatFile записывает подготовленные байты в файл с заданным именем.
 func writeDatFile(t *testing.T, dir, name string, raw []byte) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
@@ -37,11 +37,10 @@ func loadAllWithDefaultSeams(dir string) error {
 	return newFileStorage(dir, defaultWriteSeam(), defaultReadSeam()).loadAll()
 }
 
-// TestLoadAll_RawFrameValidation проверяет отказ старта на каждом классе
-// повреждения кадра, включая старый набор байтов: обрезанный заголовок,
-// неверные magic/version/reserved, несовпадение длины и размера файла,
-// хвост, усечение и несовпадение контрольной суммы. Ни один повреждённый
-// файл не должен приводить к пустой базе без ошибки.
+// TestLoadAll_RawFrameValidation проверяет, что loadAll принимает
+// корректный кадр и отклоняет данные прежнего формата, усечённый кадр
+// и лишние байты в конце файла. Тест также проверяет отказ при неверной
+// сигнатуре, версии, длине или контрольной сумме и ненулевом резервном поле.
 func TestLoadAll_RawFrameValidation(t *testing.T) {
 	valid := frameBytes([]byte("payload"))
 
@@ -250,8 +249,8 @@ func TestLoadAll_DirectoryDatSkipped(t *testing.T) {
 }
 
 // TestLoadAll_NonRegularAndSymlinkRefusedBeforeOpen проверяет, что
-// не-регулярные записи и симлинки с суффиксом .dat отвергаются до
-// открытия: открытие FIFO без писателя заблокировало бы старт навсегда.
+// загрузчик отклоняет специальные файлы и символические ссылки
+// с суффиксом .dat до попытки открытия.
 func TestLoadAll_NonRegularAndSymlinkRefusedBeforeOpen(t *testing.T) {
 	tests := []struct {
 		name string
@@ -287,9 +286,9 @@ func TestLoadAll_NonRegularAndSymlinkRefusedBeforeOpen(t *testing.T) {
 	}
 }
 
-// TestLoadAll_LstatAuthoritativeOverDirEntryType проверяет, что тип,
-// полученный из readDir, не считается достаточным: симлинк, выглядящий как
-// обычный файл, всё равно отвергается по Lstat.
+// TestLoadAll_LstatAuthoritativeOverDirEntryType проверяет, что
+// загрузчик отклоняет символическую ссылку по результату Lstat,
+// даже если readDir указал тип обычного файла.
 func TestLoadAll_LstatAuthoritativeOverDirEntryType(t *testing.T) {
 	probe := &probeReadSeam{
 		readDir: func(string) ([]entry, error) {
@@ -303,9 +302,9 @@ func TestLoadAll_LstatAuthoritativeOverDirEntryType(t *testing.T) {
 	}
 }
 
-// TestLoadAll_LengthCheckedBeforeAllocation проверяет, что повреждённая
-// длина даёт диагностический отказ до чтения payload: readAll не
-// вызывается, гигантского выделения не происходит.
+// TestLoadAll_LengthCheckedBeforeAllocation проверяет, что при завышенной
+// длине данных загрузчик возвращает ошибку до вызова readAll, который
+// выделяет память для чтения.
 func TestLoadAll_LengthCheckedBeforeAllocation(t *testing.T) {
 	raw := frameBytes([]byte("payload"))
 	binary.BigEndian.PutUint64(raw[12:20], 1<<40)
@@ -333,9 +332,9 @@ func TestLoadAll_LengthCheckedBeforeAllocation(t *testing.T) {
 	}
 }
 
-// TestLoadAll_HeaderReadAtOffsetZeroAndTruncation проверяет, что заголовок
-// читается ровно с нулевого смещения, а короткое чтение считается
-// усечением и не доходит до чтения payload.
+// TestLoadAll_HeaderReadAtOffsetZeroAndTruncation проверяет, что
+// загрузчик читает заголовок с начала файла. При неполном заголовке
+// загрузчик сообщает об усечении кадра до чтения данных.
 func TestLoadAll_HeaderReadAtOffsetZeroAndTruncation(t *testing.T) {
 	short := []byte("RAFTPST") // 7 байт, заголовок усечён
 	file := &probeReadFile{data: short}
@@ -370,23 +369,10 @@ func TestLoadAll_HeaderReadAtOffsetZeroAndTruncation(t *testing.T) {
 	}
 }
 
-// Защитные строки матрицы отказов, дата пометки — 2026-09-22.
-//
-// Отказы чтения payload и закрытия обычного файла через стандартную реализацию
-// на функциях пакета os в производстве недостижимы: os.File.ReadAt на обычном файле
-// отдаёт запрошенные байты, а ошибки носителя не воспроизводятся
-// детерминированно. Эти случаи проверяются подменой функций чтения
-// (TestLoadAll_OpenReadCloseErrors), а реалистичный заменяющий сценарий —
-// несовпадение контрольной суммы (TestLoadAll_ChecksumMismatch).
-//
-// Проверка «длина больше math.MaxInt» на 64-битной платформе недостижима:
-// размер файла int64 не превосходит math.MaxInt, а длина обязана совпадать
-// с размером файла минус заголовок, и эта проверка идёт раньше предела
-// платформы. Строка защитная; проверка предела нужна при переносе на
-// 32-битную платформу.
-//
-// TestLoadAll_OpenReadCloseErrors проверяет достижимые отказы операций чтения:
-// открытие, чтение payload и закрытие переводят старт в отказ.
+// TestLoadAll_OpenReadCloseErrors проверяет, что при ошибке открытия,
+// чтения или закрытия файла loadAll возвращает ошибку и ключ остаётся
+// недоступным. Подмена файловых операций позволяет воспроизвести
+// каждый сбой независимо от состояния носителя.
 func TestLoadAll_OpenReadCloseErrors(t *testing.T) {
 	valid := frameBytes([]byte("payload"))
 
@@ -454,8 +440,8 @@ func TestLoadAll_OpenReadCloseErrors(t *testing.T) {
 	}
 }
 
-// TestLoadAll_ReadDirError переводит отказ перечисления каталога в отказ
-// старта.
+// TestLoadAll_ReadDirError проверяет, что loadAll возвращает ошибку,
+// если не удалось прочитать содержимое каталога.
 func TestLoadAll_ReadDirError(t *testing.T) {
 	probe := &probeReadSeam{
 		readDir: func(string) ([]entry, error) { return nil, errors.New("readdir failed") },
@@ -466,8 +452,9 @@ func TestLoadAll_ReadDirError(t *testing.T) {
 	}
 }
 
-// TestLoadAll_ChecksumMismatch проверяет перевычисление контрольной суммы
-// payload при чтении: несовпадение переводит старт в отказ.
+// TestLoadAll_ChecksumMismatch проверяет, что loadAll обнаруживает
+// расхождение между контрольной суммой в заголовке и суммой,
+// вычисленной по прочитанным данным.
 func TestLoadAll_ChecksumMismatch(t *testing.T) {
 	raw := frameBytes([]byte("payload"))
 	raw[20] ^= 0xff
@@ -530,10 +517,10 @@ func TestNewFileStorageFatalOnLegacyFixture(t *testing.T) {
 	}
 }
 
-// TestNewLoaderRejectsRealStage3SetBeforeRaft проверяет на реальных байтах
-// этапа 3 (скалярный и журнальный ключи, SHA зафиксированы в отчёте), что
-// новый загрузчик отвергает старый набор до запуска Raft: старый gob без
-// сигнатуры кадра не читается молча и не превращается в пустую базу.
+// TestNewLoaderRejectsRealStage3SetBeforeRaft проверяет отказ loadAll
+// при чтении файлов прежнего формата gob без заголовка кадра.
+// Тест использует сохранённые currentTerm.dat и log.dat по отдельности
+// и вместе.
 func TestNewLoaderRejectsRealStage3SetBeforeRaft(t *testing.T) {
 	const fixtureDir = "testdata/stage3/node-1"
 

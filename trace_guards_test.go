@@ -25,8 +25,8 @@ import (
 
 // AST-гейт guards: постоянная проверка производственных мест трассировки
 // консенсус-модуля и ссылочных аргументов. Проверяются:
-//   - 48 вызовов traceLogfLocked, 5 вызовов traceSprintfLocked и 22
-//     вызова traceLogf (всего 75 мест) обёрнуты положительной ветвью
+//   - 48 вызовов traceLogfLocked, 5 вызовов traceSprintfLocked и 19
+//     вызова traceLogf (всего 72 мест) обёрнуты положительной ветвью
 //     if traceEnabled(L) с единственным оператором; уровень и формат
 //     каждого места независимо сверяются с эталонным реестром;
 //   - тело (*ConsensusModule).traceLogf безусловно захватывает cm.mu,
@@ -60,8 +60,8 @@ const (
 	// guardWantSprintf — число вызовов traceSprintfLocked (ссылочные места).
 	guardWantSprintf = 5
 	// guardWantPlain — число вызовов traceLogf (обёртка, берущая cm.mu сама).
-	guardWantPlain = 22
-	// guardWantTotal — все прикладные места (48 + 5 + 22); тела трёх
+	guardWantPlain = 19
+	// guardWantTotal — все прикладные места (48 + 5 + 19); тела трёх
 	// обёрток проверяются отдельными правилами, не этим счётчиком.
 	guardWantTotal = guardWantLocked + guardWantSprintf + guardWantPlain
 )
@@ -173,7 +173,7 @@ type guardBaselinePlace struct {
 	format string
 }
 
-// guardBaselinePlaces — эталонный реестр уровней и форматов 75 прикладных
+// guardBaselinePlaces — эталонный реестр уровней и форматов 72 прикладных
 // мест. Составлен по снимку трассировки до введения охранных проверок
 // (исходная ревизия d9f83d6) и перенесён в тест для независимой сверки:
 // уровни и форматы не снимаются с текущего дерева. Внутренняя делегация
@@ -216,7 +216,7 @@ var guardBaselinePlaces = []guardBaselinePlace{
 	{"raft_cm_election.go", "(*ConsensusModule).timeoutNow", "traceLogfLocked", "_traceLevelLoops", "started immediate election after TimeoutNow, term=%d (cm.id=%d)"},
 
 	// raft_cm_leader.go
-	{"raft_cm_leader.go", "(*ConsensusModule).appendConfigurationEntry", "traceLogfLocked", "_traceLevelProgress", "leader sets commitIndex := %d"},
+	{"raft_cm_leader.go", "(*ConsensusModule).prepareConfigurationAppend", "traceLogfLocked", "_traceLevelProgress", "leader sets commitIndex := %d"},
 	{"raft_cm_leader.go", "(*ConsensusModule).runLeaderLoop", "traceLogf", "_traceLevelLoops", "leaderLoop exit: elapsed=%v"},
 	{"raft_cm_leader.go", "(*ConsensusModule).runLeaderLoop", "traceLogfLocked", "_traceLevelLoops", "leader stepping down"},
 	{"raft_cm_leader.go", "(*ConsensusModule).leaderLoopExitCleanupLocked", "traceLogfLocked", "_traceLevelLoops", "leaderLoop exit: responding to %d inflight futures"},
@@ -239,9 +239,6 @@ var guardBaselinePlaces = []guardBaselinePlace{
 	{"raft_cm_replication.go", "(*ConsensusModule).leaderSendSnapshot", "traceLogf", "_traceLevelPreVote", "leaderSendSnapshot peer %d: term=%d"},
 	{"raft_cm_replication.go", "(*ConsensusModule).leaderSendSnapshot", "traceLogf", "_traceLevelPreVote", "leaderSendSnapshot: snapshotStore is nil, cannot send to %d"},
 	{"raft_cm_replication.go", "(*ConsensusModule).leaderSendSnapshot", "traceLogf", "_traceLevelKeyEvents", "leaderSendSnapshot: cannot send snapshot to %d: err=%v, snapshots=%d"},
-	{"raft_cm_replication.go", "(*ConsensusModule).leaderSendSnapshot", "traceLogf", "_traceLevelPreVote", "leaderSendSnapshot: snapshots[0] is nil"},
-	{"raft_cm_replication.go", "(*ConsensusModule).leaderSendSnapshot", "traceLogf", "_traceLevelPreVote", "leaderSendSnapshot: snapshots[0].ID is empty"},
-	{"raft_cm_replication.go", "(*ConsensusModule).leaderSendSnapshot", "traceLogf", "_traceLevelKeyEvents", "leaderSendSnapshot: cannot open snapshot %s for peer %d: %v"},
 
 	// raft_cm_rpc.go
 	{"raft_cm_rpc.go", "(*ConsensusModule).handleRPC", "traceLogf", "_traceLevelReplication", "handleRPC: %T"},
@@ -615,7 +612,7 @@ func checkGuardPlaces(places []*guardPlace) []string {
 		}
 	}
 	if len(places) != guardWantTotal {
-		errs = append(errs, fmt.Sprintf("всего мест %d, ожидалось %d (75 прикладных мест)", len(places), guardWantTotal))
+		errs = append(errs, fmt.Sprintf("всего мест %d, ожидалось %d (72 прикладных мест)", len(places), guardWantTotal))
 	}
 	if locked != guardWantLocked {
 		errs = append(errs, fmt.Sprintf("traceLogfLocked: %d мест, ожидалось %d", locked, guardWantLocked))
@@ -813,9 +810,8 @@ func guardIdentNamed(expr ast.Expr, name string) bool {
 	return ok && id.Name == name
 }
 
-// guardEnqueueCallStmt сообщает, является ли оператор единственным
-// выражением прямого вызова cm.<name>(_traceWriter, …): постановочный
-// вызов обёртки с процессным писателем первым аргументом.
+// guardEnqueueCallStmt проверяет, что оператор представляет собой
+// прямой вызов cm.<name>(_traceWriter, …).
 func guardEnqueueCallStmt(stmt ast.Stmt, name string) bool {
 	expr, ok := stmt.(*ast.ExprStmt)
 	if !ok {
@@ -853,7 +849,7 @@ func guardCMMuCall(expr ast.Expr, name string) bool {
 	return true
 }
 
-// guardUnconditionalLockStmt сообщает, что тело начинается с безусловного
+// guardUnconditionalLockStmt сообщает, начинается ли тело с безусловного
 // захвата cm.mu и отложенного снятия сразу после него.
 func guardUnconditionalLockStmt(body *ast.BlockStmt) bool {
 	if body == nil || len(body.List) < 2 {
@@ -867,7 +863,7 @@ func guardUnconditionalLockStmt(body *ast.BlockStmt) bool {
 	return ok && guardCMMuCall(unlock.Call, "Unlock")
 }
 
-// guardSoleEnqueueStmt сообщает, что блок завершается ровно одним прямым
+// guardSoleEnqueueStmt сообщает, завершается ли блок ровно одним прямым
 // вызовом cm.<name>(_traceWriter, …): последний оператор — этот вызов,
 // и других таких вызовов в блоке нет. Для тела traceLogf это допускает
 // захват и отложенное снятие блокировки перед единственной постановкой.
@@ -907,10 +903,11 @@ func guardBlockHasConditional(block *ast.BlockStmt) bool {
 }
 
 // checkTraceWrapperBodies проверяет контракт тел трёх обёрток
-// трассировки: traceLogf — входная проверка level < _traceCM и
-// единственный прямой вызов enqueueTraceLocked; Locked-хелперы — один
-// вызов enqueue-метода без условных операторов. Тела проверяются
-// отдельными правилами, а не счётчиком прикладных мест.
+// трассировки: traceLogf — безусловный захват cm.mu, отложенное снятие
+// и единственный прямой вызов enqueueTraceLocked без условных
+// операторов; Locked-хелперы — один вызов enqueue-метода без условных
+// операторов. Тела проверяются отдельными правилами, а не счётчиком
+// прикладных мест.
 func checkTraceWrapperBodies(pkg *guardPackage) []string {
 	var errs []string
 
@@ -1075,8 +1072,9 @@ func guardGuardKVCondition(cond ast.Expr) bool {
 	return ok && lit.Kind == token.INT && lit.Value == "0"
 }
 
-// checkKVTraceGuards проверяет пять обёрнутых elapsed-мест и шесть
-// необёрнутых вызовов KV-трассировки.
+// checkKVTraceGuards проверяет, что каждый из пяти вызовов трассировки
+// с длительностью операции стоит один в блоке if _traceKV > 0, а
+// остальные пять вызовов выполняются без этой проверки.
 func checkKVTraceGuards(t *testing.T) []string {
 	t.Helper()
 	calls := collectKVTraceCalls(t, filepath.Join("pkg", "kvservice", "kvservice.go"))
@@ -1116,8 +1114,9 @@ func checkKVTraceGuards(t *testing.T) []string {
 	return errs
 }
 
-// TestTraceGuards — постоянный AST-гейт guards, тел обёрток, прямых
-// enqueue-вызовов и ссылочных аргументов.
+// TestTraceGuards — постоянная проверка по AST: защитные проверки мест
+// трассировки, тела обёрток, прямые enqueue-вызовы и ссылочные
+// аргументы.
 func TestTraceGuards(t *testing.T) {
 	pkg := parseGuardPackage(t)
 	places := collectGuardPlaces(pkg)
@@ -1176,8 +1175,8 @@ func TestTraceGuards(t *testing.T) {
 	})
 }
 
-// guardProbeWrongLevel подменяет уровень в guard первого асинхронного
-// вызова: место обязано выпасть из эталонного реестра уровней и форматов.
+// guardProbeWrongLevel подменяет уровень в guard первого места traceLogf:
+// место обязано выпасть из эталонного реестра уровней и форматов.
 func guardProbeWrongLevel(_ *guardPackage, places []*guardPlace) (func(), bool) {
 	return guardProbeGuardLevelMutation(places, "traceLogf")
 }
@@ -1212,9 +1211,9 @@ func guardProbeGuardLevelMutation(places []*guardPlace, callee string) (func(), 
 	return nil, false
 }
 
-// guardProbeOldSignatureW возвращает первому месту traceLogf первый
-// аргумент-уровень старой сигнатуры: формат места обязан перестать
-// совпадать с эталонным реестром.
+// guardProbeOldSignatureW возвращает первому месту traceLogf
+// аргумент-уровень старой сигнатуры первым аргументом: формат места
+// обязан перестать совпадать с эталонным реестром.
 func guardProbeOldSignatureW(_ *guardPackage, places []*guardPlace) (func(), bool) {
 	return guardProbeOldSignature(places, "traceLogf")
 }
@@ -1263,7 +1262,7 @@ func guardProbePlainNoUnlock(pkg *guardPackage, _ []*guardPlace) (func(), bool) 
 	})
 }
 
-// guardProbePlainLevelCheck возвращает сравнение уровня в тело traceLogf:
+// guardProbePlainLevelCheck вставляет в тело traceLogf сравнение уровня:
 // условный оператор с порогом обязан быть отвергнут правилом тела.
 func guardProbePlainLevelCheck(pkg *guardPackage, _ []*guardPlace) (func(), bool) {
 	return guardProbePlainBodyMutation(pkg, func(list []ast.Stmt) []ast.Stmt {
@@ -1311,8 +1310,8 @@ func guardProbeWrongBranch(_ *guardPackage, places []*guardPlace) (func(), bool)
 }
 
 // guardProbeNewMapAsync добавляет ссылочный аргумент (карту) в
-// асинхронный вызов: тип нового выражения отсутствует, гейт обязан
-// отвергнуть и это, и чтение ссылки.
+// асинхронный вызов: у нового выражения нет типа, проверка обязана
+// отклонить место — чтение ссылки в асинхронном вызове запрещено.
 func guardProbeNewMapAsync(_ *guardPackage, places []*guardPlace) (func(), bool) {
 	for _, place := range places {
 		if place.callee != "traceLogf" || place.guardKind != "traceEnabled" {
@@ -1332,7 +1331,7 @@ func guardProbeNewMapAsync(_ *guardPackage, places []*guardPlace) (func(), bool)
 }
 
 // guardProbeSprintfDemoted понижает первое ссылочное место до
-// traceLogfLocked: ломаются и счёт 48/5/22, и запрет ссылок.
+// traceLogfLocked: ломаются и счёт 48/5/19, и запрет ссылок.
 func guardProbeSprintfDemoted(_ *guardPackage, places []*guardPlace) (func(), bool) {
 	for _, place := range places {
 		sel, ok := place.call.Fun.(*ast.SelectorExpr)

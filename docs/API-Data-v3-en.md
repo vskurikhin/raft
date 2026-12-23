@@ -1,12 +1,13 @@
-# Byte Data contract: KVC1 command, log v3, and AppendEntries
+# Byte Data contract: KVC1 command, logs v3 and v4, and AppendEntries
 
 ## Purpose
 
 This document describes how log entry data (`LogEntry.Data`) travels from
 the KV service HTTP handler to the state machine: the command format, the
 on-disk log representation, the AppendEntries network representation, and
-error behavior. The code is the primary source; source files are identified in the relevant sections. The procedure for moving an existing cluster is in
-[Data-v3-migration-en.md](Data-v3-migration-en.md).
+error behavior. Each section identifies the relevant source files.
+See the [earlier v2 → v3 migration](Data-v3-migration-en.md) or the
+[offline v3 → v4 conversion](#explicit-v3--v4-conversion).
 
 Russian original — [API-Data-v3.md](API-Data-v3.md).
 
@@ -16,7 +17,7 @@ Russian original — [API-Data-v3.md](API-Data-v3.md).
 HTTP → kvservice: Command → EncodeCommand (once, KVC1 format)
      → Server.Apply([]byte) → ConsensusModule.Apply: own copy
      → LogEntry.Data []byte (immutable ready-made bytes)
-       ├─ log: Data version 1 inside log file version 3
+       ├─ log: Data version 1 inside a v3 or v4 log
        └─ TCP: AppendEntriesBytesV1 carrying the same bytes
      → commit → KV service FSM → DecodeCommand → Command → DataStore
 ```
@@ -121,6 +122,77 @@ before narrowing: a value outside `CommandGet…CommandDelete` (for example,
 than truncated to a supported kind.
 
 ## 4. On-disk log
+
+<a id="durability"></a>
+
+Acceptance, persistence, commitment and application boundaries are described
+in the [primary Durability section](API-ConsensusModule-en.md#durability),
+and application replies in the [HTTP API](API-HTTP-en.md#durability).
+In the legacy profile the four persistent scalars in section 7 reside in
+separate `<key>.dat` files; v3 does not provide joint atomicity with them.
+Atomic v4 is integrated into CM with managed snapshots; the production cmd
+uses FileStorage and FileSnapshot in atomic mode. This description does not imply completed qualification
+or authorization to migrate production data.
+
+v4 preserves Data1/KVC1/RPC. Its 24-byte file header contains RAFTPST\0,
+version=4, headerSize=24, eight zero reserved bytes and CRC32C. Each packet has
+a 32-byte RLB4 header (kind=1 Base, 2 Append, 3 State; body length and entry
+count), complete S/R, entries in the existing representation, and a 12-byte
+CRC32C/RLCMIT4\0 footer. All numbers are big-endian. S is four int64 values;
+R contains a uint32 ID length, ID, int64 ConfigIndex, uint64 gob(Configuration)
+length and configuration bytes. Without a snapshot, ID/config are empty,
+ConfigIndex=-1 and the boundary is (-1,-1). Packet size is
+96 + len(ID) + len(config) + sum(encoded entry sizes); Base also writes the
+24-byte file header. Base contains full L and creates the file; Append adds
+a non-empty suffix; State has zero entries. A conflict replaces the file with
+Base. A complete invalid packet is rejected; a short tail after complete Base
+is normalized with the last accepted S/R/L. LoadState stabilizes the result;
+the four archived scalar files never replace v4 fields. Compatibility with v3
+uses explicit profiles, with no implicit migration or fallback.
+
+### Explicit v3 → v4 conversion
+
+`raftkv -upgrade-storage -data-dir=<directory>` validates and converts file
+storage, then exits without starting transport, HTTP or CM. The library entry
+point is `store.UpgradeFileStorageV3(dir, snapshots)`; `nil` selects file
+snapshots under `<dir>/snapshots` without creating the directory. Normal startup
+does not migrate data. After conversion, atomic startup validates the exact snapshot selected by the WAL
+and supports ManagedSnapshotStore; an invalid set is rejected before Restore.
+
+Before an operational transition, stop the entire cluster and client writes,
+record the build and make an independent full copy of all directories. A single
+writer is a required assumption. Convert nodes separately; a mixed running
+cluster is not qualified. Real migration requires a separate owner decision
+after review and qualification.
+
+The active snapshot is selected by the exact legacy Index/Term pair, never by
+time or maximum index. All final directory metadata, CRC, Size, configuration
+and log suffix are checked. Duplicates require identical state bytes and equal
+configurations; the smallest ID wins. Ambiguous or corrupt sources are rejected.
+Other snapshots and unfinished snapshot directories are preserved.
+
+Before publishing v4, state.bin, meta.dat, the selected ID directory and
+snapshots/ are synchronized. Next, `d3-v3-backup/` stores the original log,
+present scalar files and `manifest.json` with hashes and the selected basis.
+Intent is synchronized first in `d3-v3-backup.tmp/`. A retry compares the source
+with the manifest; an unrecognized temporary directory is never removed.
+The new v4 Base is published using file Sync, rename and directory Sync.
+Old scalar files are retained.
+
+A repeated command on v4 only validates and stabilizes v4; corruption never
+triggers fallback to the backup. The backup records provenance and does not
+replace an independent full copy: it does not contain snapshot files.
+On failure, preserve the source and diagnostic message, keep the cluster
+stopped and inspect the mismatch. Cleanup or an invented configuration is
+not a repair procedure.
+
+Restoring the old full copy is allowed only before any new node begins any
+protocol work: new terms and votes already prohibit rollback, even without
+client writes. After activation, use a build supporting v4; reverse conversion
+is not provided. Import does not prove that legacy state was never mixed in
+the past, nor does it prove physical media durability.
+
+The legacy v3 format is described below.
 
 The log file `log.dat` lives in the node's data directory
 (`pkg/raft/store/file_storage.go`); the version 3 format is described at
@@ -251,23 +323,30 @@ The change removed gob only from command fields in `Data`. Unchanged:
 
 | Data | Format | File |
 |---|---|---|
+| SnapshotConfiguration in each WAL packet with nonempty R | gob Configuration; the remaining v4 WAL is binary | `pkg/raft/store/atomic_format.go` |
 | TCP RPC envelope (`tcpRPCRequest`, replies, other requests) | gob | `pkg/raft/transp/transport_tcp.go` |
 | KV snapshot (`map[string]string`) | gob | `pkg/kvservice/datastore.go` |
 | Snapshot metadata, `Version = contract.ProtocolVersion` (3) | gob | `pkg/raft/store/file_snapshot_store.go` |
-| Persistent scalars (`currentTerm`, `votedFor`, `lastSnapshotIndex`, `lastSnapshotTerm`) | gob(int) inside a `FileStorage` frame | `raft_cm_scalar_cache.go`, `pkg/raft/store/file_storage.go` |
+| Persistent scalars (`currentTerm`, `votedFor`, `lastSnapshotIndex`, `lastSnapshotTerm`) | legacy: gob(int) in separate `<key>.dat`; atomic: binary S in v4; compatible Get returns gob(int) | `raft_cm_scalar_cache.go`, `pkg/raft/store/file_storage.go` |
 | Cluster configuration | gob `EncodeConfiguration`; in the log — tag 2 of ready-made bytes without re-serialization | `configuration.go` |
 
 These formats have no new version numbers because their bytes did not
 change. The change does not eliminate gob from the node entirely.
 
+The codec comparison is complete. The proposed replacements for the WAL
+snapshot reference, TCP envelope, cluster configuration, snapshot metadata
+and KV snapshot data were rejected. The scalar codec passed in isolation,
+but the final evaluation of the scalar-only build rejected it. None of
+these replacements shipped.
+
 ## 8. Compatibility
 
 - The `Apply(any)` and `Data any` contract is not supported: application
   code passes ready-made bytes.
-- Nodes of the previous and the new build are incompatible in
-  AppendEntries and log format; a mixed cluster is not supported. The
-  transition is done on a clean cluster only
-  ([Data-v3-migration-en.md](Data-v3-migration-en.md)).
+- The [move from v2 to v3](Data-v3-migration-en.md) required a clean cluster
+  because both AppendEntries and the log format changed. Version 1.4.0
+  supports [offline v3 → v4 conversion](#explicit-v3--v4-conversion).
+  Mixed builds within a cluster are unsupported.
 - A version 2 log cannot be read; a log of the research build containing
   tags 0 or 4 is rejected as well.
 

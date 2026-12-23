@@ -13,8 +13,8 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/store"
 )
 
-// snapshotTestFSM — тестовая FSM с поддержкой снимков.
-// Хранит map[string]string, сериализует через gob.
+// snapshotTestFSM применяет команды вида «ключ=значение» и сохраняет
+// состояние map[string]string в снимке в формате gob.
 type snapshotTestFSM struct {
 	mu    sync.Mutex
 	state map[string]string
@@ -80,9 +80,9 @@ func (s *testSnapshot) Persist(sink SnapshotSink) error {
 
 func (s *testSnapshot) Release() {}
 
-// TestSnapshotTestFSM_Basic проверяет round-trip Snapshot/Restore.
-// Создаёт FSM, применяет команды, делает снимок, восстанавливает
-// в новую FSM и проверяет состояние.
+// TestSnapshotTestFSM_Basic проверяет, что после сохранения снимка
+// и восстановления в новой машине состояний все три ключа сохраняют
+// свои значения.
 func TestSnapshotTestFSM_Basic(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -130,7 +130,8 @@ func TestSnapshotTestFSM_Basic(t *testing.T) {
 	}
 }
 
-// TestSnapshotTestFSM_Empty проверяет снимок пустой FSM.
+// TestSnapshotTestFSM_Empty проверяет, что снимок пустой машины
+// состояний можно сохранить и восстановить без ошибок.
 func TestSnapshotTestFSM_Empty(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 

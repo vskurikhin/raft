@@ -97,6 +97,26 @@ select over req.Context().Done(). This holds for the
 
 ## Guarantees and retries
 
+<a id="durability"></a>
+
+For POST commands, a normal successful application response follows Raft
+commitment and FSM application: the handler awaits ApplyFuture, the leader
+persists its entry before replication, and a follower persists accepted
+entries before its positive reply. Exact boundaries and assumptions are
+specified in the [consensus-module contract](API-ConsensusModule-en.md#durability),
+and the medium in [API-Data-v3](API-Data-v3-en.md#durability).
+Returning from Apply or receiving HTTP 200 alone does not replace checking
+the application result.
+
+A volatile commitIndex means that knowledge of commitment must be
+re-established after restart, not that committed history has been lost.
+Retrying a client command differs from recovering history from a snapshot
+and log; neither CAS nor an arbitrary FSM is declared idempotent.
+End-to-end RPO=0 qualification through the KV API is deferred to D-ACID-4;
+existing guarantees and the retry semantics below remain in force.
+Deferring the test proves neither loss of successful operations nor
+completed physical durability qualification.
+
 - Command delivery is at least once: the service does not guarantee
   single execution; a command sent again is executed again. There is
   no command deduplication by request identifier in the service.

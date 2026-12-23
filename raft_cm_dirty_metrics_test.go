@@ -16,20 +16,21 @@ import (
 // -- переполнение, разделение initial и нулевое значение. Без ожиданий
 // -- и без подмены часов: все моменты задаются тестом явно. --
 
-// dirtySnapshotOf снимает копию набора грязных периодов под cm.mu — тем же
-// контрактом, что и секундный отчёт.
+// dirtySnapshotOf копирует статистику незаписанных изменений журнала
+// под блокировкой cm.mu.
 func dirtySnapshotOf(cm *ConsensusModule) dirtySnapshot {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	return cm.dirty.snapshot(time.Now())
 }
 
-// dirtyCauseOf возвращает агрегат одной группы происхождения из снимка.
+// dirtyCauseOf возвращает из снимка статистику завершённых периодов
+// с указанной причиной.
 func dirtyCauseOf(s dirtySnapshot, cause dirtyCause) dirtyCauseStats {
 	return s.causes[cause]
 }
 
-// dirtyBaseTime — опорный момент для детерминированной арифметики времени.
+// dirtyBaseTime задаёт общий момент отсчёта времени в тестах.
 var dirtyBaseTime = time.Date(2026, 9, 18, 12, 0, 0, 0, time.UTC)
 
 // TestDirtyHistogram_BucketBoundaries проверяет границы корзин: ноль,
@@ -76,8 +77,9 @@ func TestDirtyHistogram_BucketBoundaries(t *testing.T) {
 	}
 }
 
-// TestDirtyHistogram_OverflowSaturates проверяет, что переполнение корзины
-// отмечается признаком, а значение не обнуляется по кругу.
+// TestDirtyHistogram_OverflowSaturates проверяет, что при переполнении
+// счётчик корзины и сумма сохраняют предельные значения, а add
+// и addSaturating сообщают о переполнении.
 func TestDirtyHistogram_OverflowSaturates(t *testing.T) {
 	var h dirtyHistogram
 	idx := dirtyBucket(7)
@@ -100,9 +102,8 @@ func TestDirtyHistogram_OverflowSaturates(t *testing.T) {
 }
 
 // TestDirtyMetrics_RepeatedMarkKeepsFirst проверяет, что повторная отметка
-// не сдвигает начало периода и не меняет его первую причину, но увеличивает
-// число отметок и копит добавления. Возраст и ожидание считаются от первой
-// отметки; завершение учитывается ровно один раз.
+// увеличивает счётчики, сохраняя причину и время начала периода.
+// Длительность и время ожидания отсчитываются от первой отметки.
 func TestDirtyMetrics_RepeatedMarkKeepsFirst(t *testing.T) {
 	var m dirtyMetrics
 	m.markAt(dirtyCauseLeaderAppend, 2, dirtyBaseTime)
@@ -143,9 +144,9 @@ func TestDirtyMetrics_RepeatedMarkKeepsFirst(t *testing.T) {
 	}
 }
 
-// TestDirtyMetrics_InitialSeparate проверяет разделение начального периода:
-// его итоги попадают в отдельную группу и в отдельные гистограммы, а разность
-// корзин даёт обычные периоды без дополнительного учёта.
+// TestDirtyMetrics_InitialSeparate проверяет, что начальный период учтён
+// в общей и отдельной гистограммах добавлений. Вычитание второй
+// гистограммы из первой оставляет только обычные периоды.
 func TestDirtyMetrics_InitialSeparate(t *testing.T) {
 	var m dirtyMetrics
 	m.markAt(dirtyCauseInitial, 0, dirtyBaseTime)
@@ -179,8 +180,9 @@ func TestDirtyMetrics_InitialSeparate(t *testing.T) {
 	}
 }
 
-// TestDirtyMetrics_ActiveNotInHistograms проверяет, что незавершённый период
-// публикуется с текущим возрастом и не попадает в гистограммы завершений.
+// TestDirtyMetrics_ActiveNotInHistograms проверяет, что в снимке указана
+// текущая длительность открытого периода, а число завершённых периодов
+// и гистограмма добавлений остаются без изменений.
 func TestDirtyMetrics_ActiveNotInHistograms(t *testing.T) {
 	var m dirtyMetrics
 	m.markAt(dirtyCauseCompact, 0, dirtyBaseTime)
@@ -227,8 +229,9 @@ func TestDirtyMetrics_SnapshotIndependent(t *testing.T) {
 	}
 }
 
-// TestDirtyMetrics_OverflowFlag проверяет, что переполнение суммы или корзины
-// взводит признак непригодности ряда и не обнуляет накопленные значения.
+// TestDirtyMetrics_OverflowFlag проверяет, что при переполнении корзины
+// гистограммы признак переполнения попадает в снимок, а число периодов
+// и сумма добавлений сохраняются.
 func TestDirtyMetrics_OverflowFlag(t *testing.T) {
 	var m dirtyMetrics
 	m.additionsAll[dirtyBucket(7)] = math.MaxUint64
@@ -246,10 +249,9 @@ func TestDirtyMetrics_OverflowFlag(t *testing.T) {
 	}
 }
 
-// TestDirtyMetrics_ZeroValueSafe проверяет корректность работы с нулевым значением
-// метрик: завершение без отметки, формирование снимка, отмена initial и формирование
-// отчёта по метрикам на основе снимка не вызывают панику и не создают ложных
-// наблюдений об операциях сохранения.
+// TestDirtyMetrics_ZeroValueSafe проверяет работу с нулевым значением
+// dirtyMetrics. Завершение без отметки увеличивает только Unattributed.
+// В отчёте нет открытого периода, а минимумы остаются неопределёнными.
 func TestDirtyMetrics_ZeroValueSafe(t *testing.T) {
 	var m dirtyMetrics
 	m.cancelInitial()
@@ -275,9 +277,9 @@ func TestDirtyMetrics_ZeroValueSafe(t *testing.T) {
 	}
 }
 
-// TestDirtyMetrics_NoAllocations проверяет, что отметка и закрытие периода
-// не выделяют память: это обычные инкременты полей под уже удерживаемым
-// мьютексом.
+// TestDirtyMetrics_NoAllocations проверяет, что последовательные вызовы
+// markAt и completeAt для локального экземпляра dirtyMetrics не требуют
+// выделения памяти в куче.
 func TestDirtyMetrics_NoAllocations(t *testing.T) {
 	var m dirtyMetrics
 	allocs := testing.AllocsPerRun(1000, func() {
@@ -289,10 +291,10 @@ func TestDirtyMetrics_NoAllocations(t *testing.T) {
 	}
 }
 
-// TestDirtyDocument_SchemaAndRoundTrip проверяет финальную схему группы
-// грязных периодов: пять групп в фиксированном порядке, четыре массива
-// по 65 корзин, null-границы при отсутствии наблюдений, активный период
-// и корректный round-trip JSON.
+// TestDirtyDocument_SchemaAndRoundTrip проверяет порядок пяти групп,
+// четыре гистограммы по 65 корзин и сведения об открытом периоде.
+// После кодирования в JSON и обратного декодирования тест сверяет
+// структуру отчёта, повторные отметки, Unattributed и Overflow.
 func TestDirtyDocument_SchemaAndRoundTrip(t *testing.T) {
 	var m dirtyMetrics
 	m.markAt(dirtyCauseFollowerAppend, 5, dirtyBaseTime)
@@ -357,10 +359,9 @@ func TestDirtyDocument_SchemaAndRoundTrip(t *testing.T) {
 	}
 }
 
-// TestDirtyDocument_UnattributedVsZeroAge проверяет, что необъяснённое полное
-// сохранение отличимо от возраста ноль: отсутствие наблюдения публикуется
-// null, незавершённый период с нулевым возрастом — активным периодом
-// с причиной, а счётчик unattributed растёт отдельно.
+// TestDirtyDocument_UnattributedVsZeroAge проверяет, что сохранение
+// без отметки увеличивает Unattributed и оставляет границы длительности
+// равными null. Открытый период нулевой длительности отражается в Active.
 func TestDirtyDocument_UnattributedVsZeroAge(t *testing.T) {
 	var m dirtyMetrics
 	m.completeAt(dirtyBaseTime, dirtyBaseTime.Add(time.Millisecond))
@@ -389,10 +390,9 @@ func TestDirtyDocument_UnattributedVsZeroAge(t *testing.T) {
 	}
 }
 
-// TestDirtyDocument_InPersistV2 проверяет интеграцию группы грязных периодов
-// в документ PersistV2: агрегаты попадают в третью строку, повторная
-// публикация не сбрасывает накопительные суммы, а незавершённый период
-// публикуется активным.
+// TestDirtyDocument_InPersistV2 проверяет раздел DirtyPeriods в третьей
+// строке отчёта. Повторная публикация сохраняет накопленные значения
+// и сведения об открытом периоде.
 func TestDirtyDocument_InPersistV2(t *testing.T) {
 	cm := newStatsTestCM()
 	cm.mu.Lock()
@@ -433,9 +433,9 @@ func TestDirtyDocument_InPersistV2(t *testing.T) {
 	}
 }
 
-// TestDirtyDocument_PersistLineLimitAtExtremes проверяет предел 16 KiB на
-// предельных значениях: документ PersistV2 с максимальными матрицей и
-// грязными агрегатами остаётся корректным JSON и укладывается в лимит.
+// TestDirtyDocument_PersistLineLimitAtExtremes проверяет, что при
+// предельных значениях счётчиков тело отчёта PersistV2 занимает
+// не более 16 КиБ и после декодирования содержит обязательные поля.
 func TestDirtyDocument_PersistLineLimitAtExtremes(t *testing.T) {
 	var persist persistenceSnapshot
 	persist.logLenSum = math.MaxInt64
@@ -512,8 +512,8 @@ func TestDirtyDocument_PersistLineLimitAtExtremes(t *testing.T) {
 }
 
 // TestDirtyMetrics_DisabledOutputStillAccumulates проверяет, что при
-// stats-output=false грязные периоды, добавления и гистограммы продолжают
-// накапливаться: выключен только вывод, наблюдение не прекращается.
+// отключённом выводе статистика периодов и добавлений накапливается.
+// Вызов publishStats ничего не выводит и сохраняет накопленные данные.
 func TestDirtyMetrics_DisabledOutputStillAccumulates(t *testing.T) {
 	storage := store.NewMapStorage()
 	storage.Set(_storageKeyCurrentTerm, gobEncode(t, 1))

@@ -93,8 +93,7 @@ const (
 	StatusFailedCommit
 )
 
-// StatusResponse — минимальный ответ, содержащий только статус.
-// Используется для VerifyLeader и других операций без данных.
+// StatusResponse содержит статус проверки лидерства по запросу GET /verifyleader/.
 type StatusResponse struct {
 	RespStatus ResponseStatus `json:"RespStatus"`
 }

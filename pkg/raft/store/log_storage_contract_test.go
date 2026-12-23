@@ -10,10 +10,8 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// runLogStorageContract прогоняет общий набор семантических случаев
-// контракта LogStorage на одной реализации. Набор предназначен для вызова
-// тестами обеих реализаций (файловой и в памяти). Сам набор не является
-// реализацией хранилища и не подтверждает корректность store без вызова.
+// runLogStorageContract проверяет реализацию LogStorage на общем наборе
+// сценариев. Для каждого сценария newStorage создаёт отдельное хранилище.
 func runLogStorageContract(t *testing.T, newStorage func(t *testing.T) contract.LogStorage) {
 	t.Helper()
 
@@ -238,22 +236,20 @@ func runLogStorageContract(t *testing.T, newStorage func(t *testing.T) contract.
 	})
 }
 
-// contractEntry собирает запись журнала для контрактных случаев.
+// contractEntry создаёт запись журнала для проверок LogStorage.
 func contractEntry(index, term int, logType contract.LogType, data []byte) contract.LogEntry {
 	return contract.LogEntry{Index: index, Term: term, Type: logType, Data: data}
 }
 
-// contractTestStorage — тестовое приспособление для проверки самого набора
-// контрактных случаев. Оно не является реализацией store, не моделирует
-// носитель и не заменяет проверку файловой и памяти-реализаций. Копирование
-// Data ограничено встроенными срезами, используемыми набором.
+// contractTestStorage — упрощённое хранилище для проверки самих сценариев
+// runLogStorageContract. При записи и чтении оно копирует данные записей.
 type contractTestStorage struct {
 	mu      sync.Mutex
 	entries []contract.LogEntry
 	exists  bool
 }
 
-// newContractTestStorage создаёт приспособление для самопроверки набора.
+// newContractTestStorage создаёт пустое хранилище для проверки сценариев.
 func newContractTestStorage() *contractTestStorage {
 	return &contractTestStorage{}
 }
@@ -304,8 +300,9 @@ func (s *contractTestStorage) LoadLog() ([]contract.LogEntry, error) {
 	return cloneContractEntries(s.entries), nil
 }
 
-// cloneContractEntries копирует записи и их байты Data, чтобы
-// приспособление не делило данные с вызывающим. nil остаётся nil.
+// cloneContractEntries копирует записи и их данные в новые срезы.
+// Если entries равен nil, результатом будет пустой срез, отличный от nil.
+// Значение nil в поле Data сохраняется.
 func cloneContractEntries(entries []contract.LogEntry) []contract.LogEntry {
 	out := make([]contract.LogEntry, len(entries))
 	for i := range entries {
@@ -317,26 +314,24 @@ func cloneContractEntries(entries []contract.LogEntry) []contract.LogEntry {
 	return out
 }
 
-// TestLogStorageContractHelperSelfCheck проверяет сам набор контрактных
-// случаев на тестовом приспособлении. Это не проверка store: реальные
-// файловая и памяти-реализации обязаны вызывать набор отдельно.
+// TestLogStorageContractHelperSelfCheck проверяет сценарии
+// runLogStorageContract на вспомогательном хранилище contractTestStorage.
 func TestLogStorageContractHelperSelfCheck(t *testing.T) {
 	runLogStorageContract(t, func(*testing.T) contract.LogStorage {
 		return newContractTestStorage()
 	})
 }
 
-// TestFileStorageLogStorageContract прогоняет общий набор контракта на
-// файловой реализации: каждый случай выполняется в собственном каталоге
-// данных.
+// TestFileStorageLogStorageContract проверяет, что FileStorage выполняет
+// требования LogStorage. Каждый сценарий использует отдельный каталог.
 func TestFileStorageLogStorageContract(t *testing.T) {
 	runLogStorageContract(t, func(t *testing.T) contract.LogStorage {
 		return NewFileStorage(t.TempDir())
 	})
 }
 
-// TestMapStorageLogStorageContract прогоняет общий набор контракта на
-// реализации в памяти.
+// TestMapStorageLogStorageContract проверяет, что MapStorage выполняет
+// требования LogStorage.
 func TestMapStorageLogStorageContract(t *testing.T) {
 	runLogStorageContract(t, func(*testing.T) contract.LogStorage {
 		return NewMapStorage()

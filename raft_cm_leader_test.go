@@ -8,8 +8,8 @@ import (
 	"github.com/fortytw2/leaktest"
 )
 
-// TestLeaderApplyBatch_GroupCommitDrainsQueuedCommands — выборка group-commit
-// кейса команд клиента: команды, накопившиеся в канале до того, как цикл
+// TestLeaderApplyBatch_GroupCommitDrainsQueuedCommands — пример group-commit
+// для команд клиента: команды, накопившиеся в канале до того, как цикл
 // лидера взял первую, попадают в журнал одной группой, а не по одной.
 //
 // Наблюдаемые следствия одной диспетчеризации на всю группу: канал команд
@@ -19,7 +19,8 @@ import (
 //
 // Приспособление: лидер с одним соседом и буферизованным каналом команд.
 // Буфер позволяет накопить очередь детерминированно; цикл лидера не
-// запущен, его кейс вызывается напрямую — ровно так, как это делает select.
+// запущен, обработчик вызывается напрямую — ровно так, как это сделала бы
+// ветка select.
 func TestLeaderApplyBatch_GroupCommitDrainsQueuedCommands(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -89,7 +90,7 @@ func TestLeaderApplyBatch_GroupCommitDrainsQueuedCommands(t *testing.T) {
 	}
 }
 
-// TestLeaderApplyBatch_NotLeaderStopsLoop — карта выходов кейса команд
+// TestLeaderApplyBatch_NotLeaderStopsLoop — карта выходов ветки команд
 // клиента: обработчик, обнаруживший, что узел больше не лидер, отвечает
 // клиенту ErrNotLeader и требует завершения цикла лидера.
 //
@@ -137,7 +138,7 @@ func TestLeaderApplyBatch_NotLeaderStopsLoop(t *testing.T) {
 	}
 }
 
-// TestLeaderCommitAdvance_SelfRemovalStopsLoop — карта выходов кейса
+// TestLeaderCommitAdvance_SelfRemovalStopsLoop — карта выходов ветки
 // фиксации: лидер, чьё собственное удаление из состава голосующих оказалось
 // зафиксированным, шагает вниз, учитывает это в счётчике шагов вниз и
 // требует завершения цикла лидера.

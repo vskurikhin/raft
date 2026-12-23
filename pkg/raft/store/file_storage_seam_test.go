@@ -14,13 +14,12 @@ import (
 	"testing"
 )
 
-// shortWriteAt — обёртка дескриптора записи, урезающая каждую запись на
-// один байт: проверка короткой записи должна вернуть ошибку.
+// shortWriteAt имитирует неполную запись в файл.
 type shortWriteAt struct {
 	inner writeAtFile
 }
 
-// WriteAt выполняет короткую запись во внутренний дескриптор.
+// WriteAt пропускает последний байт непустого среза.
 func (s shortWriteAt) WriteAt(b []byte, off int64) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
@@ -28,11 +27,10 @@ func (s shortWriteAt) WriteAt(b []byte, off int64) (int, error) {
 	return s.inner.WriteAt(b[:len(b)-1], off)
 }
 
-// TestSetLocked_WriteFaultMatrix проверяет матрицу отказов записи: ошибка
-// каждой подменяемой файловой операции и короткая запись не скрываются, не дают успешного
-// возврата, не обновляют кэш, записи и наблюдения, а прежний файл данных
-// остаётся доступным (кроме отказа синхронизации каталога, где
-// переименование уже видно процессу).
+// TestSetLocked_WriteFaultMatrix проверяет, что при сбое файловой операции
+// или неполной записи setLocked возвращает ошибку, сохраняя прежние значения
+// в кэше, WriteCount и PersistenceStats. Содержимое файла должно остаться
+// прежним, кроме случая сбоя синхронизации каталога после переименования.
 func TestSetLocked_WriteFaultMatrix(t *testing.T) {
 	injected := errors.New("injected failure")
 
@@ -148,9 +146,9 @@ func TestSetLocked_WriteFaultMatrix(t *testing.T) {
 	}
 }
 
-// TestSetLocked_WriterTrace проверяет порядок операций реального writer:
-// заголовок и payload пишутся двумя записями, затем ровно две
-// синхронизации — файла и каталога.
+// TestSetLocked_WriterTrace проверяет порядок записи. После создания
+// временного файла setLocked по отдельности пишет заголовок и данные кадра,
+// синхронизирует и закрывает файл, переименовывает его и синхронизирует каталог.
 func TestSetLocked_WriterTrace(t *testing.T) {
 	var trace []string
 	base := defaultWriteSeam()
@@ -196,12 +194,9 @@ func TestSetLocked_WriterTrace(t *testing.T) {
 	}
 }
 
-// TestSetLocked_HeaderStaysOnInstance проверяет, что буфер заголовка,
-// хранимый в поле FileStorage, не уходит в кучу: на изменённый Set
-// добавляется не более трёх строк пути и одной защитной копии значения.
-// Если бы заголовок собирался в локальном массиве и передавался через
-// поле-функцию writeSeam, добавился бы ещё один объект — 24 байта на изменённый
-// Set.
+// TestSetLocked_HeaderStaysOnInstance проверяет, что при подменённых
+// файловых операциях на вызов setLocked с новым значением приходится
+// в среднем не более четырёх выделений памяти.
 func TestSetLocked_HeaderStaysOnInstance(t *testing.T) {
 	stub := writeSeam{
 		createTmp:    func(_, _ string) (writeAtFile, error) { return nopWriteFile{}, nil },
@@ -241,11 +236,10 @@ func (f *mediumFile) WriteAt(b []byte, off int64) (int, error) {
 	return len(b), nil
 }
 
-// powerLossMedium — детерминированная модель устойчивого носителя, реализующая
-// тот же набор файловых операций: синхронизация файла закрепляет данные,
-// синхронизация каталога закрепляет переименование, потеря питания
-// отбрасывает всё незакреплённое. Модель не доказывает свойства
-// контроллера: соблюдение flush накопителем — внешняя предпосылка.
+// powerLossMedium моделирует потерю питания. Синхронизация файла
+// сохраняет данные, синхронизация каталога — новое имя файла.
+// При сбое модель отбрасывает несинхронизированные изменения.
+// Предполагается, что накопитель выполняет запросы на синхронизацию.
 type powerLossMedium struct {
 	files map[string][]byte // закреплённые данные по именам
 	names map[string]bool   // закреплённые записи каталога
@@ -370,10 +364,8 @@ func (m *powerLossMedium) writeSeam() writeSeam {
 	}
 }
 
-// readSeam создаёт набор функций чтения закреплённого состояния модели: при
-// необходимости перед этим вызывается crash, чтобы отбросить незакреплённое.
-// Имена в каталоге возвращаются без пути, содержимое берётся по полному
-// пути, как в обычной реализации на функциях пакета os.
+// readSeam возвращает функции чтения синхронизированных данных модели.
+// Каталог содержит имена файлов без пути, а для чтения файла нужен полный путь.
 func (m *powerLossMedium) readSeam() readSeam {
 	return readSeam{
 		readDir: func(string) ([]entry, error) {
@@ -412,10 +404,9 @@ func (m *powerLossMedium) readSeam() readSeam {
 	}
 }
 
-// TestFileStorage_PowerLossModel проверяет модель устойчивого носителя:
-// при потере питания на любой операции незакреплённое состояние
-// отбрасывается, и загрузчик видит либо прежнее значение, либо, при
-// полностью успешном цикле, новое — никогда частичный payload.
+// TestFileStorage_PowerLossModel проверяет, что после потери питания
+// на любом шаге записи загрузчик читает прежнее значение ключа.
+// Если запись завершилась до сбоя, загрузчик читает новое значение.
 func TestFileStorage_PowerLossModel(t *testing.T) {
 	// crashAt == 0 — полный успешный цикл; 1..7 — потеря на операции.
 	for crashAt := 0; crashAt <= 7; crashAt++ {
@@ -460,8 +451,8 @@ func TestFileStorage_PowerLossModel(t *testing.T) {
 	}
 }
 
-// TestFileStorage_PowerLossFreshKey проверяет, что при потере питания
-// незакреплённый ключ не появляется и не оставляет частичного payload.
+// TestFileStorage_PowerLossFreshKey проверяет, что после потери питания
+// новый ключ доступен только в случае успешного завершения записи до сбоя.
 func TestFileStorage_PowerLossFreshKey(t *testing.T) {
 	for crashAt := 0; crashAt <= 7; crashAt++ {
 		t.Run(fmt.Sprintf("сбой_на_%d", crashAt), func(t *testing.T) {
@@ -586,11 +577,9 @@ func TestSetFatalOnWriteError(t *testing.T) {
 	}
 }
 
-// TestSetKillBeforeAndAfterResponse проверяет реальный SIGKILL процесса,
-// пишущего через FileStorage, отдельно от модели потери питания. Помощник
-// блокируется в подменённой функции синхронизации файла до возврата из Set
-// либо после возврата из Set. Родитель завершает его сигналом SIGKILL
-// и перечитывает данные новым экземпляром.
+// TestSetKillBeforeAndAfterResponse завершает дочерний процесс сигналом
+// SIGKILL и заново открывает хранилище. До переименования временного файла
+// должно сохраниться прежнее значение, после возврата из Set — новое.
 func TestSetKillBeforeAndAfterResponse(t *testing.T) {
 	if mode := os.Getenv("STORE_KILL_HELPER"); mode != "" {
 		runKillHelper(mode)
@@ -659,13 +648,9 @@ func TestSetKillBeforeAndAfterResponse(t *testing.T) {
 	}
 }
 
-// runKillHelper выполняет роль дочернего процесса для проверки kill: пишет
-// через FileStorage, сообщает готовность и блокируется до убийства.
-//
-// Режим before останавливается до синхронизации файла: payload уже записан
-// во временный файл, но переименование не состоялось, поэтому после
-// убийства виден прежний файл данных. Режим after возвращается из Set и
-// только затем сообщает готовность — значение долговечно.
+// runKillHelper сообщает родительскому процессу о готовности и ждёт SIGKILL.
+// В режиме before он останавливается перед синхронизацией временного файла
+// и его переименованием, в режиме after — после возврата из Set.
 func runKillHelper(mode string) {
 	dir := os.Getenv("STORE_KILL_DIR")
 	if mode == "before" {

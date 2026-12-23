@@ -27,9 +27,8 @@ const (
 	// _latencyPrealloc — начальная ёмкость накопителей времени ответа.
 	_latencyPrealloc = 4096
 
-	// _traceLogLevelEnv — переменная окружения с уровнем трассировки узлов
-	// кластера; уровень фиксируется в статистике прогона, поскольку
-	// сравнивать прогоны на разных уровнях нельзя.
+	// _traceLogLevelEnv — имя переменной окружения с уровнем трассировки
+	// узлов. Уровень записывается в сводку для сравнения прогонов.
 	_traceLogLevelEnv = "TRACE_LOG_LEVEL"
 
 	// _fillerAlphabet — символы, которыми значение дополняется до заданного
@@ -37,10 +36,10 @@ const (
 	_fillerAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
 )
 
-// errRequestRate — темп меньше одного тика в секунду не поддерживается.
+// errRequestRate означает, что задано меньше одного запроса в секунду.
 var errRequestRate = errors.New("invalid -request-rate: must be >= 1")
 
-// opKind — вид операции сценария нагрузки, выбираемый лестницей долей.
+// opKind — вид операции генератора нагрузки.
 type opKind int
 
 const (
@@ -67,9 +66,9 @@ var (
 	_deleteVerifyOK  atomic.Uint64
 	_deleteVerifyBad atomic.Uint64
 
-	// _getDone, _putDone, _verifyDone, _weakGetDone, _deleteDone,
-	// _deleteVerifyDone — завершённые операции. Каждая выполненная операция
-	// увеличивает ровно один счётчик ровно один раз, включая пути ошибок.
+	// _getDone, _putDone, _verifyDone, _weakGetDone, _deleteDone и
+	// _deleteVerifyDone учитывают завершённые операции по видам.
+	// Каждая операция учитывается один раз, даже если завершилась ошибкой.
 	_getDone          atomic.Uint64
 	_putDone          atomic.Uint64
 	_verifyDone       atomic.Uint64
@@ -77,12 +76,12 @@ var (
 	_deleteDone       atomic.Uint64
 	_deleteVerifyDone atomic.Uint64
 
-	// _dropped — тики, пришедшие при исчерпанной одновременности: заданный
-	// темп не достигнут.
+	// _dropped — число запросов, пропущенных из-за ограничения
+	// на количество одновременно выполняемых операций.
 	_dropped atomic.Uint64
 
-	// _latencyDropped — измерения, которые не удалось сохранить. Ненулевое
-	// значение делает прогон непригодным как базовая линия.
+	// _latencyDropped — измерения, которые не удалось сохранить.
+	// При ненулевом значении прогон нельзя использовать как эталон.
 	_latencyDropped atomic.Uint64
 
 	_getLatency     = newLatencyRecorder(_latencyPrealloc, 0)
@@ -90,8 +89,8 @@ var (
 	_weakGetLatency = newLatencyRecorder(_latencyPrealloc, 0)
 	_deleteLatency  = newLatencyRecorder(_latencyPrealloc, 0)
 
-	// _rps накапливает посекундные значения скорости операций, печатаемые
-	// горутиной stats: ряд обязан совпадать со строками RPS= прогона.
+	// _rps хранит число завершённых операций за каждую секунду
+	// в порядке вывода строк RPS=.
 	_rps = newRpsSeries()
 
 	_values config.Values
@@ -113,8 +112,8 @@ func main() {
 	}
 }
 
-// runLoad проверяет параметры прогона, порождает запросы до отмены и печатает
-// итоговую статистику.
+// runLoad проверяет темп запросов, запускает нагрузку и выводит сводку
+// после остановки генератора.
 func runLoad() error {
 	interval, err := tickInterval(_values.RequestRate)
 	if err != nil {
@@ -150,8 +149,8 @@ func runLoad() error {
 	return nil
 }
 
-// tickInterval вычисляет период тикера по заданному темпу. Темп меньше одного
-// тика в секунду недопустим и проверяется до вычисления периода.
+// tickInterval вычисляет интервал между запросами по заданному числу
+// запросов в секунду. При rate < 1 возвращает ошибку.
 func tickInterval(rate int) (time.Duration, error) {
 	if rate < 1 {
 		return 0, errRequestRate
@@ -159,10 +158,8 @@ func tickInterval(rate int) (time.Duration, error) {
 	return time.Second / time.Duration(rate), nil
 }
 
-// ticksDue возвращает число тиков, подлежащих выпуску к моменту elapsed
-// от старта: целую часть elapsed/interval. Тик с номером k (k ≥ 1) подлежит
-// выпуску при elapsed ≥ k·interval. Ноль возвращается при elapsed < 0 и при
-// interval ≤ 0; функция не паникует ни при каких аргументах.
+// ticksDue возвращает число полных интервалов, прошедших с начала прогона.
+// При elapsed < 0 или interval ≤ 0 возвращает ноль.
 func ticksDue(elapsed, interval time.Duration) int {
 	if elapsed < 0 || interval <= 0 {
 		return 0
@@ -170,13 +167,10 @@ func ticksDue(elapsed, interval time.Duration) int {
 	return int(elapsed / interval)
 }
 
-// generate порождает операции по тикам тикера. Расписание абсолютное: от
-// момента старта ведётся число подлежащих выпуску тиков, и на каждом
-// пробуждении тикера выпускаются все тики, чей срок наступил, — опоздание
-// пробуждения не теряет тики. Тик задаёт момент старта запроса, сам запрос
-// выполняется в отдельной горутине; одновременность ограничена ёмкостью
-// семафора. Тик при занятом семафоре учитывается счётчиком _dropped.
-// Возврат происходит после завершения всех начатых запросов.
+// generate запускает операции по расписанию с шагом interval.
+// При задержке таймера учитывает все пропущенные интервалы. Если достигнут
+// предел одновременных операций, пропускает очередной запрос и увеличивает
+// счётчик _dropped. После отмены контекста дожидается завершения начатых операций.
 func generate(ctx context.Context, client *kvclient.KVClient, interval time.Duration, concurrency int) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -233,13 +227,10 @@ func run(ctx context.Context, client *kvclient.KVClient) {
 	}
 }
 
-// chooseOp — лестница распределения операций. Полосы:
-// [0,d) DELETE; [d,d+w) WEAK-GET; [d+w,d+w+g) GET; остаток PUT.
-// При d+w+g > 100 усекается последняя достигнутая полоса
-// (при d>100 — DELETE, при d+w>100 — WEAK-GET, иначе GET),
-// последующие полосы и PUT пусты. Значения долей вне [0,100]
-// не поддерживаются: отрицательная доля сдвигает все
-// последующие границы вниз.
+// chooseOp выбирает операцию по числу r от 0 до 99. Первые d значений
+// соответствуют удалению, следующие w — слабому чтению, ещё g — сильному
+// чтению, остальные — записи. Если сумма долей превышает 100 %, приоритет
+// имеют операции, перечисленные раньше.
 func chooseOp(r, d, w, g int) opKind {
 	switch {
 	case r < d:
@@ -253,8 +244,7 @@ func chooseOp(r, d, w, g int) opKind {
 	}
 }
 
-// get выполняет сильное чтение через консенсус (как Put) и учитывает
-// его результат.
+// get выполняет сильное чтение через консенсус и учитывает его результат.
 func get(ctx context.Context, client *kvclient.KVClient, key string) {
 	start := time.Now()
 	_, _, err := client.ConsensusGet(ctx, key)
@@ -283,8 +273,8 @@ func weakGet(ctx context.Context, client *kvclient.KVClient, key string) {
 	_weakGetOK.Add(1)
 }
 
-// put выполняет запись и учитывает её результат; после успешной записи с
-// вероятностью VerifyPercent перечитывает записанное значение.
+// put записывает значение и учитывает результат. После успешной записи
+// с вероятностью VerifyPercent выполняет проверочное чтение.
 func put(ctx context.Context, client *kvclient.KVClient, key string) {
 	value := makeValue(key, _values.ValueSize)
 	start := time.Now()
@@ -302,8 +292,8 @@ func put(ctx context.Context, client *kvclient.KVClient, key string) {
 	}
 }
 
-// del выполняет удаление ключа и учитывает его результат; после успешного
-// удаления с вероятностью VerifyPercent перечитывает ключ.
+// del удаляет ключ и учитывает результат. После успешного удаления
+// с вероятностью VerifyPercent выполняет проверочное чтение.
 func del(ctx context.Context, client *kvclient.KVClient, key string) {
 	start := time.Now()
 	_, _, err := client.Delete(ctx, key)
@@ -320,10 +310,9 @@ func del(ctx context.Context, client *kvclient.KVClient, key string) {
 	}
 }
 
-// verifyDelete перечитывает удалённый ключ слабым чтением; время чтения
-// учитывается как WEAK GET, а сама проверка — отдельным счётчиком.
-// Успех — ключ не найден без ошибки; наличие ключа после удаления требует
-// разбора и само по себе не означает отказа сервиса.
+// verifyDelete проверяет слабым чтением, что ключ удалён. Время чтения
+// учитывается в WEAK GET, результат проверки — отдельно. Ключ может
+// появиться вновь при параллельной записи.
 func verifyDelete(ctx context.Context, client *kvclient.KVClient, key string) {
 	start := time.Now()
 	_, found, err := client.WeakGet(ctx, key)
@@ -336,10 +325,9 @@ func verifyDelete(ctx context.Context, client *kvclient.KVClient, key string) {
 	_deleteVerifyBad.Add(1)
 }
 
-// verify перечитывает записанное значение слабым чтением; время
-// чтения учитывается как WEAK GET, а сама операция — отдельным
-// счётчиком. Расхождение значения не является признаком ошибки
-// сервиса: повторы клиента не идемпотентны.
+// verify проверяет записанное значение слабым чтением. Время чтения
+// учитывается в WEAK GET, результат проверки — отдельно. Расхождение
+// возможно, если другой запрос успел изменить значение.
 func verify(ctx context.Context, client *kvclient.KVClient, key, value string) {
 	start := time.Now()
 	got, found, err := client.WeakGet(ctx, key)
@@ -352,8 +340,9 @@ func verify(ctx context.Context, client *kvclient.KVClient, key, value string) {
 	_verifyOK.Add(1)
 }
 
-// makeValue формирует значение размером size байт: детерминированный префикс
-// из ключа и момента записи, дополненный псевдослучайными байтами.
+// makeValue составляет префикс из ключа и времени записи.
+// При size > 0 функция обрезает префикс или дополняет его псевдослучайными
+// символами до size байт. При size ≤ 0 возвращает префикс целиком.
 func makeValue(key string, size int) string {
 	prefix := key + "-" + strconv.FormatInt(time.Now().UnixNano(), 10) + "-"
 	if size <= 0 {
@@ -370,17 +359,15 @@ func makeValue(key string, size int) string {
 	return string(value)
 }
 
-// observe сохраняет время выполнения операции. Путь записи не блокирует
-// горутину запроса; отклонённое измерение учитывается счётчиком
-// _latencyDropped.
+// observe сохраняет время выполнения операции. Если накопитель
+// отклонил измерение, увеличивает счётчик _latencyDropped.
 func observe(recorder *latencyRecorder, elapsed time.Duration) {
 	if !recorder.record(elapsed) {
 		_latencyDropped.Add(1)
 	}
 }
 
-// doneTotal — число завершённых операций всех видов. Суммируются все шесть
-// счётчиков *Done: по одному на каждую выполненную операцию.
+// doneTotal возвращает общее число завершённых операций, включая проверки.
 func doneTotal() uint64 {
 	return _getDone.Load() + _putDone.Load() + _verifyDone.Load() +
 		_weakGetDone.Load() + _deleteDone.Load() + _deleteVerifyDone.Load()
@@ -433,8 +420,8 @@ func stats(ctx context.Context) {
 	}
 }
 
-// summary печатает параметры прогона, счётчики операций и распределение
-// времени ответа за весь прогон.
+// summary выводит параметры прогона, счётчики операций и распределение
+// времени ответа. При расчёте скорости исключает первую секунду прогона.
 func summary() {
 	getSamples, _ := _getLatency.from(0)
 	putSamples, _ := _putLatency.from(0)
@@ -543,11 +530,10 @@ type rpsStats struct {
 	total   uint64
 }
 
-// computeRpsStats вычисляет статистику посекундного ряда скорости операций.
-// Среднее — арифметическое; медиана — центральный элемент упорядоченного
-// ряда при нечётной длине и полусумма двух центральных при чётной;
-// стандартное отклонение — выборочное (делитель n−1), при n ≤ 1 равно нулю.
-// Пустой ряд даёт все нули.
+// computeRpsStats вычисляет статистику скорости операций по секундам.
+// Для ряда чётной длины медиана равна среднему двух центральных значений.
+// Выборочное стандартное отклонение вычисляется с делителем n − 1
+// и равно нулю при n ≤ 1. Для пустого ряда все показатели равны нулю.
 func computeRpsStats(values []uint64) rpsStats {
 	n := len(values)
 	if n == 0 {
@@ -631,18 +617,16 @@ func milliseconds(d time.Duration) float64 {
 	return float64(d.Microseconds()) / 1000.0
 }
 
-// latencyRecorder накапливает время ответа за весь прогон. Срез защищён
-// мьютексом и растёт по мере необходимости, поэтому на рабочем пути
-// (limit = 0) отказов записи не бывает.
+// latencyRecorder хранит измерения времени ответа за весь прогон.
+// Мьютекс защищает срез при добавлении и копировании измерений.
 type latencyRecorder struct {
 	mu      sync.Mutex
 	samples []time.Duration
 	limit   int
 }
 
-// newLatencyRecorder создаёт накопитель с преаллокацией capacity измерений.
-// Ненулевой limit ограничивает число сохраняемых измерений и применяется
-// только в тестах, воспроизводящих отказ записи.
+// newLatencyRecorder заранее выделяет место для capacity измерений.
+// Положительный limit ограничивает их число для проверки отказа записи.
 func newLatencyRecorder(capacity, limit int) *latencyRecorder {
 	return &latencyRecorder{
 		samples: make([]time.Duration, 0, capacity),
@@ -674,11 +658,8 @@ func (r *latencyRecorder) from(offset int) ([]time.Duration, int) {
 	return tail, total
 }
 
-// rpsSeries накапливает посекундные значения скорости операций за прогон.
-// Срез защищён мьютексом: единственный пишущий — горутина stats, единственный
-// читающий — summary после завершения прогона; мьютекс сохраняет единообразие
-// с накопителями времени ответа и защищает тесты, пишущие из нескольких
-// горутин.
+// rpsSeries хранит посекундные значения скорости операций.
+// Горутина stats добавляет значения, а summary читает их после прогона.
 type rpsSeries struct {
 	mu     sync.Mutex
 	values []uint64

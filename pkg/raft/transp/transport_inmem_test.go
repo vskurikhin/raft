@@ -12,8 +12,8 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// newInmemPair создаёт два соединённых InmemTransport с уникальными адресами.
-// Возвращает (t1, t2, cleanup). cleanup закрывает оба транспорта.
+// newInmemPair соединяет два экземпляра InmemTransport в обоих направлениях
+// и возвращает их вместе с функцией закрытия обоих транспортов.
 func newInmemPair(t *testing.T) (*InmemTransport, *InmemTransport, func()) {
 	t.Helper()
 	t1 := NewInmemTransport("test-0")
@@ -26,9 +26,9 @@ func newInmemPair(t *testing.T) (*InmemTransport, *InmemTransport, func()) {
 	}
 }
 
-// startInmemHandler запускает горутину, которая читает из consumer транспорта
-// и отвечает на AppendEntries и RequestVote. Если consume == false — не запускает
-// обработчик (используется для тестов таймаута). Возвращает функцию остановки.
+// startInmemHandler запускает горутину, которая принимает запросы из канала
+// Consumer и отвечает на AppendEntries и RequestVote. Возвращает функцию
+// остановки. При consume == false горутина не запускается.
 func startInmemHandler(t *testing.T, trans *InmemTransport, consume bool) func() {
 	t.Helper()
 	if !consume {
@@ -82,7 +82,8 @@ func TestInmemNewTransport(t *testing.T) {
 	trans.Close()
 }
 
-// TestInmemDefaultTimeout проверяет таймаут по умолчанию.
+// TestInmemDefaultTimeout проверяет, что по умолчанию лимит времени
+// составляет 500 мс.
 func TestInmemDefaultTimeout(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	trans := NewInmemTransport("test")
@@ -119,7 +120,8 @@ func TestInmemAppendEntriesSuccess(t *testing.T) {
 	}
 }
 
-// TestInmemAppendEntriesDisconnectedPeer проверяет отправку отключённому peer.
+// TestInmemAppendEntriesDisconnectedPeer проверяет, что при отправке
+// AppendEntries неподключённому соседу возвращается contract.ErrNotReachable.
 func TestInmemAppendEntriesDisconnectedPeer(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1 := NewInmemTransport("test-0")
@@ -153,7 +155,8 @@ func TestInmemAppendEntriesAfterClose(t *testing.T) {
 	}
 }
 
-// TestInmemAppendEntriesPeerClosed проверяет отправку, когда peer закрыт.
+// TestInmemAppendEntriesPeerClosed проверяет, что после закрытия транспорта
+// соседа вызов AppendEntries возвращает contract.ErrRaftShutdown.
 func TestInmemAppendEntriesPeerClosed(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1, t2, cleanup := newInmemPair(t)
@@ -168,7 +171,8 @@ func TestInmemAppendEntriesPeerClosed(t *testing.T) {
 	}
 }
 
-// TestInmemAppendEntriesTimeout проверяет таймаут ожидания ответа.
+// TestInmemAppendEntriesTimeout проверяет, что AppendEntries возвращает
+// contract.ErrEnqueueTimeout, если получатель принял запрос и не ответил.
 func TestInmemAppendEntriesTimeout(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1, t2, cleanup := newInmemPair(t)
@@ -220,7 +224,8 @@ func TestInmemRequestVoteSuccess(t *testing.T) {
 	}
 }
 
-// TestInmemRequestVoteDisconnectedPeer проверяет отправку RequestVote отключённому peer.
+// TestInmemRequestVoteDisconnectedPeer проверяет, что при отправке
+// RequestVote неподключённому соседу возвращается contract.ErrNotReachable.
 func TestInmemRequestVoteDisconnectedPeer(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1 := NewInmemTransport("test-0")
@@ -253,7 +258,8 @@ func TestInmemRequestVoteAfterClose(t *testing.T) {
 	}
 }
 
-// TestInmemRequestVotePeerClosed проверяет отправку RequestVote, когда peer закрыт.
+// TestInmemRequestVotePeerClosed проверяет, что после закрытия транспорта
+// соседа вызов RequestVote возвращает contract.ErrRaftShutdown.
 func TestInmemRequestVotePeerClosed(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1, t2, cleanup := newInmemPair(t)
@@ -268,7 +274,8 @@ func TestInmemRequestVotePeerClosed(t *testing.T) {
 	}
 }
 
-// TestInmemConnect проверяет Connect.
+// TestInmemConnect проверяет, что после Connect метод IsDisconnected
+// возвращает false для подключённого соседа.
 func TestInmemConnect(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1 := NewInmemTransport("test-0")
@@ -286,7 +293,8 @@ func TestInmemConnect(t *testing.T) {
 	}
 }
 
-// TestInmemDisconnect проверяет Disconnect.
+// TestInmemDisconnect проверяет, что после Disconnect сосед отмечен
+// как отключённый, а AppendEntries возвращает contract.ErrNotReachable.
 func TestInmemDisconnect(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1, t2, cleanup := newInmemPair(t)
@@ -306,7 +314,8 @@ func TestInmemDisconnect(t *testing.T) {
 	}
 }
 
-// TestInmemDisconnectAll проверяет DisconnectAll.
+// TestInmemDisconnectAll проверяет, что DisconnectAll отключает
+// обоих ранее подключённых соседей.
 func TestInmemDisconnectAll(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1 := NewInmemTransport("test-0")
@@ -332,7 +341,8 @@ func TestInmemDisconnectAll(t *testing.T) {
 	}
 }
 
-// TestInmemDoubleDisconnect проверяет, что Disconnect несуществующего peer не паникует.
+// TestInmemDoubleDisconnect проверяет, что попытки отключить неизвестного
+// или уже отключённого соседа не вызывают panic.
 func TestInmemDoubleDisconnect(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1 := NewInmemTransport("test-0")
@@ -375,7 +385,8 @@ func TestInmemConnectThenSend(t *testing.T) {
 	}
 }
 
-// TestInmemClose проверяет, что после Close все методы возвращают ошибку.
+// TestInmemClose проверяет, что после Close отправка AppendEntries
+// завершается contract.ErrRaftShutdown.
 func TestInmemClose(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1, t2 := NewInmemTransport("test-0"), NewInmemTransport("test-1")
@@ -401,7 +412,9 @@ func TestInmemDoubleClose(t *testing.T) {
 	t1.Close() // не должно panic
 }
 
-// TestInmemCloseConsumerDrain проверяет, что после Close consumerCh пуст.
+// TestInmemCloseConsumerDrain запускает AppendEntries без обработчика
+// на стороне получателя. После закрытия транспорта получателя тест
+// ожидает contract.ErrRaftShutdown в течение одной секунды.
 func TestInmemCloseConsumerDrain(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1, t2, cleanup := newInmemPair(t)
@@ -436,9 +449,9 @@ func TestInmemCloseConsumerDrain(t *testing.T) {
 	}
 }
 
-// TestInmemStubsReturnNotImplemented проверяет, что stub-методы
-// возвращают contract.ErrNotImplemented. RequestPreVote не проверяется —
-// он реализован для InmemTransport.
+// TestInmemStubsReturnNotImplemented проверяет, что при обращении
+// к неподключённому соседу TimeoutNow и InstallSnapshot возвращают
+// contract.ErrNotReachable.
 func TestInmemStubsReturnNotImplemented(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	trans := NewInmemTransport("test")
@@ -471,8 +484,8 @@ func TestInmemAppendPipelineReturnsNotImplemented(t *testing.T) {
 	}
 }
 
-// TestInmemConcurrentSend проверяет, что 10 горутин одновременно
-// могут отправлять AppendEntries разным peers.
+// TestInmemConcurrentSend проверяет успешную отправку AppendEntries
+// из десяти горутин двум соседям.
 func TestInmemConcurrentSend(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	// Создаём 3 транспорта, соединённых в полную mesh-сеть
@@ -521,8 +534,9 @@ func TestInmemConcurrentSend(t *testing.T) {
 	wg.Wait()
 }
 
-// TestInmemConcurrentConnectDisconnect проверяет Connect/Disconnect
-// из нескольких горутин. Запускать с -race.
+// TestInmemConcurrentConnectDisconnect вызывает Connect и Disconnect
+// для одного соседа из нескольких горутин. Запуск с -race позволяет
+// обнаружить гонки данных.
 func TestInmemConcurrentConnectDisconnect(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t0 := NewInmemTransport("test-0")
@@ -564,8 +578,8 @@ func TestInmemManyRoundTrips(t *testing.T) {
 	}
 }
 
-// TestInmemTransportNoGoroutineLeak проверяет, что после Close
-// не остаётся goroutine.
+// TestInmemTransportNoGoroutineLeak с помощью leaktest проверяет,
+// что после закрытия транспорта нет утечек горутин.
 func TestInmemTransportNoGoroutineLeak(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1 := NewInmemTransport("test-0")
@@ -583,7 +597,8 @@ func TestInmemLocalAddr(t *testing.T) {
 	}
 }
 
-// TestInmemSetHeartbeatHandler проверяет, что SetHeartbeatHandler сохраняет функцию.
+// TestInmemSetHeartbeatHandler проверяет, что SetHeartbeatHandler
+// сохраняет обработчик пульса, и вызывает его напрямую.
 func TestInmemSetHeartbeatHandler(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	trans := NewInmemTransport("test")
@@ -614,8 +629,8 @@ func TestInmemConsumerIsUnbuffered(t *testing.T) {
 	}
 }
 
-// TestInmemDisconnectPeerCallsSideEffect проверяет, что Disconnect на
-// одном транспорте не влияет на другой транспорт (симметричность не требуется).
+// TestInmemDisconnectPeerCallsSideEffect проверяет, что после отключения
+// соседа на одном узле сосед по-прежнему может отправить ему AppendEntries.
 func TestInmemDisconnectPeerCallsSideEffect(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1, t2, cleanup := newInmemPair(t)
@@ -638,8 +653,8 @@ func TestInmemDisconnectPeerCallsSideEffect(t *testing.T) {
 	}
 }
 
-// TestInmemAppendEntriesRequestVoteError проверяет, что если обработчик
-// возвращает ошибку в RespChan, AppendEntries/RequestVote возвращают её.
+// TestInmemAppendEntriesError сверяет текст ошибки, которую возвращает
+// AppendEntries, с сообщением обработчика из RespChan.
 func TestInmemAppendEntriesError(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1, t2, cleanup := newInmemPair(t)
@@ -662,8 +677,8 @@ func TestInmemAppendEntriesError(t *testing.T) {
 	}
 }
 
-// TestInmemRequestVoteError проверяет, что ошибка от обработчика
-// RequestVote пробрасывается вызывающей стороне.
+// TestInmemRequestVoteError проверяет, что RequestVote возвращает
+// полученную от обработчика ошибку contract.ErrRaftShutdown без изменений.
 func TestInmemRequestVoteError(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1, t2, cleanup := newInmemPair(t)
@@ -685,8 +700,9 @@ func TestInmemRequestVoteError(t *testing.T) {
 	}
 }
 
-// TestInmemCloseWithPendingRPC проверяет, что Close() не блокируется,
-// если есть RPC-запрос, ожидающий в consumerCh.
+// TestInmemCloseWithPendingRPC проверяет, что при отсутствии обработчика
+// вызов AppendEntries завершается с ошибкой contract.ErrRaftShutdown
+// в течение секунды после закрытия транспорта получателя.
 func TestInmemCloseWithPendingRPC(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1, t2, cleanup := newInmemPair(t)
@@ -777,8 +793,8 @@ func TestInmemAppendEntriesDeepCopy(t *testing.T) {
 	}
 }
 
-// TestInmemAppendEntriesWithEntries проверяет, что AppendEntries
-// с записями журнала работает корректно.
+// TestInmemAppendEntriesWithEntries отправляет одну запись журнала
+// и проверяет поля Success и ConflictIndex в ответе.
 func TestInmemAppendEntriesWithEntries(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	t1, t2, cleanup := newInmemPair(t)
@@ -826,8 +842,8 @@ func TestInmemAppendEntriesWithEntries(t *testing.T) {
 	}
 }
 
-// TestInmemCloseIdempotent проверяет, что множественный Close
-// не вызывает проблем с каналами.
+// TestInmemCloseIdempotent проверяет, что три последовательных вызова
+// Close не вызывают panic.
 func TestInmemCloseIdempotent(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	trans := NewInmemTransport("test")
@@ -837,8 +853,8 @@ func TestInmemCloseIdempotent(t *testing.T) {
 	// Если panic не произошло — тест пройден
 }
 
-// TestInmemNewTransportMultiple проверяет, что несколько транспортов
-// создаются независимо.
+// TestInmemNewTransportMultiple поочерёдно создаёт десять транспортов
+// и сверяет LocalAddr каждого из них с адресом, заданным при создании.
 func TestInmemNewTransportMultiple(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	for i := 0; i < 10; i++ {

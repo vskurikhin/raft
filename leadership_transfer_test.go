@@ -11,16 +11,9 @@ import (
 
 // --- Сценарий №1: Базовая передача лидерства ---
 
-// TestLeadershipTransfer_Basic проверяет базовую передачу лидерства
-// от текущего лидера указанному последователю.
-//
-// Сценарий:
-//  1. Кластер из 3 узлов, выбран лидер.
-//  2. Отправляем команды 5 и 6, убеждаемся что они зафиксированы.
-//  3. Лидер передаёт лидерство одному из follower (targetID).
-//  4. После передачи новый лидер — targetID, term > старого.
-//  5. Команды 5 и 6 остаются зафиксированы на всех узлах.
-//  6. Новый лидер принимает новые команды (7).
+// TestLeadershipTransfer_Basic проверяет, что выбранный ведомый становится
+// лидером в новом терме. Все узлы сохраняют ранее зафиксированные команды
+// и фиксируют новую команду.
 func TestLeadershipTransfer_Basic(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -66,15 +59,10 @@ func TestLeadershipTransfer_Basic(t *testing.T) {
 
 // --- Сценарий №2: Передача лидерства на узел, который догоняет журнал ---
 
-// TestLeadershipTransfer_CatchUp проверяет, что лидер передаёт лидерство узлу,
-// который отстаёт по журналу. Лидер ждёт, пока целевой узел догонит,
-// и только потом отправляет TimeoutNow.
-//
-// Сценарий:
-//  1. Кластер из 3 узлов.
-//  2. Отключаем целевой follower, отправляем команды — они не реплицируются.
-//  3. Подключаем follower обратно, немедленно вызываем LeadershipTransfer.
-//  4. Лидер ждёт, пока target догонит, затем передаёт лидерство.
+// TestLeadershipTransfer_CatchUp проверяет передачу лидерства ведомому,
+// пропустившему записи во время отключения. После восстановления связи
+// этот узел должен стать лидером, а последняя отправленная команда
+// должна быть зафиксирована на всех трёх узлах.
 func TestLeadershipTransfer_CatchUp(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -118,8 +106,8 @@ func TestLeadershipTransfer_CatchUp(t *testing.T) {
 
 // --- Сценарий №3: Передача лидерства самому себе — ошибка ---
 
-// TestLeadershipTransfer_ToSelf_Fails проверяет, что LeadershipTransfer(ownID)
-// возвращает ошибку.
+// TestLeadershipTransfer_ToSelf_Fails проверяет, что передача
+// лидерства самому себе возвращает ошибку.
 func TestLeadershipTransfer_ToSelf_Fails(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -138,7 +126,7 @@ func TestLeadershipTransfer_ToSelf_Fails(t *testing.T) {
 // --- Сценарий №4: Передача лидерства от не-лидера — ошибка ---
 
 // TestLeadershipTransfer_FromFollower_Fails проверяет, что вызов
-// LeadershipTransfer на узле-последователе возвращает ErrNotLeader.
+// LeadershipTransfer на ведомом узле возвращает ErrNotLeader.
 func TestLeadershipTransfer_FromFollower_Fails(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -176,32 +164,13 @@ func TestLeadershipTransfer_ToUnknown_Fails(t *testing.T) {
 
 // --- Сценарий №6: Двойная передача лидерства (concurrent) — ошибка ---
 
-// TestLeadershipTransfer_Concurrent_SecondFails проверяет, что вторая
-// передача лидерства, запущенная во время первой, возвращает строго
-// ErrLeadershipTransferInProgress.
+// TestLeadershipTransfer_Concurrent_SecondFails проверяет, что во время
+// передачи лидерства повторный запрос возвращает ErrLeadershipTransferInProgress.
 //
-// Окно передачи конструируется детерминированно длительным: цель первой
-// передачи отключается, а лидеру подаётся команда, которую цель заведомо
-// не получила, — первая передача входит в ветку догоняющей репликации
-// и удерживает флаг до закрытия окна.
-//
-// Нижняя граница окна: ветка догоняющей репликации завершается только
-// по таймауту electionTimeout() >= _testReelectionTimeout = 430 мс, всё это
-// время флаг leadershipTransferInProgress удерживается — запас относительно
-// _pollInterval не ниже 43x.
-//
-// Верхняя граница окна: догоняющая репликация выполняется синхронно в цикле
-// лидера и блокирует его, поэтому рассылка пульсов единственному оставшемуся
-// ведомому прекращается на всё время окна. Ведомый стартует выборы не раньше
-// чем через _testReelectionTimeout - DefaultHeartbeatTimeout = 430 - 33 = 397 мс от
-// начала окна (его таймер выборов отсчитывается от последнего пульса, который
-// мог прийти не позднее чем за период пульса до начала окна). Следовательно
-// окно гарантированно живёт не меньше 397 мс при любом розыгрыше таймеров,
-// а флаг наблюдается не позднее чем через _pollInterval = 10 мс после
-// установки — запас до гарантированного закрытия окна не меньше 387 мс.
-//
-// Восстановление связности цели в конце теста не требуется: Shutdown
-// останавливает все живые узлы независимо от логической связности.
+// Сначала лидер пытается передать лидерство отключённому узлу с отстающим
+// журналом. Дождавшись установки флага leadershipTransferInProgress,
+// тест запрашивает передачу лидерства другому узлу. Первая попытка
+// должна завершиться с ошибкой ErrLeadershipLost.
 func TestLeadershipTransfer_Concurrent_SecondFails(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -253,12 +222,8 @@ func TestLeadershipTransfer_Concurrent_SecondFails(t *testing.T) {
 
 // --- Сценарий №7: Apply блокируется во время передачи ---
 
-// TestLeadershipTransfer_ApplyBlocked проверяет, что Apply возвращает
-// ErrLeadershipTransferInProgress во время передачи лидерства.
-//
-// Сценарий: создаём отставание по журналу у target, запускаем передачу,
-// catch-up блокируется (target отключён), Apply проверяется во время
-// блокировки, затем target подключается, передача завершается.
+// TestLeadershipTransfer_ApplyBlocked проверяет, что во время передачи
+// лидерства отстающему узлу Apply возвращает ErrLeadershipTransferInProgress.
 func TestLeadershipTransfer_ApplyBlocked(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -316,13 +281,8 @@ func TestLeadershipTransfer_ApplyBlocked(t *testing.T) {
 
 // --- Сценарий №8: TimeoutNow на лидере — no-op ---
 
-// TestTimeoutNow_OnLeader_Noop проверяет, что TimeoutNow, отправленный узлу,
-// который уже является лидером, не вызывает перевыборов.
-//
-// Сценарий:
-//  1. Кластер из 3 узлов, выбран лидер.
-//  2. Отправляем TimeoutNow лидеру через транспорт.
-//  3. Проверяем, что лидер остался прежним и term не изменился.
+// TestTimeoutNow_OnLeader_Noop проверяет, что лидер отклоняет TimeoutNow,
+// сохраняет лидерство и остаётся в том же терме.
 func TestTimeoutNow_OnLeader_Noop(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -354,14 +314,9 @@ func TestTimeoutNow_OnLeader_Noop(t *testing.T) {
 
 // --- Сценарий №9: TimeoutNow на follower — форсированные выборы ---
 
-// TestTimeoutNow_OnFollower_ImmediateElection проверяет, что TimeoutNow,
-// отправленный follower, вызывает немедленные выборы (без PreVote,
-// без ожидания election timeout). Целевой узел становится лидером.
-//
-// Сценарий:
-//  1. Кластер из 3 узлов, выбран лидер.
-//  2. Отправляем TimeoutNow выбранному follower через транспорт.
-//  3. Целевой узел становится лидером, term увеличивается.
+// TestTimeoutNow_OnFollower_ImmediateElection проверяет, что ведомый
+// принимает TimeoutNow. После отключения прежнего лидера тест проверяет,
+// что лидером стал получатель запроса и терм увеличился.
 func TestTimeoutNow_OnFollower_ImmediateElection(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -425,15 +380,9 @@ func TestTimeoutNow_OnFollower_ImmediateElection(t *testing.T) {
 
 // --- Сценарий №10: Передача лидерства на отключённый целевой узел ---
 
-// TestLeadershipTransfer_TargetDisconnected проверяет, что передача лидерства
-// отменяется по таймауту, если целевой узел отключён и не может догнать
-// журнал.
-//
-// Сценарий:
-//  1. Кластер из 3 узлов, выбран лидер.
-//  2. Отключаем целевой follower, отправляем команды.
-//  3. Запускаем LeadershipTransfer на отключённый узел.
-//  4. Передача завершается с ошибкой по таймауту.
+// TestLeadershipTransfer_TargetDisconnected проверяет, что попытка
+// передать лидерство отключённому узлу с отстающим журналом
+// завершается ошибкой.
 func TestLeadershipTransfer_TargetDisconnected(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -460,16 +409,9 @@ func TestLeadershipTransfer_TargetDisconnected(t *testing.T) {
 
 // --- Сценарий №11: RequestVote с LeadershipTransfer флагом bypass лидера ---
 
-// TestLeadershipTransfer_VoteBypass проверяет, что RequestVote
-// с LeadershipTransfer=true bypass проверку наличия лидера на узле-получателе.
-//
-// Сценарий:
-//  1. Кластер из 3 узлов, выбран лидер.
-//  2. Выбираем follower (голосующий).
-//  3. Отправляем ему RequestVote от имени "неизвестного" узла
-//     с LeadershipTransfer=true.
-//  4. Проверяем, что голос отдан (VoteGranted == true), несмотря на наличие
-//     известного лидера.
+// TestLeadershipTransfer_VoteBypass проверяет, что ведомый, которому
+// известен лидер, отдаёт голос другому узлу кластера по запросу
+// RequestVote следующего терма с признаком LeadershipTransfer.
 func TestLeadershipTransfer_VoteBypass(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -515,13 +457,10 @@ func TestLeadershipTransfer_VoteBypass(t *testing.T) {
 
 // --- Сценарий №12: PreVote пропускается при candidateFromLeadershipTransfer ---
 
-// TestLeadershipTransfer_SkipPreVote проверяет, что после TimeoutNow
-// целевой узел пропускает PreVote и переходит сразу к реальным выборам.
-//
-// Косвенная проверка: после TimeoutNow на follower выборы должны состояться
-// даже при активном лидере (normally PreVote был бы отклонён).
-// В тесте TestTimeoutNow_OnFollower_ImmediateElection это уже проверяется.
-// Данный тест — дополнительная прямая проверка флага.
+// TestLeadershipTransfer_SkipPreVote проверяет, что ведомый принимает
+// TimeoutNow при действующем лидере и в кластере остаётся один лидер.
+// Тест не проверяет напрямую пропуск предварительного голосования
+// и допускает, что терм не изменится.
 func TestLeadershipTransfer_SkipPreVote(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -565,8 +504,9 @@ func TestLeadershipTransfer_SkipPreVote(t *testing.T) {
 	_ = reply
 }
 
-// CheckSingleLeaderNoFail — версия CheckSingleLeader, которая не вызывает
-// t.Fatalf при отсутствии лидера, а возвращает -1, -1.
+// CheckSingleLeaderNoFail возвращает идентификатор и терм единственного
+// лидера среди подключённых узлов. При нескольких лидерах возвращает
+// −1, −1 сразу, а при отсутствии лидера — по истечении времени ожидания.
 func (h *Harness) CheckSingleLeaderNoFail() (int, int) {
 	deadline := time.Now().Add(_leaderElectionBudget)
 	for {
@@ -599,8 +539,8 @@ func (h *Harness) CheckSingleLeaderNoFail() (int, int) {
 	}
 }
 
-// waitForTransferInProgress ждёт, пока leaderLoop узла id примет запрос
-// на передачу лидерства (leadershipTransferInProgress != 0).
+// waitForTransferInProgress ждёт, пока узел id установит признак
+// передачи лидерства leadershipTransferInProgress.
 func waitForTransferInProgress(t *testing.T, h *Harness, id int, budget time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(budget)
@@ -615,8 +555,8 @@ func waitForTransferInProgress(t *testing.T, h *Harness, id int, budget time.Dur
 	}
 }
 
-// waitForKnownLeader ждёт, пока узел id не узнает о лидере leaderID
-// (получит от него AppendEntries).
+// waitForKnownLeader ждёт, пока узел id укажет leaderID в качестве
+// текущего лидера.
 func waitForKnownLeader(t *testing.T, h *Harness, id, leaderID int, budget time.Duration) {
 	t.Helper()
 	cm := h.cluster[id]
@@ -636,9 +576,8 @@ func waitForKnownLeader(t *testing.T, h *Harness, id, leaderID int, budget time.
 	}
 }
 
-// waitForTermAbove ждёт роста term узла id выше want в пределах бюджета.
-// Не является assert'ом: вызывающий сам решает, обязателен ли рост
-// (оба исхода могут быть протокольно корректны).
+// waitForTermAbove ждёт, пока терм узла id превысит want.
+// По истечении времени ожидания возвращается без ошибки.
 func waitForTermAbove(h *Harness, id, want int, budget time.Duration) {
 	deadline := time.Now().Add(budget)
 	for h.GetTerm(id) <= want {
@@ -649,8 +588,8 @@ func waitForTermAbove(h *Harness, id, want int, budget time.Duration) {
 	}
 }
 
-// TestLeadershipTransfer_AfterShutdown проверяет, что LeadershipTransfer
-// после остановки модуля возвращает ошибку (ErrNotLeader или contract.ErrRaftShutdown).
+// TestLeadershipTransfer_AfterShutdown проверяет, что после остановки
+// узла вызов LeadershipTransfer завершается ошибкой.
 func TestLeadershipTransfer_AfterShutdown(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -669,8 +608,8 @@ func TestLeadershipTransfer_AfterShutdown(t *testing.T) {
 	}
 }
 
-// TestLeadershipTransfer_FutureConcurrentAccess проверяет, что несколько
-// горутин могут одновременно ожидать один LeadershipTransferFuture.
+// TestLeadershipTransfer_FutureConcurrentAccess проверяет, что пять
+// горутин завершают вызов Error для одного LeadershipTransferFuture.
 func TestLeadershipTransfer_FutureConcurrentAccess(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -694,11 +633,8 @@ func TestLeadershipTransfer_FutureConcurrentAccess(t *testing.T) {
 }
 
 // TestLeadershipTransfer_EnqueueConfigurationChangeBlocked проверяет,
-// что изменения конфигурации блокируются во время передачи лидерства.
-//
-// Сценарий: создаём отставание по журналу у target, запускаем передачу,
-// catch-up блокируется (target отключён), конфигурационное изменение
-// проверяется во время блокировки, затем target подключается.
+// что во время передачи лидерства вызов AddVoter возвращает
+// ErrLeadershipTransferInProgress.
 func TestLeadershipTransfer_EnqueueConfigurationChangeBlocked(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -743,21 +679,10 @@ func TestLeadershipTransfer_EnqueueConfigurationChangeBlocked(t *testing.T) {
 	}
 }
 
-// TestLeadershipTransfer_CatchUpSendIsDeduplicated проверяет, что догоняющая
-// репликация передачи лидерства подчиняется дедупликации отправителей:
-// пока горутина репликации на соседа активна, повторный вызов не порождает
-// второго AppendEntries тому же соседу.
-//
-// Проверяется точка входа догоняющего цикла — leaderSendAEsToPeerIfIdle:
-// цикл вызывает её каждые 10 мс, а прямой вызов leaderSendAEsToPeer обходил
-// бы флаг inflightAE (два параллельных RPC одному соседу искажают счётчик
-// транспортных ошибок и периодизацию задержки повторов).
-//
-// Сценарий:
-//  1. Транспорт блокирует AppendEntries — первая отправка остаётся активной.
-//  2. Пять итераций догоняющего цикла во время активной отправки.
-//  3. Проверить: AppendEntries вызван ровно один раз.
-//  4. Разблокировать транспорт: после снятия флага отправка снова проходит.
+// TestLeadershipTransfer_CatchUpSendIsDeduplicated проверяет, что вызовы
+// leaderSendAEsToPeerIfIdle не запускают второй RPC тому же соседу,
+// пока первый вызов AppendEntries заблокирован в транспорте.
+// После завершения первой отправки следующая попытка снова приводит к RPC.
 func TestLeadershipTransfer_CatchUpSendIsDeduplicated(t *testing.T) {
 	mock := &mockTransportAE{blockCh: make(chan struct{})}
 	cm := newRejectionTestCM(mock)

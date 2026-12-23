@@ -28,11 +28,10 @@ func writeTailFile(t *testing.T, dir string, base, incomplete []contract.LogEntr
 	return tailFile
 }
 
-// TestStoreLogEntriesNormalizationFailureKeepsAcceptedPrefix проверяет, что
-// сбой нормализации незавершённого хвоста не теряет принятый префикс и не
-// изменяет файл: следующая успешная операция обязана нормализовать его
-// заново. Даже семантический no-op не подтверждает незавершённую
-// нормализацию.
+// TestStoreLogEntriesNormalizationFailureKeepsAcceptedPrefix проверяет,
+// что при ошибке синхронизации временного файла исходный журнал остаётся
+// без изменений. После повторного открытия загрузчик отмечает неполный
+// последний пакет, а LoadLog возвращает все записи из целых пакетов.
 func TestStoreLogEntriesNormalizationFailureKeepsAcceptedPrefix(t *testing.T) {
 	dir := t.TempDir()
 	base := tailBaseEntries()
@@ -72,9 +71,9 @@ func TestStoreLogEntriesNormalizationFailureKeepsAcceptedPrefix(t *testing.T) {
 	requireSameEntries(t, got, base)
 }
 
-// TestLoadLogTwiceOnTailIdempotent проверяет, что повторное чтение журнала с
-// незавершённым хвостом даёт тот же результат и не изменяет файл: хвост
-// переписывается только первой записью, а чтение остаётся только чтением.
+// TestLoadLogTwiceOnTailIdempotent проверяет, что при неполном последнем
+// пакете оба вызова LoadLog возвращают одни и те же записи из целых
+// пакетов и оставляют файл без изменений.
 func TestLoadLogTwiceOnTailIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	base := tailBaseEntries()
@@ -101,11 +100,10 @@ func TestLoadLogTwiceOnTailIdempotent(t *testing.T) {
 	}
 }
 
-// TestStoreLogEntriesConflictAfterTailRecovery проверяет конфликтную замену
-// сразу после восстановления с незавершённым хвостом: сначала хвост
-// нормализуется атомарной заменой, затем сохранённый префикс и новые записи
-// собираются в один файл. Прежний закреплённый префикс сохраняется, хвост
-// исчезает.
+// TestStoreLogEntriesConflictAfterTailRecovery проверяет замену суффикса
+// журнала с неполным последним пакетом. После замены и повторного
+// открытия хранилища журнал содержит исходную запись с индексом 0
+// и новые записи с индексами 1 и 2. Неполного пакета в файле больше нет.
 func TestStoreLogEntriesConflictAfterTailRecovery(t *testing.T) {
 	dir := t.TempDir()
 	base := tailBaseEntries()

@@ -24,23 +24,21 @@ import (
 // stats — прямой вызов публикации синхронно владеет состоянием. Проверки
 // живого Server наблюдают только синхронизированно собранный вывод.
 
-// statsTestCountersLine — эталон второй строки отчёта для newStatsTestCM:
-// суммы карт, пары соседей (по возрастанию ID), шаги вниз и хвост журнала.
-// Формат сверяется побайтово и не зависит от способа снятия снимка.
+// statsTestCountersLine задаёт ожидаемую строку счётчиков для newStatsTestCM.
+// Пары nextIndex и matchIndex упорядочены по идентификатору узла.
 const statsTestCountersLine = "ISsent=2 ISrecv=0 ISstale=0 AErej=1 NIrejIgn=0 BndViol=0 " +
 	"SnapLag=0 BatchSkip=0 VrfDone=0 VrfWtd=0 AESent=0 VrfRedisp=0 VrfRedispSupp=0 " +
 	"p1:ni=25/mi=24 p2:ni=30/mi=29 SDterm=0 SDquorum=0 SDconfig=0 Uncommitted=2"
 
-// statsTestLatencyLine — эталон первой строки для наблюдений 2 мс и 1 мс:
-// колонки и точность прежнего формата сохранены, окно снимается публикацией.
+// statsTestLatencyLine задаёт ожидаемую первую строку отчёта для случая,
+// когда AppendEntries занял 2 мс, а processLogs — 1 мс.
 const statsTestLatencyLine = "AE= 2.00ms, BatchingFSM= 0.00ms, Election= 0.00ms, FSMSnapSh= 0.00ms," +
 	" InstSnapShot= 0.00ms, ProcessLog= 1.00ms, RqPVt= 0.00ms, RqVote= 0.00ms," +
 	" SendBatch= 0.00ms, TakeSnap= 0.00ms, TmOutNowRq= 0.00ms"
 
-// newStatsTestCM создаёт литеральный CM с детерминированным состоянием
-// отчёта: лидер терма 7 с двумя соседями, счётчиками и возрастом 2 с.
-// Горутины не запускаются, stats не работает — прямой вызов публикации
-// безопасен и единолично владеет seq и сохранённой ошибкой.
+// newStatsTestCM задаёт исходные данные для проверки отчёта лидера
+// в терме 7. Горутина stats не запускается, поэтому тест может вызывать
+// publishStats напрямую.
 func newStatsTestCM() *ConsensusModule {
 	return &ConsensusModule{
 		id: 2,
@@ -63,8 +61,8 @@ func newStatsTestCM() *ConsensusModule {
 	}
 }
 
-// statsLines разбирает вывод публикации на строки отчёта: три полные
-// строки, каждая — с переводом строки.
+// statsLines проверяет, что отчёт содержит три строки и заканчивается
+// переводом строки. Возвращает строки без разделителей.
 func statsLines(t *testing.T, out string) []string {
 	t.Helper()
 	if !strings.HasSuffix(out, "\n") {
@@ -77,9 +75,8 @@ func statsLines(t *testing.T, out string) []string {
 	return lines
 }
 
-// statsBodyAfterPrefix возвращает тело строки отчёта без обязательного
-// префикса снимка. Тело — всегда корректный JSON, поэтому поиск идёт
-// по завершающей скобке префикса.
+// statsBodyAfterPrefix возвращает часть строки после первого вхождения
+// "] " и завершает тест с ошибкой, если разделитель отсутствует.
 func statsBodyAfterPrefix(t *testing.T, line string) string {
 	t.Helper()
 	idx := strings.Index(line, "] ")
@@ -96,7 +93,7 @@ func statsThirdLineBody(t *testing.T, out string) string {
 	return statsBodyAfterPrefix(t, lines[2])
 }
 
-// statsDecodePersistV2 разбирает тело в документ схемы.
+// statsDecodePersistV2 разбирает JSON третьей строки отчёта без префикса.
 func statsDecodePersistV2(t *testing.T, body string) statsPersistV2 {
 	t.Helper()
 	var doc statsPersistV2
@@ -106,11 +103,9 @@ func statsDecodePersistV2(t *testing.T, body string) statsPersistV2 {
 	return doc
 }
 
-// TestStatsPublishThreeLines — базовый контракт разрешённого вывода:
-// одна публикация даёт ровно три строки в фиксированном порядке
-// (латентность, счётчики), все три несут префикс одного снимка,
-// старые форматы совпадают побайтово с эталонами, PersistV2 содержит
-// обязательные поля, а окно латентности сброшено ровно один раз.
+// TestStatsPublishThreeLines проверяет порядок и общий префикс трёх строк
+// отчёта, сверяет первые две строки с эталонами и проверяет обязательные
+// поля PersistV2. После публикации проверяет сброс измерений времени.
 func TestStatsPublishThreeLines(t *testing.T) {
 	cm := newStatsTestCM()
 	cm.latency.appendEntries.observe(2 * time.Millisecond)
@@ -202,10 +197,9 @@ func TestStatsPublishThreeLines(t *testing.T) {
 	}
 }
 
-// TestStatsPublishDisabledCollectsNoOutput — stats-output=false:
-// публикация не пишет ни одного байта и не трогает seq/сохранённую ошибку,
-// но секундный сбор продолжается — окна латентности снимаются и сбрасываются
-// на каждой публикации, старые окна не накапливаются.
+// TestStatsPublishDisabledCollectsNoOutput проверяет, что при выключенном
+// выводе publishStats сбрасывает измерения времени и сохраняет накопленные
+// счётчики. Записей в приёмник нет, номер отчёта и поле ошибки не меняются.
 func TestStatsPublishDisabledCollectsNoOutput(t *testing.T) {
 	cm := newStatsTestCM()
 	cm.disableStatsOutput = true
@@ -245,9 +239,9 @@ func TestStatsPublishDisabledCollectsNoOutput(t *testing.T) {
 	}
 }
 
-// TestStatsPublishStopsAtFailingLine — матрица ошибок и коротких записей.
-// Проверка выполняется при уровне трассировки 0 (CM без трассировки)
-// и без traceWriter: учёт ошибок от него не зависит.
+// TestStatsPublishStopsAtFailingLine проверяет, что ошибка или неполная
+// запись любой из трёх строк прерывает вывод. Ошибка сохраняется и попадает
+// в следующий успешный отчёт, а номер отчёта учитывает обе попытки.
 func TestStatsPublishStopsAtFailingLine(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -309,9 +303,8 @@ func TestStatsPublishStopsAtFailingLine(t *testing.T) {
 	}
 }
 
-// TestStatsPublishDiagnosticFailureJoined — результат диагностической
-// записи в stderr учитывается: при отказе и основного, и диагностического
-// приёмников сохраняются обе ошибки, первая остаётся первой.
+// TestStatsPublishDiagnosticFailureJoined проверяет, что при сбое вывода
+// отчёта и сообщения об этом сбое сохраняются обе ошибки.
 func TestStatsPublishDiagnosticFailureJoined(t *testing.T) {
 	cm := newStatsTestCM()
 	sink := &failingWriter{failAt: 1, failErr: errors.New("primary down")}
@@ -342,10 +335,8 @@ func TestStatsPublishDiagnosticFailureJoined(t *testing.T) {
 	}
 }
 
-// TestStatsPublishWritesWithoutMutex — запись каждой из трёх строк
-// выполняется без cm.mu: пока приёмник заблокирован в Write, другая
-// горутина обязана взять cm.mu (TryLock). Тест детерминирован: точка
-// блокировки задаётся каналом приёмника, без временных пауз.
+// TestStatsPublishWritesWithoutMutex проверяет, что другая горутина может
+// захватить cm.mu, пока Write приостановлен на любой из трёх строк отчёта.
 func TestStatsPublishWritesWithoutMutex(t *testing.T) {
 	for blockAt := 1; blockAt <= 3; blockAt++ {
 		t.Run(fmt.Sprintf("line-%d", blockAt), func(t *testing.T) {
@@ -372,10 +363,9 @@ func TestStatsPublishWritesWithoutMutex(t *testing.T) {
 	}
 }
 
-// TestStatsSnapshotIndependentOfCM — снимок владеет своими данными:
-// после освобождения cm.mu изменения карт, пар соседей и смена роли
-// не изменяют ни форматирование снимка, ни его скаляры. Форматтер
-// не читает живой CM.
+// TestStatsSnapshotIndependentOfCM проверяет, что после изменения состояния
+// узла в ранее полученном снимке статистики сохраняются исходные роль,
+// терм и строка счётчиков.
 func TestStatsSnapshotIndependentOfCM(t *testing.T) {
 	cm := newStatsTestCM()
 	cm.counters.verifyCompleted = 3
@@ -410,9 +400,9 @@ func TestStatsSnapshotIndependentOfCM(t *testing.T) {
 	}
 }
 
-// TestStatsSeqAndInstance — ряд PersistV2: номер выпуска растёт на каждую
-// попытку, экземпляр не меняется в пределах CM и различается у разных
-// экземпляров, включая создаваемые подряд.
+// TestStatsSeqAndInstance проверяет, что с каждым отчётом растёт Seq
+// и сохраняется Instance. Два последовательных вызова nextStatsInstance
+// должны вернуть разные значения.
 func TestStatsSeqAndInstance(t *testing.T) {
 	cm := newStatsTestCM()
 	var out bytes.Buffer
@@ -438,10 +428,10 @@ func TestStatsSeqAndInstance(t *testing.T) {
 	}
 }
 
-// TestStatsPersistReportLimit — предел 16 KiB относится только к PersistV2:
-// длинный текст сохранённой ошибки не превращает строку в обрезанный JSON,
-// документ остаётся корректным и не превышает предел, а признак превышения
-// виден в поле ошибки. Старая строка с соседями лимитом не ограничена.
+// TestStatsPersistReportLimit проверяет, что при слишком длинном сообщении
+// об ошибке строка PersistV2 вместе с префиксом укладывается в 16 КиБ.
+// В JSON сохраняются Schema, Seq и Instance, а в поле OutputError появляется
+// признак превышения лимита.
 func TestStatsPersistReportLimit(t *testing.T) {
 	cm := newStatsTestCM()
 	cm.statsOutputErr = errors.New(strings.Repeat("x", _statsPersistLineLimit+100))
@@ -466,8 +456,9 @@ func TestStatsPersistReportLimit(t *testing.T) {
 	}
 }
 
-// TestStatsPublishNoStorageWrites — выпуск отчёта не создаёт записей
-// хранилища: диагностический путь работает только с памятью CM.
+// TestStatsPublishNoStorageWrites проверяет, что после публикации отчёта
+// FileStorage.WriteCount по-прежнему равен нулю. Счётчик учитывает только
+// фактические записи на диск через Set.
 func TestStatsPublishNoStorageWrites(t *testing.T) {
 	cm := newStatsTestCM()
 	storage := store.NewFileStorage(t.TempDir())
@@ -481,10 +472,9 @@ func TestStatsPublishNoStorageWrites(t *testing.T) {
 	}
 }
 
-// TestServerDisableStatsOutputNoLines — путь Config.DisableStatsOutput →
-// Server → CM: за время жизни Server с выключенным выводом в стандартный
-// поток не попадает ни одна периодическая строка, при этом секундный сбор
-// работает — сброс агрегата латентности доказывает обработку тика.
+// TestServerDisableStatsOutputNoLines проверяет, что сервер передаёт узлу
+// настройку DisableStatsOutput. При выключенном выводе узел сбрасывает
+// измерения времени выборов, а стандартный поток вывода остаётся пустым.
 func TestServerDisableStatsOutputNoLines(t *testing.T) {
 	t.Cleanup(leaktest.CheckTimeout(t, LeaktestBudget))
 
@@ -555,8 +545,7 @@ func TestServerDisableStatsOutputNoLines(t *testing.T) {
 	}
 }
 
-// countingWriter — приёмник, считающий вызовы Write: содержимое не важно,
-// важно отсутствие записей при выключенном выводе.
+// countingWriter подсчитывает вызовы Write и отбрасывает данные.
 type countingWriter struct {
 	mu    sync.Mutex
 	calls int
@@ -569,8 +558,8 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// failingWriter отказывает на заданном по счёту вызове Write: ошибкой либо
-// короткой записью. Остальные записи принимаются.
+// failingWriter имитирует ошибку или неполную запись при заданном
+// по счёту вызове Write. Остальные вызовы завершаются успешно.
 type failingWriter struct {
 	mu      sync.Mutex
 	failAt  int
@@ -592,9 +581,9 @@ func (w *failingWriter) Write(p []byte) (int, error) {
 	return 0, w.failErr
 }
 
-// gateWriter блокирует Write на заданном по счёту вызове. Тест получает
-// детерминированную точку «строка пишется» через entered и освобождает
-// приёмник сигналом release — без временных пауз.
+// gateWriter приостанавливает заданный по счёту вызов Write.
+// Закрытие entered сообщает тесту о начале ожидания. Закрытие release
+// разрешает продолжить запись.
 type gateWriter struct {
 	blockAt int
 	entered chan struct{}

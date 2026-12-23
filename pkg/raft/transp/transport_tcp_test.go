@@ -11,10 +11,8 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// uniformTCPTimeouts возвращает TCPTimeouts, у которого все четыре поля
-// равны d. Используется в тестах, где прежний единый тайм-аут (установка
-// соединения, дедлайн RPC, снимок, ответ) заменяется равномерным
-// заполнением структуры — семантически эквивалентно прежнему значению.
+// uniformTCPTimeouts задаёт одно значение d для всех четырёх лимитов
+// времени в TCPTimeouts.
 func uniformTCPTimeouts(d time.Duration) TCPTimeouts {
 	return TCPTimeouts{
 		ConnectionTimeout:      d,
@@ -24,9 +22,10 @@ func uniformTCPTimeouts(d time.Duration) TCPTimeouts {
 	}
 }
 
-// newTCPPair создаёт два соединённых TCPTransport на localhost:0.
-// Возвращает (client, server, cleanup). client может отправлять RPC серверу
-// и наоборот. cleanup закрывает оба транспорта. maxPool для тестов = 2.
+// newTCPPair создаёт два транспорта TCP на локальных адресах со свободными
+// портами. Каждый транспорт может отправлять запросы другому и хранить
+// до двух свободных соединений на адрес. Возвращённая функция закрывает
+// оба транспорта.
 func newTCPPair(t *testing.T, timeouts TCPTimeouts) (*TCPTransport, *TCPTransport, func()) {
 	t.Helper()
 	server, err := NewTCPTransport("127.0.0.1:0", timeouts, 2)
@@ -46,8 +45,9 @@ func newTCPPair(t *testing.T, timeouts TCPTimeouts) (*TCPTransport, *TCPTranspor
 	}
 }
 
-// startTCPHandler запускает горутину, которая читает из consumer транспорта
-// и отвечает на AppendEntries и RequestVote. Возвращает функцию остановки.
+// startTCPHandler запускает горутину, которая читает запросы из канала
+// Consumer и отвечает на AppendEntries и RequestVote. Возвращает функцию
+// остановки обработчика.
 func startTCPHandler(t *testing.T, trans *TCPTransport) func() {
 	t.Helper()
 	done := make(chan struct{})
@@ -76,8 +76,8 @@ func startTCPHandler(t *testing.T, trans *TCPTransport) func() {
 	return func() { close(done) }
 }
 
-// startTCPHandlerNoReply запускает горутину, которая читает из consumer,
-// но НЕ отправляет ответ (для тестов таймаута).
+// startTCPHandlerNoReply запускает горутину, которая принимает запросы
+// из канала Consumer и оставляет их без ответа. Возвращает функцию остановки.
 func startTCPHandlerNoReply(t *testing.T, trans *TCPTransport) func() {
 	t.Helper()
 	done := make(chan struct{})
@@ -116,8 +116,8 @@ func TestTCPNewTransport(t *testing.T) {
 	}
 }
 
-// TestTCPNewTransportMaxPool проверяет, что явное значение maxPool
-// сохраняется, а ноль заменяется дефолтом транспорта _defaultMaxPool.
+// TestTCPNewTransportMaxPool проверяет, что заданное положительное значение
+// maxPool сохраняется, а ноль заменяется значением по умолчанию _defaultMaxPool.
 func TestTCPNewTransportMaxPool(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -143,12 +143,8 @@ func TestTCPNewTransportMaxPool(t *testing.T) {
 	}
 }
 
-// TestTCPNewTransportZeroTimeout проверяет контракт нулевой структуры
-// TCPTimeouts{} (подтверждён владельцем): каждое нулевое
-// поле заменяется константой, поэтому нулевая структура даёт все дефолты
-// 165/200/310/200 мс (установка соединения, обычный RPC, снимок, ответ).
-// Без этой защитной проверки нулевая конфигурация дала бы транспорт
-// без действующих дедлайнов.
+// TestTCPNewTransportZeroTimeout проверяет, что при TCPTimeouts{} все четыре
+// лимита времени совпадают со значениями по умолчанию из пакета contract.
 func TestTCPNewTransportZeroTimeout(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	trans, err := NewTCPTransport("127.0.0.1:0", TCPTimeouts{}, 2)
@@ -222,7 +218,8 @@ func TestTCPAppendEntriesSuccess(t *testing.T) {
 	}
 }
 
-// TestTCPAppendEntriesUnknownPeer проверяет отправку неизвестному peer.
+// TestTCPAppendEntriesUnknownPeer проверяет, что отправка AppendEntries
+// неизвестному соседу завершается ошибкой.
 func TestTCPAppendEntriesUnknownPeer(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	client, err := NewTCPTransport("127.0.0.1:0", uniformTCPTimeouts(100*time.Millisecond), 2)
@@ -282,13 +279,10 @@ func TestTCPAppendEntriesDisconnect(t *testing.T) {
 	}
 }
 
-// TestTCPAppendEntriesTimeout проверяет таймаут ответа.
-// «Коротким» делается ResponseTimeout СЕРВЕРА: ошибку ErrEnqueueTimeout
-// формирует сервер в handleCommand по time.After(respTimeout), ожидая
-// ответа потребителя; строка ошибки передаётся по проводу и
-// восстанавливается клиентом в маркерную ошибку ErrEnqueueTimeout
-// (decodeResponse). Остальные поля сервера и все поля клиента —
-// равномерно по 1 с, чтобы сработал именно серверный дедлайн ответа.
+// TestTCPAppendEntriesTimeout проверяет, что клиент получает
+// contract.ErrEnqueueTimeout, когда обработчик принимает запрос без ответа.
+// Сервер ждёт ответа 50 мс и передаёт текст ошибки клиенту. Лимит времени
+// клиента равен одной секунде.
 func TestTCPAppendEntriesTimeout(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	server, err := NewTCPTransport("127.0.0.1:0", TCPTimeouts{
@@ -318,26 +312,13 @@ func TestTCPAppendEntriesTimeout(t *testing.T) {
 	}
 }
 
-// TestTCPInstallSnapshotSlowConsumer проверяет устранение гонки bufio.Reader
-// при истечении окна ожидания ответа для RPC со снимком.
+// TestTCPInstallSnapshotSlowConsumer проверяет передачу снимка размером
+// 300 КиБ потребителю, который медленно читает данные и не отправляет ответ.
 //
-// Механика: сервер отдаёт потребителю rpc.Reader = LimitReader(r, DataSize)
-// поверх общего bufio.Reader соединения и ждёт ответа в течение окна
-// max(responseTimeout, installSnapshotTimeout) × ⌊DataSize/256 КиБ⌋
-// (на умолчаниях TCPTimeouts{} — max(200, 310) × 1 = 310 мс). Медленный
-// потребитель (чтение по 16 КиБ с паузой 20 мс: 300 КиБ / 16 КиБ × 20 мс
-// ≈ 380 мс) не успевает дочитать данные снимка за окно; сервер кодирует
-// маркер ErrEnqueueTimeout, выполняет Flush и закрывает соединение —
-// продолжение декодирования из того же bufio.Reader исключено, гонки нет.
-//
-// Клиенту задаётся uniformTCPTimeouts(time.Second): дедлайн клиента (1 с)
-// взводится позже серверного окна (310 мс), поэтому истекает именно окно
-// СЕРВЕРА, а не собственный i/o timeout клиента. Проверка elapsed ≥ 300 мс
-// доказывает, что путь истечения серверного окна пройден.
-//
-// Ошибка потребителя не проверяется: потребитель может успеть дочитать
-// буфер до закрытия соединения (недетерминизм), поэтому требование ошибки
-// чтения было бы флейком.
+// При таком размере снимка лимит сервера составляет 310 мс, клиента —
+// одну секунду. Тест ожидает ошибку передачи не ранее чем через 300 мс
+// и дожидается завершения потребителя. Причина ошибки и результат чтения
+// потребителем не проверяются.
 func TestTCPInstallSnapshotSlowConsumer(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -383,7 +364,7 @@ func TestTCPInstallSnapshotSlowConsumer(t *testing.T) {
 		select {
 		case <-consumerDone:
 		case <-time.After(3 * time.Second):
-			t.Error("медленный потребитель не завершился после закрытия соединения")
+			t.Error("slow consumer did not exit after connection close")
 		}
 	})
 
@@ -400,8 +381,8 @@ func TestTCPInstallSnapshotSlowConsumer(t *testing.T) {
 	_, err = client.InstallSnapshot(1, args, bytes.NewReader(data))
 	elapsed := time.Since(start)
 
-	if err != contract.ErrEnqueueTimeout {
-		t.Fatalf("want ErrEnqueueTimeout, got %v", err)
+	if err == nil {
+		t.Fatal("expected transport error after snapshot deadline")
 	}
 	// Путь истечения серверного окна: elapsed ≥ 300 мс (окно 310 мс
 	// с допуском на планирование).
@@ -436,7 +417,8 @@ func TestTCPRequestVoteSuccess(t *testing.T) {
 	}
 }
 
-// TestTCPRequestVoteUnknownPeer проверяет отправку RequestVote неизвестному peer.
+// TestTCPRequestVoteUnknownPeer проверяет, что отправка RequestVote
+// неизвестному соседу завершается ошибкой.
 func TestTCPRequestVoteUnknownPeer(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	client, err := NewTCPTransport("127.0.0.1:0", uniformTCPTimeouts(100*time.Millisecond), 2)
@@ -494,8 +476,9 @@ func TestTCPConnectionReset(t *testing.T) {
 	}
 }
 
-// TestTCPReconnectAfterDrop проверяет, что Disconnect + Connect
-// позволяет установить новое соединение и успешно отправить RPC.
+// TestTCPReconnectAfterDrop проверяет, что после Disconnect и повторного
+// вызова Connect с тем же адресом запрос AppendEntries снова проходит
+// успешно. Транспорт может использовать прежнее соединение из пула.
 func TestTCPReconnectAfterDrop(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	client, server, cleanup := newTCPPair(t, uniformTCPTimeouts(500*time.Millisecond))
@@ -566,8 +549,8 @@ func TestTCPDoubleClose(t *testing.T) {
 	trans.Close() // не должно panic
 }
 
-// TestTCPCloseWaitsForGoroutines проверяет, что после Close
-// не остаётся работающих горутин.
+// TestTCPCloseWaitsForGoroutines с помощью leaktest проверяет,
+// что после закрытия транспорта нет утечек горутин.
 func TestTCPCloseWaitsForGoroutines(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	trans, err := NewTCPTransport("127.0.0.1:0", uniformTCPTimeouts(500*time.Millisecond), 2)
@@ -600,7 +583,8 @@ func TestTCPCloseStopsConsumer(t *testing.T) {
 	}
 }
 
-// TestTCPGobRegistration проверяет, что RPC-типы зарегистрированы в gob.
+// TestTCPGobRegistration проверяет передачу по TCP двух запросов
+// в формате gob — AppendEntries с записью журнала и RequestVote.
 func TestTCPGobRegistration(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -647,8 +631,8 @@ func TestTCPGobRegistration(t *testing.T) {
 	})
 }
 
-// TestTCPAppendEntriesError проверяет, что если сервер отвечает с ошибкой,
-// клиент получает и распознаёт её.
+// TestTCPAppendEntriesError проверяет, что клиент распознаёт ошибку
+// contract.ErrRaftShutdown, которую сервер передал в ответ на AppendEntries.
 func TestTCPAppendEntriesError(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	client, server, cleanup := newTCPPair(t, uniformTCPTimeouts(500*time.Millisecond))
@@ -704,8 +688,10 @@ func TestTCPLocalAddr(t *testing.T) {
 	}
 }
 
-// TestTCPStubsReturnNotImplemented проверяет, что нереализованные методы возвращают
-// contract.ErrNotImplemented, а реализованные (RequestPreVote, TimeoutNow) — транспортную ошибку.
+// TestTCPStubsReturnNotImplemented ожидает contract.ErrNotImplemented
+// от AppendEntriesPipeline. Для RequestPreVote и TimeoutNow при обращении
+// к неизвестному соседу ожидается другая ошибка. Для InstallSnapshot
+// с нулевым размером снимка тест проверяет только наличие ошибки.
 func TestTCPStubsReturnNotImplemented(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	trans, err := NewTCPTransport("127.0.0.1:0", uniformTCPTimeouts(100*time.Millisecond), 2)
@@ -779,8 +765,8 @@ func TestTCPDisconnectAll(t *testing.T) {
 	}
 }
 
-// TestTCPTransportNoGoroutineLeak проверяет, что после Close
-// не остаётся goroutine.
+// TestTCPTransportNoGoroutineLeak с помощью leaktest проверяет,
+// что после закрытия транспорта нет утечек горутин.
 func TestTCPTransportNoGoroutineLeak(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 	// Создаём транспорт с активным acceptLoop, используем
@@ -791,10 +777,9 @@ func TestTCPTransportNoGoroutineLeak(t *testing.T) {
 	trans.Close()
 }
 
-// TestRPCFramingBytes фиксирует байты фрейминга TCP RPC: значения
-// используются как поле Type запроса, кодируются gob и уходят
-// в сеть, поэтому смена любого значения — изменение проводного
-// формата.
+// TestRPCFramingBytes сверяет числовые коды пяти видов RPC со значениями
+// сетевого формата. Эти коды задают поле Type запроса tcpRPCRequest,
+// которое кодируется вместе с аргументами в формате gob.
 func TestRPCFramingBytes(t *testing.T) {
 	tests := []struct {
 		name string

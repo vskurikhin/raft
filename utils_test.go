@@ -6,24 +6,10 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// TestIsNilInterface проверяет функцию isNilInterface, используемую в
-// предусловии конструктора NewConsensusModule.
-//
-// Ключевой сценарий — типизированный nil-указатель, положенный в интерфейс.
-// В Go такой интерфейс НЕ равен nil: у него есть тип (например,
-// *InmemTransport), а значением является nil-указатель. Прямое сравнение
-// v == nil такую ситуацию НЕ обнаружило бы, и позже это привело бы к
-// nil-dereference в месте использования интерфейса (например, в горутине
-// leaderSendAEsToPeer). isNilInterface использует рефлексию и обязана
-// вернуть true для этого случая.
-//
-// Сценарии:
-//  1. «Чистый» nil-интерфейс (ничего не передано) — true.
-//  2. Типизированный nil-указатель (*InmemTransport)(nil) в интерфейсе
-//     Transport — true (главный случай, защищающий конструктор).
-//  3. Ненулевой указатель на реальный транспорт — false.
-//  4. Ссылочные типы с nil-значением (map, chan, slice, func) — true,
-//     так как nil-значение в них также является типизированным nil.
+// TestIsNilInterface проверяет распознавание nil-интерфейса и
+// типизированных значений nil. В частности, Transport с nil-указателем
+// на transp.InmemTransport должен отличаться от Transport с ненулевым
+// указателем.
 func TestIsNilInterface(t *testing.T) {
 	tests := []struct {
 		name string

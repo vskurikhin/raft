@@ -1,5 +1,5 @@
-// Package reset_test — test контракта трассировки pkg/raft:
-// сценарий вывода по умолчанию (stderr-путь).
+// Package reset_test проверяет, что при пустом LogFile трассировка
+// идёт в стандартный поток ошибок независимо от вызовов log.SetOutput.
 package reset_test
 
 import (
@@ -19,19 +19,19 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// traceLinePattern — полная форма строки трассировки сцены: локальная
-// метка с шестью микросекундами и обязательный префикс состояния.
+// traceLinePattern проверяет начало строки трассировки. За меткой времени
+// с точностью до микросекунд следуют состояние узла, его номер и терм.
 var traceLinePattern = regexp.MustCompile(
 	`(?m)^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{6} \[[FLC?],N:\d+,T:\d{3,}\] `)
 
-// logBuffer — потокобезопасный приёмник стандартного логгера: запись
-// ведётся через log.Printf, чтение — из теста.
+// logBuffer накапливает вывод стандартного журнала пакета log.
+// Мьютекс защищает буфер при одновременных вызовах Write и String.
 type logBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
 }
 
-// Write принимает порцию вывода логгера.
+// Write добавляет данные в буфер журнала.
 func (b *logBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -45,22 +45,20 @@ func (b *logBuffer) String() string {
 	return b.b.String()
 }
 
-// traceLevel — порог трассировки бинарника. Задаётся явно: эмиттер
-// сценария (cm.Stop) печатает на уровне 0 и виден только при Level > 0,
-// а TraceConfig{} означает выключенную трассировку.
+// traceLevel задаёт порог трассировки для теста. Сообщение cm.Stop
+// имеет уровень 0 и выводится при положительном значении Level.
 const traceLevel = 1
 
-// traceTimeout — предельное время ожидания Flush/Shutdown в сценарии.
+// traceTimeout ограничивает время ожидания FlushTrace и ShutdownTrace.
 const traceTimeout = 2 * time.Second
 
-// stderrPath — файл, которым на время процесса подменяется стандартный
-// поток ошибок. Писатель захватывает os.Stderr в момент SetTrace и пишет
-// в него напрямую, поэтому перехват выполняется до конфигурации.
+// stderrPath хранит путь к временному файлу для перехвата os.Stderr.
+// При пустом LogFile и включённой трассировке SetTrace запоминает текущий
+// поток ошибок, поэтому его подменяют до вызова SetTrace.
 var stderrPath string
 
-// TestMain подменяет os.Stderr временным файлом до единственной успешной
-// конфигурации трассировки процесса (SetTrace с пустым LogFile), а после
-// прогона останавливает писателя и восстанавливает поток.
+// TestMain подменяет os.Stderr временным файлом до настройки трассировки.
+// После тестов он вызывает ShutdownTrace и восстанавливает os.Stderr.
 func TestMain(m *testing.M) {
 	originalStderr := os.Stderr
 	f, err := os.CreateTemp("", "raft-trace-reset-*.log")

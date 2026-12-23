@@ -4,13 +4,13 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// TransportManager — транспорт с управлением соединениями и
-// завершением: расширяет Transport адресной книгой соседей и
-// закрытием. Требуется Server для подключения/отключения соседей
-// и остановки. Реализация — TCPTransport (pkg/raft/transp).
+// TransportManager расширяет [Transport] методами управления адресами
+// соседей и закрытия транспорта. Этот интерфейс реализует TCPTransport
+// из пакета pkg/raft/transp.
 type TransportManager interface {
 	Transport
 	Connect(peerID ServerID, addr string)
@@ -19,12 +19,14 @@ type TransportManager interface {
 	Close()
 }
 
-// Server — тонкая обёртка над транспортом и ConsensusModule для
-// обратной совместимости с cmd/main.go и pkg/kvservice.
-// В тестах (Harness) не используется — вместо него применяется
-// внутрипроцессный транспорт напрямую.
+// Server объединяет транспорт и [ConsensusModule] в одном узле Raft.
+// Сервер создают через [New] и запускают методом [Server.Serve].
+// Для остановки узла и закрытия транспорта служит [Server.Shutdown].
 type Server struct {
-	mu sync.Mutex
+	mu               sync.Mutex
+	shutdownOnce     sync.Once
+	recoveryBusy     atomic.Bool
+	recoveryRevision func() (string, bool)
 
 	fsm           FSM
 	snapshotStore SnapshotStore
@@ -35,7 +37,8 @@ type Server struct {
 
 	// disableStatsOutput — выбор вывода периодической статистики из Config;
 	// передаётся CM при создании и далее неизменен.
-	disableStatsOutput bool
+	disableStatsOutput   bool
+	requireAtomicStorage bool
 
 	peerIds  []int
 	serverID int
@@ -61,7 +64,7 @@ type Config struct {
 	ApplyBatchInterval time.Duration
 
 	// DisableStatsOutput отключает вывод периодической статистики
-	// ConsensusModule (латентность, счётчики Raft, PersistV1), не прекращая
+	// ConsensusModule (латентность, счётчики Raft, PersistV2), не прекращая
 	// сбор метрик. false (нулевое значение) сохраняет вывод для
 	// существующих конфигураций.
 	DisableStatsOutput bool
@@ -77,6 +80,12 @@ type Config struct {
 
 	// ReelectionTimeout — база тайм-аута выборов (0 = умолчание).
 	ReelectionTimeout time.Duration
+
+	// RequireAtomicStorage требует совместного сохранения метаданных и журнала.
+	// Прежние данные требуют явной миграции. Существующее атомарное состояние
+	// выбирает этот режим независимо от флага. Снимки доступны при настроенном
+	// SnapshotStore, поддерживающем ManagedSnapshotStore.
+	RequireAtomicStorage bool
 
 	// SnapshotInterval — интервал проверки необходимости снимка
 	// (0 = дефолт конструктора).
@@ -100,36 +109,42 @@ type Config struct {
 	Transport TransportManager
 }
 
-// New создаёт новый сервер Raft с заданной конфигурацией cfg, хранилищем storage,
-// каналом уведомления ready и FSM для применения зафиксированных записей журнала.
+// New создаёт сервер Raft с конфигурацией cfg и каналом готовности ready.
+// Если cfg.Transport равен nil или содержит типизированный nil,
+// функция вызывает panic.
 func New(cfg *Config, ready <-chan any) *Server {
 	if IsNilInterface(cfg.Transport) {
 		panic("raft: Config.Transport is nil or typed nil: the transport must be created and passed by the caller")
 	}
 	s := &Server{
-		applyBatchInterval: cfg.ApplyBatchInterval,
-		disableStatsOutput: cfg.DisableStatsOutput,
-		fsm:                cfg.Fsm,
-		heartbeatTimeout:   cfg.HeartbeatTimeout,
-		peerIds:            cfg.PeerIds,
-		quit:               make(chan any),
-		ready:              ready,
-		reelectionTimeout:  cfg.ReelectionTimeout,
-		serverID:           cfg.ServerID,
-		snapshotInterval:   cfg.SnapshotInterval,
-		snapshotStore:      cfg.SnapshotStore,
-		snapshotThreshold:  cfg.SnapshotThreshold,
-		storage:            cfg.Storage,
-		tickerTimeout:      cfg.TickerTimeout,
-		transport:          cfg.Transport,
+		applyBatchInterval:   cfg.ApplyBatchInterval,
+		disableStatsOutput:   cfg.DisableStatsOutput,
+		fsm:                  cfg.Fsm,
+		heartbeatTimeout:     cfg.HeartbeatTimeout,
+		peerIds:              cfg.PeerIds,
+		quit:                 make(chan any),
+		ready:                ready,
+		reelectionTimeout:    cfg.ReelectionTimeout,
+		requireAtomicStorage: cfg.RequireAtomicStorage,
+		serverID:             cfg.ServerID,
+		snapshotInterval:     cfg.SnapshotInterval,
+		snapshotStore:        cfg.SnapshotStore,
+		snapshotThreshold:    cfg.SnapshotThreshold,
+		storage:              cfg.Storage,
+		tickerTimeout:        cfg.TickerTimeout,
+		transport:            cfg.Transport,
 	}
 	return s
 }
 
-// Serve создаёт ConsensusModule поверх переданного транспорта.
+// Serve создаёт [ConsensusModule] и применяет временные параметры.
+// Если задано хранилище SnapshotStore, метод также настраивает снимки.
+// Нулевые и отрицательные интервалы и порог создания снимка заменяются
+// значениями по умолчанию. При ошибке проверки временных параметров
+// метод завершает процесс.
 func (s *Server) Serve() {
 	s.cm = newConsensusModule(
-		cmConfig{disableStatsOutput: s.disableStatsOutput},
+		cmConfig{disableStatsOutput: s.disableStatsOutput, requireAtomicStorage: s.requireAtomicStorage},
 		s.serverID, s.peerIds, s.transport, s.storage, s.fsm, s.ready, s.snapshotStore,
 	)
 
@@ -193,17 +208,16 @@ func (s *Server) Serve() {
 	}
 }
 
-// Apply отправляет команду в Raft-кластер и возвращает ApplyFuture.
-// Команда — готовые байты прикладного представления; ConsensusModule
-// создаёт собственную копию до публикации в журнал, поэтому после
-// возврата Apply вызывающий может менять буфер.
+// Apply передаёт команду в Raft и возвращает [ApplyFuture].
+// Модуль копирует данные команды до записи в журнал, поэтому после
+// возврата из Apply вызывающий код может менять исходный буфер.
 func (s *Server) Apply(cmd []byte, timeout time.Duration) ApplyFuture {
 	return s.cm.Apply(cmd, timeout)
 }
 
-// ConnectToPeerWithTimeout сохраняет адрес соседа в транспорте.
-// В новой архитектуре транспорт подключается лениво (при первом RPC).
-// Метод сохранён для обратной совместимости с kvservice.
+// ConnectToPeerWithTimeout передаёт транспорту адрес соседа.
+// TCPTransport устанавливает соединение при первом RPC.
+// Параметр времени ожидания сохранён для совместимости и не используется.
 func (s *Server) ConnectToPeerWithTimeout(peerID int, addr net.Addr, _ time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -211,12 +225,13 @@ func (s *Server) ConnectToPeerWithTimeout(peerID int, addr net.Addr, _ time.Dura
 	return nil
 }
 
-// ConnectToPeer сохраняет адрес соседа. Аналогично ConnectToPeerWithTimeout.
+// ConnectToPeer передаёт транспорту адрес соседа.
 func (s *Server) ConnectToPeer(peerID int, addr net.Addr) error {
 	return s.ConnectToPeerWithTimeout(peerID, addr, 0)
 }
 
-// DisconnectPeer отключает от указанного соседа.
+// DisconnectPeer удаляет адрес соседа из транспорта.
+// В TCPTransport свободные соединения с этим адресом остаются в пуле.
 func (s *Server) DisconnectPeer(peerID int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -224,14 +239,16 @@ func (s *Server) DisconnectPeer(peerID int) error {
 	return nil
 }
 
-// DisconnectAll закрывает все соединения с соседями.
+// DisconnectAll удаляет адреса всех соседей из транспорта.
+// В TCPTransport пул соединений сохраняется.
 func (s *Server) DisconnectAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.transport.DisconnectAll()
 }
 
-// GetListenAddr возвращает адрес, на котором слушает транспорт.
+// GetListenAddr возвращает адрес, на котором слушает транспорт,
+// либо nil, если адрес не удалось разобрать как TCP-адрес.
 func (s *Server) GetListenAddr() net.Addr {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -248,23 +265,21 @@ func (s *Server) IsLeader() bool {
 	return isLeader
 }
 
-// VerifyLeader проверяет, что сервер всё ещё является лидером
-// (ReadIndex, Raft §8). Возвращает Future, которая завершится с
-// ошибкой, если лидерство утеряно.
+// VerifyLeader запрашивает подтверждение лидерства кворумом голосующих
+// узлов текущей конфигурации. Возвращает [Future] для ожидания результата.
+// Если узел утратил лидерство, проверка завершается с ошибкой.
 func (s *Server) VerifyLeader() Future {
 	return s.cm.VerifyLeader()
 }
 
-// Shutdown останавливает сервер: cm.Stop() (присоединяет все горутины
-// CM — join после), затем transport.Close(). Контракт порядка
-// transport.Close() выполняется до или одновременно с join
-// горутин CM; фактически — сразу после Stop(), поэтому отправители RPC
-// не блокируются навсегда на остановленном получателе с открытым
-// транспортом.
+// Shutdown останавливает модуль Raft и ждёт завершения его горутин,
+// затем закрывает транспорт и канал quit. Повторные вызовы безопасны.
 func (s *Server) Shutdown() {
-	s.cm.Stop()
-	s.mu.Lock()
-	s.transport.Close()
-	s.mu.Unlock()
-	close(s.quit)
+	s.shutdownOnce.Do(func() {
+		s.cm.Stop()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.transport.Close()
+		close(s.quit)
+	})
 }

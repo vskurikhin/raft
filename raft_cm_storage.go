@@ -11,10 +11,9 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// Ключи постоянного состояния в Storage. Имя файла данных на диске —
-// <ключ>.dat (FileStorage), поэтому написание ключей — формат
-// сохранения на диск: изменение ключа делает уже записанные данные
-// нечитаемыми без переименования файлов.
+// Ключи постоянного состояния при раздельном хранении значений и журнала.
+// В этом режиме FileStorage хранит каждое значение в файле <ключ>.dat,
+// поэтому имена ключей входят в формат данных на диске.
 const (
 	_storageKeyCurrentTerm       = "currentTerm"
 	_storageKeyVotedFor          = "votedFor"
@@ -22,31 +21,30 @@ const (
 	_storageKeyLastSnapshotTerm  = "lastSnapshotTerm"
 )
 
-// logPersistMode — режим состояния журнала, определяющий стратегию следующего сохранения.
-// Возможны три взаимоисключающих варианта:
-// * журнал не изменялся;
-// * изменён только суффикс (начиная с абсолютного индекса);
-// * требуется полная замена журнала.
+// logPersistMode определяет, как поступить с журналом при следующем
+// сохранении состояния.
 //
-// Режим устанавливается при изменении журнала и сбрасывается только после успешной операции сохранения.
+//   - logPersistClean оставляет записи без изменений.
+//   - logPersistSuffix заменяет записи начиная с индекса logDirtyFrom.
+//   - logPersistRewrite заменяет весь журнал.
+//
+// После успешного сохранения изменений режим сбрасывается в logPersistClean.
 type logPersistMode int
 
 const (
-	// logPersistClean — журнал не изменялся: операция хранилища не
-	// выполняется, сохраняются только скаляры.
+	// logPersistClean оставляет журнал без изменений. Метаданные сохраняются
+	// через StoreState в режиме KeepLog или четырьмя вызовами Set.
 	logPersistClean logPersistMode = iota
-	// logPersistSuffix — изменён суффикс: хранилище заменяет сохранённый
-	// суффикс от logDirtyFrom.
+	// logPersistSuffix заменяет часть журнала с индекса logDirtyFrom включительно.
 	logPersistSuffix
-	// logPersistRewrite — журнал заменяется целиком: первое сохранение
-	// свежего узла, уплотнение и установка снимка.
+	// logPersistRewrite заменяет журнал целиком, например при первом
+	// сохранении нового узла, уплотнении журнала или установке снимка.
 	logPersistRewrite
 )
 
-// markLogSuffixDirtyLocked отмечает изменение суффикса журнала начиная с
-// абсолютного индекса fromIndex. Полная замена имеет приоритет и не
-// понижается до суффикса; два изменения суффикса объединяются минимумом
-// индекса, чтобы сохранённый суффикс охватывал оба изменения.
+// markLogSuffixDirtyLocked отмечает изменения начиная с абсолютного индекса
+// fromIndex. При нескольких изменениях сохраняет наименьший индекс.
+// Если уже назначена полная замена журнала, режим не меняется.
 // Требует удержания cm.mu.
 func (cm *ConsensusModule) markLogSuffixDirtyLocked(fromIndex int) {
 	switch cm.cmState.logPersistMode {
@@ -62,108 +60,194 @@ func (cm *ConsensusModule) markLogSuffixDirtyLocked(fromIndex int) {
 	}
 }
 
-// markLogRewriteDirtyLocked отмечает необходимость полной замены журнала.
-// Переход в этот режим из любого другого безусловен: уплотнение и установка
-// снимка удаляют префикс, не выразимый заменой суффикса.
+// markLogRewriteDirtyLocked назначает полную замену журнала и сбрасывает
+// начальный индекс изменённой части. Этот режим нужен, в частности,
+// при удалении записей из начала журнала.
 // Требует удержания cm.mu.
 func (cm *ConsensusModule) markLogRewriteDirtyLocked() {
 	cm.cmState.logPersistMode = logPersistRewrite
 	cm.cmState.logDirtyFrom = -1
 }
 
-// clearLogDirtyLocked завершает период незаписанных изменений журнала
-// после успешного сохранения данных.
-// Вызов требует удерживаемого мьютекса cm.mu.
+// clearLogDirtyLocked устанавливает режим logPersistClean
+// и сбрасывает logDirtyFrom в −1.
+// Требует удержания cm.mu.
 func (cm *ConsensusModule) clearLogDirtyLocked() {
 	cm.cmState.logPersistMode = logPersistClean
 	cm.cmState.logDirtyFrom = -1
 }
 
-// persistToStorageLocked сохраняет постоянное состояние CM в cm.storage.
-// Скаляры сохраняются всегда; операция журнала выполняется только при
-// грязном журнале, что позволяет избежать записи журнала на каждом пульсе
-// или RPC.
+// persistToStorageLocked сохраняет постоянное состояние узла и изменения
+// журнала. После записи изменений журнала учитывает длительность периода
+// с первой отметки об изменении и сбрасывает отметки.
 //
-// Критический порядок обновления состояния для гарантии согласованности:
-// 1) currentTerm, votedFor;
-// 2) lastSnapshotIndex, lastSnapshotTerm;
-// 3) журнал.
-//
-// Ключи снимка фиксируются ДО перезаписи журнала. Это предотвращает опасное
-// окно несогласованности: «журнал уплотнён, но lastSnapshotIndex старый/отсутствует».
-//
-// Обратное окно («lastSnapshotIndex указывает на более свежий снимок,
-// а журнал остаётся полным») безопасно:
-//   - полный журнал — консервативный вариант (не теряет данные);
-//   - возможная рассинхронизация автоматически исправляется на старте
-//     через restoreFromSnapshotStore, который восстанавливает согласованное состояние.
-//
-// Режим журнала выбирает операцию хранилища: suffix передаёт текущий суффикс
-// от logDirtyFrom, rewrite — весь retained-журнал. Байты и число записей
-// берутся из результата операции, повторного кодирования ради статистики
-// нет. Грязный период журнала закрывается только после успешного возврата
-// операции; при стратегии немедленного отказа успешного возврата при
-// незакреплённых данных не бывает.
-//
-// source обозначает источник вызова для статистики и не влияет на порядок
-// или способ сохранения. Для завершённого вызова учитываются длительность
-// и наличие операции журнала. Для операции журнала размер берётся из
-// len(cm.cmState.log), объём записанных байтов и число логических операций
-// записи — из результата хранилища. Последнее не является числом записей
-// журнала Raft или системных вызовов. Дополнительное кодирование ради
-// статистики не выполняется.
-//
-// Четыре скалярных значения кодируются через кэш последнего представления
-// (cm.scalarCache): неизменённое значение переиспользует готовые байты,
-// изменённое — кодируется заново прежним способом (gob(int) в собственный
-// bytes.Buffer). Кэш не означает долговечности: Set каждого скалярного
-// ключа выполняется при каждом вызове независимо от попадания в кэш.
-//
-// Требует удержания cm.mu — мьютекса владельца сохраняемого состояния.
+// Статистика учитывает размер пакетов целиком, включая пакеты только
+// с метаданными. Число пакетов может отличаться и от числа записей журнала,
+// и от числа системных вызовов записи.
+// Требует удержания cm.mu.
 func (cm *ConsensusModule) persistToStorageLocked(source persistSource) {
 	start := time.Now()
 	mode := cm.cmState.logPersistMode
-	cm.storage.Set(_storageKeyCurrentTerm,
-		encodeScalarLocked(&cm.scalarCache.currentTerm, cm.cmState.currentTerm))
-	cm.storage.Set(_storageKeyVotedFor,
-		encodeScalarLocked(&cm.scalarCache.votedFor, cm.cmState.votedFor))
-	cm.storage.Set(_storageKeyLastSnapshotIndex,
-		encodeScalarLocked(&cm.scalarCache.lastSnapshotIndex, cm.cmState.lastSnapshotIndex))
-	cm.storage.Set(_storageKeyLastSnapshotTerm,
-		encodeScalarLocked(&cm.scalarCache.lastSnapshotTerm, cm.cmState.lastSnapshotTerm))
-
-	var logLen int
-	var bytesWritten, writes uint64
+	var result LogWriteResult
+	if cm.atomicStorage != nil {
+		result = cm.persistAtomicLocked()
+	} else {
+		result = cm.persistLegacyLocked()
+	}
 	if mode != logPersistClean {
-		logLen = len(cm.cmState.log)
-		switch mode {
-		case logPersistSuffix:
-			from := cm.cmState.logDirtyFrom
-			pos := cm.logPositionLocked(from)
-			result := cm.storage.StoreLogEntries(from, cm.cmState.log[pos:])
-			bytesWritten, writes = result.BytesWritten, result.Writes
-		case logPersistRewrite:
-			result := cm.storage.RewriteLog(cm.cmState.log)
-			bytesWritten, writes = result.BytesWritten, result.Writes
-		}
-		// Период грязного журнала закрывается после успешного возврата
-		// операции и до прежнего сброса режима: возраст считается до этого
-		// момента, ожидание — от первой отметки до входа в сохранение.
 		cm.dirty.completeAt(start, time.Now())
 		cm.clearLogDirtyLocked()
 	}
+	journal := mode != logPersistClean || result.Writes != 0
+	logLen := 0
+	if journal {
+		logLen = len(cm.cmState.log)
+	}
 
 	elapsed := time.Since(start)
-	cm.persistence.observe(source, mode != logPersistClean, elapsed, logLen, bytesWritten, writes)
+	cm.persistence.observe(source, journal, elapsed, logLen, result.BytesWritten, result.Writes)
 	if traceEnabled(_traceLevelProgress) {
 		cm.traceLogfLocked("persistToStorage elapsed %s", elapsed)
 	}
 }
 
-// loadLogForRestore читает журнал из хранилища. Преобразует маркерную ошибку
-// «журнал не найден» в ошибку с прежним текстом и сохранённой причиной.
-// Пустой журнал (в отличие от отсутствующего) возвращает пустой срез и nil.
-// Вынесено в отдельную функцию для проверяемого отказа без завершения процесса.
+// persistAtomicLocked сохраняет состояние узла одним вызовом StoreState.
+// В зависимости от режима журнал остаётся без изменений, заменяется
+// с указанного индекса или целиком.
+// Требует удержания cm.mu.
+func (cm *ConsensusModule) persistAtomicLocked() LogWriteResult {
+	write := StateWrite{
+		State: PersistentState{
+			CurrentTerm:         cm.cmState.currentTerm,
+			VotedFor:            cm.cmState.votedFor,
+			LastSnapshotIndex:   cm.cmState.lastSnapshotIndex,
+			LastSnapshotTerm:    cm.cmState.lastSnapshotTerm,
+			SnapshotConfigIndex: -1,
+		},
+		Mode: KeepLog,
+	}
+	if meta := cm.cmState.snapshotMeta; meta != nil {
+		write.State.SnapshotID = meta.ID
+		write.State.SnapshotConfigIndex = meta.ConfigIndex
+		write.State.SnapshotConfiguration = meta.Configuration
+	}
+	switch cm.cmState.logPersistMode {
+	case logPersistSuffix:
+		write.Mode = ReplaceSuffix
+		write.FromIndex = cm.cmState.logDirtyFrom
+		write.Entries = cm.cmState.log[cm.logPositionLocked(write.FromIndex):]
+	case logPersistRewrite:
+		write.Mode = ReplaceLog
+		write.Entries = cm.cmState.log
+	}
+	return cm.atomicStorage.StoreState(write)
+}
+
+// persistLegacyLocked сохраняет терм, голос, индекс и терм снимка четырьмя
+// вызовами Set. Если журнал изменился, следом вызывает StoreLogEntries
+// или RewriteLog. Обновляет кэш только после завершения всех операций.
+// Требует удержания cm.mu.
+func (cm *ConsensusModule) persistLegacyLocked() LogWriteResult {
+	cache := cm.scalarCache
+	cm.storage.Set(_storageKeyCurrentTerm,
+		encodeScalarLocked(&cache.currentTerm, cm.cmState.currentTerm))
+	cm.storage.Set(_storageKeyVotedFor,
+		encodeScalarLocked(&cache.votedFor, cm.cmState.votedFor))
+	cm.storage.Set(_storageKeyLastSnapshotIndex,
+		encodeScalarLocked(&cache.lastSnapshotIndex, cm.cmState.lastSnapshotIndex))
+	cm.storage.Set(_storageKeyLastSnapshotTerm,
+		encodeScalarLocked(&cache.lastSnapshotTerm, cm.cmState.lastSnapshotTerm))
+	var result LogWriteResult
+	switch cm.cmState.logPersistMode {
+	case logPersistSuffix:
+		from := cm.cmState.logDirtyFrom
+		result = cm.storage.StoreLogEntries(from, cm.cmState.log[cm.logPositionLocked(from):])
+	case logPersistRewrite:
+		result = cm.storage.RewriteLog(cm.cmState.log)
+	}
+	cm.scalarCache = cache
+	return result
+}
+
+// initStorage выбирает режим и восстанавливает состояние до запуска горутин.
+func (cm *ConsensusModule) initStorage(requireAtomic bool) error {
+	atomicStorage, ok := cm.storage.(AtomicStorage)
+	if !ok {
+		if requireAtomic {
+			return errors.New("storage does not support atomic state")
+		}
+		if cm.storage.HasData() {
+			return cm.initLegacyStorage()
+		}
+		return nil
+	}
+	state, entries, err := atomicStorage.LoadState()
+	loaded := err == nil
+	switch {
+	case err == nil:
+		cm.atomicStorage = atomicStorage
+	case errors.Is(err, contract.ErrLogNotFound):
+		if !requireAtomic {
+			return nil
+		}
+		cm.atomicStorage = atomicStorage
+	case errors.Is(err, contract.ErrLegacyState):
+		if requireAtomic {
+			return errors.New("legacy storage requires explicit migration to atomic state")
+		}
+		return cm.initLegacyStorage()
+	default:
+		return fmt.Errorf("load atomic state: %w", err)
+	}
+	if err := cm.initAtomicSnapshots(); err != nil {
+		return err
+	}
+	if !loaded {
+		return nil
+	}
+	if state.SnapshotID == "" {
+		if state.LastSnapshotIndex != -1 || state.LastSnapshotTerm != -1 || state.SnapshotConfigIndex != -1 ||
+			len(state.SnapshotConfiguration.ConfigServers) != 0 {
+			return errors.New("invalid empty snapshot reference")
+		}
+		if len(entries) > 0 && entries[0].Index != 0 {
+			return errors.New("atomic log without snapshot must start at zero")
+		}
+	} else {
+		cm.cmState.snapshotMeta = &SnapshotMeta{
+			Version: ProtocolVersion, ID: state.SnapshotID,
+			Index: state.LastSnapshotIndex, Term: state.LastSnapshotTerm,
+			ConfigIndex: state.SnapshotConfigIndex, Configuration: copySnapshotConfiguration(state.SnapshotConfiguration),
+		}
+	}
+	cm.cmState.lastSnapshotIndex, cm.cmState.lastSnapshotTerm = state.LastSnapshotIndex, state.LastSnapshotTerm
+	cm.cmState.currentTerm = state.CurrentTerm
+	cm.cmState.votedFor = state.VotedFor
+	cm.cmState.log = entries
+	cm.rebuildLastLogLocked()
+	cm.rebuildTermIndexMapLocked()
+	cm.rebuildConfigurations()
+	if err := cm.restoreAtomicSnapshot(); err != nil {
+		return err
+	}
+	cm.clearLogDirtyLocked()
+	cm.dirty.cancelInitial()
+	return nil
+}
+
+// initLegacyStorage восстанавливает раздельно сохранённые значения и журнал.
+// Если известен индекс снимка, узлу требуется хранилище снимков.
+func (cm *ConsensusModule) initLegacyStorage() error {
+	restoreData(cm)
+	if IsNilInterface(cm.snapshotStore) && cm.cmState.lastSnapshotIndex >= 0 {
+		return errors.New("legacy state requires a snapshot store")
+	}
+	return nil
+}
+
+// loadLogForRestore читает журнал при восстановлении узла. Если журнал
+// отсутствует, добавляет пояснение к ошибке ErrLogNotFound, сохраняя её
+// для проверки через errors.Is. Пустой журнал допустим.
 func (cm *ConsensusModule) loadLogForRestore() ([]LogEntry, error) {
 	entries, err := cm.storage.LoadLog()
 	if errors.Is(err, contract.ErrLogNotFound) {
@@ -172,11 +256,9 @@ func (cm *ConsensusModule) loadLogForRestore() ([]LogEntry, error) {
 	return entries, err
 }
 
-// restoreFromStorage восстанавливает постоянное состояние данного CM
-// из хранилища. Должен вызываться в конструкторе до запуска какой-либо
-// конкурентной работы. Вызывает rebuildLastLogLocked и
-// rebuildTermIndexMapLocked без удержания cm.mu: это допустимо только
-// в однопоточном конструкторе, до запуска первой горутины.
+// restoreFromStorage загружает терм, голос, журнал и доступные метаданные
+// снимка. Восстанавливает конфигурации и индексы журнала. Вызывается
+// до запуска горутин, поэтому при построении индексов не захватывает cm.mu.
 func (cm *ConsensusModule) restoreFromStorage() {
 	termData, found := cm.storage.Get(_storageKeyCurrentTerm)
 	if !found {
@@ -225,13 +307,9 @@ func (cm *ConsensusModule) restoreFromStorage() {
 	}
 }
 
-// checkSnapshotKeysConsistency проверяет, что для сжатого журнала
-// (первая запись с Index > 0) в storage присутствуют ключи
-// lastSnapshotIndex/lastSnapshotTerm. Их отсутствие означало бы тихую
-// потерю метаданных снимка при усечённом журнале на диске.
-// Для свежего узла (полный лог с первой записью Index == 0) отсутствие
-// ключей допустимо (обратная совместимость данных). Выделена в отдельную
-// функцию для тестирования fail-fast пути без завершения процесса.
+// checkSnapshotKeysConsistency проверяет наличие ключей lastSnapshotIndex
+// и lastSnapshotTerm в хранилище после уплотнения журнала. Если журнал пуст
+// или первая запись имеет индекс 0, оба ключа могут отсутствовать.
 func (cm *ConsensusModule) checkSnapshotKeysConsistency() error {
 	if len(cm.cmState.log) == 0 || cm.cmState.log[0].Index == 0 {
 		return nil
@@ -252,12 +330,10 @@ func (cm *ConsensusModule) checkSnapshotKeysConsistency() error {
 	return nil
 }
 
-// restoreFromSnapshotStore восстанавливает FSM из последнего снимка
-// SnapshotStore и синхронизирует lastApplied/fsmAppliedIndex/commitIndex/
-// lastLog* с метаданными снимка. Должен вызываться в конструкторе до запуска
-// какой-либо конкурентной работы (однопоточный старт, cm.mu не требуется,
-// как у restoreFromStorage). Все ошибки и нарушения инвариантов
-// возвращаются вызывающему; решение о фатальности принимает вызывающий код.
+// restoreFromSnapshotStore восстанавливает машину состояний из последнего
+// снимка до запуска горутин. Если хранилище снимков отстаёт от сохранённой
+// границы журнала, возвращает ошибку. Присваивает полю fsmAppliedIndex
+// индекс снимка только после успешного восстановления.
 func (cm *ConsensusModule) restoreFromSnapshotStore() error {
 	if IsNilInterface(cm.snapshotStore) {
 		return nil
@@ -266,85 +342,83 @@ func (cm *ConsensusModule) restoreFromSnapshotStore() error {
 	if err != nil {
 		return fmt.Errorf("snapshot store List: %w", err)
 	}
+	if len(snapshots) == 0 {
+		if cm.cmState.lastSnapshotIndex >= 0 {
+			return fmt.Errorf("log compacted up to snapshot index %d but snapshot store is empty", cm.cmState.lastSnapshotIndex)
+		}
+		return cm.checkSnapshotLogContinuity()
+	}
+	latest := snapshots[0]
+	if latest == nil || latest.ID == "" {
+		return errors.New("snapshot store returned invalid snapshot meta")
+	}
+	if latest.Index < cm.cmState.lastSnapshotIndex {
+		return fmt.Errorf("snapshot store is behind storage: snapshot index %d < lastSnapshotIndex %d",
+			latest.Index, cm.cmState.lastSnapshotIndex)
+	}
+	meta, reader, err := cm.snapshotStore.Open(latest.ID)
+	if err != nil {
+		return fmt.Errorf("open snapshot %s: %w", latest.ID, err)
+	}
+	wrapped := &restoreReader{reader: reader}
+	if err := cm.prepareStartupSnapshot(meta, latest); err != nil {
+		return errors.Join(err, wrapped.Close())
+	}
+	if err := restoreFSM(cm.fsm, wrapped); err != nil {
+		return fmt.Errorf("fsm restore from snapshot %s: %w", latest.ID, err)
+	}
+	cm.cmState.fsmAppliedIndex = meta.Index
+	return nil
+}
 
-	snapshotChanged := false
-	if len(snapshots) > 0 {
-		latest := snapshots[0] // List упорядочен от новых к старым
-		if latest == nil || latest.ID == "" {
-			return errors.New("snapshot store returned invalid snapshot meta")
+// prepareStartupSnapshot сверяет метаданные открытого снимка с данными
+// из List, проверяет границу журнала и конфигурацию, если она есть.
+// Присваивает полям commitIndex и lastApplied индекс снимка. Обновляет
+// lastLogIndex и lastLogTerm, только если журнал отстаёт от снимка.
+// При изменении индекса снимка сохраняет состояние до вызова Restore.
+func (cm *ConsensusModule) prepareStartupSnapshot(meta, listed *SnapshotMeta) error {
+	if meta == nil || meta.ID != listed.ID || meta.Index != listed.Index || meta.Term != listed.Term ||
+		meta.Index < 0 || meta.Term < 0 {
+		return errors.New("snapshot metadata is inconsistent")
+	}
+	if meta.Index == cm.cmState.lastSnapshotIndex && meta.Term != cm.cmState.lastSnapshotTerm {
+		return errors.New("snapshot term disagrees with stored boundary")
+	}
+	for _, entry := range cm.cmState.log {
+		if entry.Index == meta.Index && entry.Term != meta.Term {
+			return errors.New("snapshot term disagrees with retained boundary")
 		}
-		if latest.Index < cm.cmState.lastSnapshotIndex {
-			return fmt.Errorf(
-				"snapshot store is behind storage: snapshot index %d < lastSnapshotIndex %d",
-				latest.Index, cm.cmState.lastSnapshotIndex,
-			)
+	}
+	if len(cm.cmState.log) > 0 && cm.cmState.log[0].Index > meta.Index+1 {
+		return errors.New("gap between snapshot and log")
+	}
+	cfg := cm.cmState.configurations
+	if len(meta.Configuration.ConfigServers) > 0 {
+		if meta.ConfigIndex < 0 || meta.ConfigIndex > meta.Index {
+			return errors.New("invalid snapshot configuration index")
 		}
-		meta, reader, err := cm.snapshotStore.Open(latest.ID)
+		if err := checkConfiguration(meta.Configuration); err != nil {
+			return err
+		}
+		if err := checkRetainedSnapshotConfiguration(meta, cm.cmState.log); err != nil {
+			return err
+		}
+		var err error
+		cfg, err = snapshotConfigurations(meta, cm.cmState.log)
 		if err != nil {
-			return fmt.Errorf("open snapshot %s: %w", latest.ID, err)
+			return err
 		}
-		defer func() { _ = reader.Close() }()
-		if err := cm.fsm.Restore(reader); err != nil {
-			return fmt.Errorf("fsm restore from snapshot %s: %w", latest.ID, err)
-		}
-		// Восстановление конфигурации кластера из метаданных снимка
-		// снимок берёт configurations.committed в takeSnapshot,
-		// поэтому конфигурация снимка зафиксирована по определению. Применяется,
-		// только если новее конфигурации, восстановленной из суффикса лога;
-		// пустая конфигурация (легаси/тестовые снимки) игнорируется.
-		if meta.ConfigIndex > cm.cmState.configurations.latestIndex &&
-			len(meta.Configuration.ConfigServers) > 0 {
-			cm.cmState.configurations.committed = meta.Configuration
-			cm.cmState.configurations.committedIndex = meta.ConfigIndex
-			cm.cmState.configurations.latest = meta.Configuration
-			cm.cmState.configurations.latestIndex = meta.ConfigIndex
-		}
-		if meta.Index != cm.cmState.lastSnapshotIndex {
-			// Окно сбоя между Close снимка и persistToStorage
-			// снимок в постоянном хранилище новее диска —
-			// самовосстановление метаданных из стора с повторным сохранением.
-			cm.cmState.lastSnapshotIndex = meta.Index
-			cm.cmState.lastSnapshotTerm = meta.Term
-			snapshotChanged = true
-		}
-		cm.cmState.lastApplied = meta.Index
-		// fsm.Restore выше заместил состояние машины состояний целиком:
-		// отметка фактически применённого индекса равна индексу снимка.
-		// Без этого присваивания первый запрос снимка после перезапуска
-		// вернул бы ErrNothingNewToSnapshot навсегда (отметка осталась бы
-		// равной -1), и журнал рос бы неограниченно.
-		cm.cmState.fsmAppliedIndex = meta.Index
-		cm.cmState.commitIndex = meta.Index
-		if cm.cmState.lastLogIndex < meta.Index {
-			// Пустой или короткий журнал (trailing=0): синхронизация
-			// lastLogIndex/lastLogTerm со снимком — симметрично
-			// handleInstallSnapshot. Иначе rebuildLastLogLocked() оставил бы
-			// lastLogIndex = -1 при lastApplied > 0 (нарушение инварианта
-			// lastApplied <= lastLogIndex, новая запись получила бы
-			// индекс, уже покрытый снимком).
-			cm.cmState.lastLogIndex = meta.Index
-			cm.cmState.lastLogTerm = meta.Term
-		}
-	} else if cm.cmState.lastSnapshotIndex >= 0 {
-		// Журнал на диске усечён, а снимок, обосновывающий усечение,
-		// отсутствует: продолжение — молчаливая потеря данных.
-		return fmt.Errorf(
-			"log compacted up to snapshot index %d but snapshot store is empty",
-			cm.cmState.lastSnapshotIndex,
-		)
 	}
-
-	// Инварианты непрерывности лога (после восстановления).
-	if err := cm.checkSnapshotLogContinuity(); err != nil {
-		return err
+	changed := meta.Index != cm.cmState.lastSnapshotIndex
+	cm.cmState.configurations = cfg
+	copied := copySnapshotMeta(meta)
+	cm.cmState.snapshotMeta = &copied
+	cm.cmState.lastSnapshotIndex, cm.cmState.lastSnapshotTerm = meta.Index, meta.Term
+	cm.cmState.commitIndex, cm.cmState.lastApplied = meta.Index, meta.Index
+	if cm.cmState.lastLogIndex < meta.Index {
+		cm.cmState.lastLogIndex, cm.cmState.lastLogTerm = meta.Index, meta.Term
 	}
-
-	if snapshotChanged {
-		// Состояние незаписанных изменений сброшено (после restoreFromStorage),
-		// поэтому журнал не перезаписывается — сохраняются только скалярные ключи.
-		// Локальная блокировка охватывает только финальное сохранение
-		// и завершается в этой функции. snapshotStore.List/Open и fsm.Restore
-		// выполнялись без cm.mu: старт однопоточный.
+	if changed {
 		cm.mu.Lock()
 		defer cm.mu.Unlock()
 		cm.persistToStorageLocked(persistSourceStartupRestore)
@@ -352,9 +426,9 @@ func (cm *ConsensusModule) restoreFromSnapshotStore() error {
 	return nil
 }
 
-// checkSnapshotLogContinuity проверяет инварианты непрерывности лога
-// относительно снимка. Выделена в отдельную функцию для тестирования
-// fail-fast путей без завершения процесса.
+// checkSnapshotLogContinuity проверяет, что между снимком и первой записью
+// журнала нет пропуска. Даже при пустом журнале lastLogIndex должен быть
+// не меньше lastSnapshotIndex.
 func (cm *ConsensusModule) checkSnapshotLogContinuity() error {
 	if len(cm.cmState.log) > 0 && cm.cmState.log[0].Index > cm.cmState.lastSnapshotIndex+1 {
 		return fmt.Errorf(

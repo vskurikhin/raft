@@ -18,15 +18,17 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// traceShutdownTimeout — предельное время остановки писателя трассировки
-// при завершении тестового процесса.
+// traceShutdownTimeout — предельное время завершения записи трассировки
+// в тестовом процессе.
 const traceShutdownTimeout = 2 * time.Second
 
-// TestMain останавливает процессного писателя после прогона: трассировка
-// консенсус-модуля сконфигурирована в internal/_init до тестов (уровень
-// по умолчанию положителен), поэтому иначе горутина писателя пережила бы
-// тестовый процесс.
+// TestMain запускает вспомогательный узел в дочернем процессе
+// или выполняет тесты и завершает запись трассировки.
 func TestMain(m *testing.M) {
+	if os.Getenv(legacyProcessMarker) == "1" {
+		runLegacyProcess()
+		os.Exit(0)
+	}
 	code := m.Run()
 	ctx, cancel := context.WithTimeout(context.Background(), traceShutdownTimeout)
 	if err := raft.ShutdownTrace(ctx); err != nil {
@@ -37,110 +39,137 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// TestRunWithEmptyPeers запускает узел без соседей через runWith и
-// останавливает его как следствие:
-// - после теста не остаётся живых узловых горутин (leaktest).
-// - порядок cleanup (LIFO): stop → проверка leaktest.
+// TestRunWithEmptyPeers проверяет запуск и остановку узла без соседей
+// в обоих режимах хранения. После остановки проверяет завершение горутин.
 func TestRunWithEmptyPeers(t *testing.T) {
-	t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
+	for _, profile := range []struct {
+		name  string
+		start func(*config.Values) (func(), error)
+	}{{"atomic", runWith}, {"legacy", legacyStarter}} {
+		t.Run(profile.name, func(t *testing.T) {
+			t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
 
-	values := newTestValues(t)
-	values.Peers = map[int]net.Addr{}
+			values := newTestValues(t)
+			values.Peers = map[int]net.Addr{}
 
-	stop, err := runWith(&values)
-	if err != nil {
-		t.Fatalf("runWith returned unexpectedly: %v", err)
+			stop, err := profile.start(&values)
+			if err != nil {
+				t.Fatalf("runWith returned unexpectedly: %v", err)
+			}
+			t.Cleanup(stop)
+			waitTCPReady(t, values.HTTPAddress.String(), traceSubprocessStartup)
+
+		})
 	}
-	t.Cleanup(stop)
 }
 
-// TestRunWithNonDefaultNodeFlags запускает узел с нестандартными значениями
-// всех четырёх параметров узла: тайм-аут TCP RPC, размер пула, интервал
-// и порог снимков. Проверка значений внутри узла — поведенческая
-// (старт/стоп без ошибок, leaktest чист); маршрут значений теперь прямой —
-// тайм-аут и пул передаются аргументами NewTCPTransport в runWith, а
-// подстановка дефолтов транспорта покрыта тестами transport_tcp_test.go;
-// параметры снимков доказываются юнит-тестами server_test.go.
+// TestRunWithNonDefaultNodeFlags проверяет запуск и остановку узла,
+// когда заданы нестандартные значения времени ожидания RPC, размера пула
+// соединений, интервала и порога создания снимков.
 func TestRunWithNonDefaultNodeFlags(t *testing.T) {
-	t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
+	for _, profile := range []struct {
+		name  string
+		start func(*config.Values) (func(), error)
+	}{{"atomic", runWith}, {"legacy", legacyStarter}} {
+		t.Run(profile.name, func(t *testing.T) {
+			t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
 
-	values := newTestValues(t)
-	values.Peers = map[int]net.Addr{}
-	values.TCPRPCTimeout = 500 * time.Millisecond
-	values.MaxPool = 8
-	values.SnapshotInterval = time.Second
-	values.SnapshotThreshold = 32
+			values := newTestValues(t)
+			values.Peers = map[int]net.Addr{}
+			values.TCPRPCTimeout = 500 * time.Millisecond
+			values.MaxPool = 8
+			values.SnapshotInterval = time.Second
+			values.SnapshotThreshold = 32
 
-	stop, err := runWith(&values)
-	if err != nil {
-		t.Fatalf("runWith with non-default node flags returned unexpectedly: %v", err)
+			stop, err := profile.start(&values)
+			if err != nil {
+				t.Fatalf("runWith with non-default node flags returned unexpectedly: %v", err)
+			}
+			t.Cleanup(stop)
+			waitTCPReady(t, values.HTTPAddress.String(), traceSubprocessStartup)
+
+		})
 	}
-	t.Cleanup(stop)
 }
 
-// TestRunWithStatsOutputDisabled — маршрут Values.StatsOutput=false до узла:
-// узел стартует и останавливается штатно (leaktest чист), то есть настройка
-// вывода периодической статистики не мешает жизненному циклу.
+// TestRunWithStatsOutputDisabled проверяет запуск и остановку узла
+// при отключённом выводе периодической статистики.
 func TestRunWithStatsOutputDisabled(t *testing.T) {
-	t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
+	for _, profile := range []struct {
+		name  string
+		start func(*config.Values) (func(), error)
+	}{{"atomic", runWith}, {"legacy", legacyStarter}} {
+		t.Run(profile.name, func(t *testing.T) {
+			t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
 
-	values := newTestValues(t)
-	values.Peers = map[int]net.Addr{}
-	values.StatsOutput = false
+			values := newTestValues(t)
+			values.Peers = map[int]net.Addr{}
+			values.StatsOutput = false
 
-	stop, err := runWith(&values)
-	if err != nil {
-		t.Fatalf("runWith with stats output disabled returned unexpectedly: %v", err)
+			stop, err := profile.start(&values)
+			if err != nil {
+				t.Fatalf("runWith with stats output disabled returned unexpectedly: %v", err)
+			}
+			t.Cleanup(stop)
+			waitTCPReady(t, values.HTTPAddress.String(), traceSubprocessStartup)
+
+		})
 	}
-	t.Cleanup(stop)
 }
 
 // TestRunWithPeerConnect запускает узел, подключённый к серверу-соседу.
 func TestRunWithPeerConnect(t *testing.T) {
-	t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
+	for _, profile := range []struct {
+		name  string
+		start func(*config.Values) (func(), error)
+	}{{"atomic", runWith}, {"legacy", legacyStarter}} {
+		t.Run(profile.name, func(t *testing.T) {
+			t.Cleanup(leaktest.CheckTimeout(t, raft.LeaktestBudget))
 
-	peerReady := make(chan any)
-	commitChannel := make(chan raft.CommitEntry)
-	readerDone := make(chan any)
-	go func() {
-		defer close(readerDone)
-		for range commitChannel {
-		}
-	}()
-	peerTransport, err := transp.NewTCPTransport(":0", transp.TCPTimeouts{}, 0)
-	if err != nil {
-		t.Fatalf("transp.NewTCPTransport: %v", err)
+			peerReady := make(chan any)
+			commitChannel := make(chan raft.CommitEntry)
+			readerDone := make(chan any)
+			go func() {
+				defer close(readerDone)
+				for range commitChannel {
+				}
+			}()
+			peerTransport, err := transp.NewTCPTransport(":0", transp.TCPTimeouts{}, 0)
+			if err != nil {
+				t.Fatalf("transp.NewTCPTransport: %v", err)
+			}
+			peer := raft.New(&raft.Config{
+				Fsm:                  raft.NewCommitChannelFSM(commitChannel),
+				RequireAtomicStorage: true,
+				PeerIds:              []int{},
+				ServerID:             1,
+				Storage:              store.NewMapStorage(),
+				Transport:            peerTransport,
+			}, peerReady)
+			peer.Serve()
+			close(peerReady)
+			t.Cleanup(func() {
+				peer.Shutdown()
+				close(commitChannel)
+				<-readerDone
+			})
+
+			values := newTestValues(t)
+			values.Peers = map[int]net.Addr{1: peer.GetListenAddr()}
+
+			stop, err := profile.start(&values)
+			if err != nil {
+				t.Fatalf("runWith returned: %v", err)
+			}
+			t.Cleanup(stop)
+			waitTCPReady(t, values.HTTPAddress.String(), traceSubprocessStartup)
+
+		})
 	}
-	peer := raft.New(&raft.Config{
-		Fsm:       raft.NewCommitChannelFSM(commitChannel),
-		PeerIds:   []int{},
-		ServerID:  1,
-		Storage:   store.NewMapStorage(),
-		Transport: peerTransport,
-	}, peerReady)
-	peer.Serve()
-	close(peerReady)
-	t.Cleanup(func() {
-		peer.Shutdown()
-		close(commitChannel)
-		<-readerDone
-	})
-
-	values := newTestValues(t)
-	values.Peers = map[int]net.Addr{1: peer.GetListenAddr()}
-
-	stop, err := runWith(&values)
-	if err != nil {
-		t.Fatalf("runWith returned: %v", err)
-	}
-	t.Cleanup(stop)
 }
 
-// TestTransportTimeouts проверяет маршрут «флаг → поле» сборки
-// TCPTimeouts из Values: каждое поле берётся из своего значения
-// конфигурации, ResponseTimeout конструктивно равен GenericRPCTimeout,
-// нулевые Values дают нулевую структуру (дефолты ставит конструктор
-// транспорта).
+// TestTransportTimeouts проверяет перенос параметров узла в TCPTimeouts,
+// равенство ResponseTimeout и GenericRPCTimeout и сохранение нулевых значений.
 func TestTransportTimeouts(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -187,16 +216,15 @@ func TestTransportTimeouts(t *testing.T) {
 	}
 }
 
-// newTestValues собирает конфигурацию узла для тестов:
-// слушатели на :0 (без фиксированных портов), хранилище — во
-// временном каталоге теста.
+// newTestValues задаёт узлу свободные порты на локальном адресе
+// и временный каталог для хранения данных.
 func newTestValues(t *testing.T) config.Values {
 	t.Helper()
-	httpAddr, err := net.ResolveTCPAddr("tcp", ":0")
+	httpAddr, err := net.ResolveTCPAddr("tcp", freeTCPAddr(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rpcAddr, err := net.ResolveTCPAddr("tcp", ":0")
+	rpcAddr, err := net.ResolveTCPAddr("tcp", freeTCPAddr(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,8 +236,9 @@ func newTestValues(t *testing.T) config.Values {
 	}
 }
 
-// TestStartPprofDisabledByDefault проверяет, что без адреса профилирования
-// не создаётся ни сервера, ни накладных расходов среды выполнения.
+// TestStartPprofDisabledByDefault проверяет, что без адреса сервера
+// сбор сведений о конкуренции за мьютексы остаётся отключённым,
+// а возвращённую функцию остановки можно вызвать.
 func TestStartPprofDisabledByDefault(t *testing.T) {
 	values := newTestValues(t)
 	values.BlockProfileRate = 1
@@ -259,8 +288,8 @@ func TestPprofMuxEndpoints(t *testing.T) {
 	}
 }
 
-// TestStartPprofServesProfiles проверяет, что при заданном адресе поднимается
-// отдельный сервер профилирования и он завершается функцией остановки.
+// TestStartPprofServesProfiles проверяет доступность профилей по заданному
+// адресу и завершение работы сервера при вызове функции остановки.
 func TestStartPprofServesProfiles(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

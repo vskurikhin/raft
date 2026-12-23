@@ -147,8 +147,8 @@ func TestPersistenceMetrics_NoFullObservationHasNullMinMax(t *testing.T) {
 }
 
 // TestPersistenceMetrics_ObserveZeroAllocations проверяет, что обновление
-// счётчиков на горячем пути не выделяет память: наблюдение — обычные
-// инкременты полей под уже удерживаемым мьютексом.
+// счётчиков сохранения с записью журнала и без неё не требует выделения
+// памяти в куче.
 func TestPersistenceMetrics_ObserveZeroAllocations(t *testing.T) {
 	var metrics persistenceMetrics
 	allocs := testing.AllocsPerRun(1000, func() {
@@ -302,9 +302,8 @@ func TestPublishStats_PersistenceAndStorageDocuments(t *testing.T) {
 	}
 }
 
-// probePersistenceStats — диагностическая возможность-зонд: при вызове
-// проверяет, что cm.mu свободен. Проверка детерминирована: публикация
-// вызывает возможность синхронно из горутины теста.
+// probePersistenceStats проверяет с помощью TryLock, свободен ли cm.mu
+// в момент запроса статистики хранилища.
 type probePersistenceStats struct {
 	LogStorage
 	cm       *ConsensusModule
@@ -320,9 +319,9 @@ func (p *probePersistenceStats) PersistenceStats() (writes int, fileSyncNS int64
 	return 1, 2, 3
 }
 
-// TestPublishStats_StorageSnapshotOutsideCmMu проверяет порядок блокировок:
-// диагностический снимок хранилища снимается после освобождения cm.mu.
-// Зонд обязан получить свободный cm.mu; цикл fs.mu → cm.mu не появляется.
+// TestPublishStats_StorageSnapshotOutsideCmMu проверяет, что publishStats
+// запрашивает статистику хранилища после освобождения cm.mu и включает
+// полученные значения в отчёт.
 func TestPublishStats_StorageSnapshotOutsideCmMu(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 

@@ -13,6 +13,8 @@ This document covers command-line flags only. Program interfaces (the
 HTTP interface of the KV service, the API of the `raft` package) and
 environment variables are described in separate documents.
 
+`raftkv` registers 30 flags and `loadkv` registers 10.
+
 ### Timing Parameters
 
 Validated at startup by `raft.ValidateTiming` (see the section "Timing
@@ -119,6 +121,27 @@ requires the base to be at least `-tcp-rpc-timeout`.
   commas. The `rpc://` scheme prefix is accepted; without a scheme the
   address is treated as an RPC address. A parse error of any item
   aborts startup.
+
+### Maintenance, storage conversion and node replacement
+
+A normal `raftkv` start selects atomic storage (WAL v4). Existing flag
+defaults are unchanged. Moving from v3 requires an
+[explicit conversion](API-Data-v3-en.md#explicit-v3--v4-conversion).
+
+| Flag | Type | Default | Purpose and constraints |
+|---|---|---|---|
+| `-maintenance-stdin` | bool | `false` | Read local JSON Lines commands from stdin without HTTP. Requires `-number` ≥ 0. Forbids `-upgrade-storage` and enabling pprof (`-pprof-addr`). |
+| `-upgrade-storage` | bool | `false` | Convert v3 → v4 offline and exit without starting the node. Uses `-data-dir` or, by default, `data/node-<number>`. |
+| `-prepare-replacement` | string | `""` | Path to the manifest produced by `seal-source`. Requires `-replacement-source`, `-replacement-destination`, `-replacement-inventory` and `-replacement-id` ≥ 0. Incompatible with `-replacement-manifest`, `-maintenance-stdin`, `-upgrade-storage` and pprof. |
+| `-replacement-manifest` | string | `""` | Manifest path authorizing the prepared replacement’s first start. Requires `-maintenance-stdin`, explicit `-data-dir`, `-replacement-inventory` and `-number` = `-replacement-id` ≥ 0. Forbids `-upgrade-storage` and pprof. |
+| `-replacement-source` | string | `""` | Stopped source directory. Only valid with `-prepare-replacement`. |
+| `-replacement-destination` | string | `""` | Path to a new directory that does not yet exist. Only valid with `-prepare-replacement`. |
+| `-replacement-inventory` | string | `""` | Path to an independent trusted JSON inventory for preparation or first start. The operator verifies the provenance of the manifest SHA-256. |
+| `-replacement-id` | int | `-1` | New, previously unused server ID. Must match `-number` on first start. |
+
+See [Local maintenance](API-ConsensusModule-en.md#17-local-maintenance-and-the-source-checkpoint)
+for `status`, `verify`, `add-nonvoter`, `promote`, `remove` and `seal-source`.
+Check paths and inventory against the [operator procedure](RECOVERY-replacement-en.md) before replacement.
 
 ### Tracing
 

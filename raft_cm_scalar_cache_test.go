@@ -20,10 +20,8 @@ import (
 // -- encoded до и после вызова. Production-хуков наблюдения (счётчиков,
 // -- колбэков, экспорта) в коде нет. --
 
-// newScalarCacheCM собирает CM с хранилищем в памяти и заданным набором
-// четырёх скаляров; журнал не задан, поэтому первое сохранение скалярное.
-// Прямая сборка приспособления, как в newBenchCM: достигается только
-// сохраняемое состояние, горутины не запускаются.
+// newScalarCacheCM создаёт узел с хранилищем в памяти и пустым журналом.
+// Задаёт терм, голос, индекс и терм снимка. Горутины не запускает.
 func newScalarCacheCM(currentTerm, votedFor, lastSnapshotIndex, lastSnapshotTerm int) *ConsensusModule {
 	cm := &ConsensusModule{storage: store.NewMapStorage()}
 	cm.cmState.currentTerm = currentTerm
@@ -33,10 +31,8 @@ func newScalarCacheCM(currentTerm, votedFor, lastSnapshotIndex, lastSnapshotTerm
 	return cm
 }
 
-// assertScalarEntry сверяет элемент кэша с ожидаемым значением: valid,
-// value и байтовое равенство gob-представлению. Поля кэша читаются напрямую
-// из внутритестового кода пакета raft: это способ доказательства
-// переиспользования массива без production-хуков наблюдения.
+// assertScalarEntry проверяет признак valid, значение элемента кэша
+// и совпадение байтов encoded с представлением want в формате gob.
 func assertScalarEntry(t *testing.T, entry scalarCacheEntry, want int) {
 	t.Helper()
 	if !entry.valid {
@@ -50,10 +46,7 @@ func assertScalarEntry(t *testing.T, entry scalarCacheEntry, want int) {
 	}
 }
 
-// scalarEntryPtr возвращает адрес первого байта подлежащего массива
-// кодирования. Совпадение адреса до и после вызова сохранения доказывает,
-// что массив не был заменён, то есть повторного кодирования не было.
-// Вызывается только для валидного элемента: gob(int) всегда непуст.
+// scalarEntryPtr возвращает адрес первого байта непустого среза encoded.
 func scalarEntryPtr(entry scalarCacheEntry) *byte {
 	return &entry.encoded[0]
 }
@@ -65,11 +58,8 @@ func cacheSnapshotOf(cm *ConsensusModule) scalarCache {
 	return cm.scalarCache
 }
 
-// encodeScalarEntryForTest кодирует произвольное значение в элемент кэша
-// currentTerm под cm.mu и возвращает снимок элемента. Проверяется только
-// представление int, а не достижимое состояние CM: значения терма, голоса и
-// границ снимка CM не подменяются. Владение cm.mu не передаётся — захват и
-// снятие выполняются в этой же функции.
+// encodeScalarEntryForTest кодирует value в элементе кэша currentTerm
+// под защитой cm.mu и возвращает этот элемент. Поля cmState не меняются.
 func encodeScalarEntryForTest(cm *ConsensusModule, value int) scalarCacheEntry {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
@@ -77,9 +67,8 @@ func encodeScalarEntryForTest(cm *ConsensusModule, value int) scalarCacheEntry {
 	return cm.scalarCache.currentTerm
 }
 
-// TestScalarCache_FirstCallEncodesAllFour проверяет пустой кэш: первое
-// сохранение кодирует ровно четыре скаляра независимо от ролей и нулей,
-// каждый элемент становится валидным, байты равны прежнему gob(int).
+// TestScalarCache_FirstCallEncodesAllFour проверяет, что первое сохранение
+// заполняет все четыре элемента кэша значениями и их представлениями в gob.
 func TestScalarCache_FirstCallEncodesAllFour(t *testing.T) {
 	cm := newScalarCacheCM(1, -1, -1, -1)
 
@@ -97,10 +86,9 @@ func TestScalarCache_FirstCallEncodesAllFour(t *testing.T) {
 	assertScalarEntry(t, cache.lastSnapshotTerm, -1)
 }
 
-// TestScalarCache_WarmedRepeatZeroReencodes проверяет прогретый повтор:
-// при неизменных значениях ни один из четырёх подлежащих массивов не
-// заменяется — повторных gob(int) нет. Число вызовов при этом неважно:
-// удерживаемая память остаётся четырьмя скалярными представлениями.
+// TestScalarCache_WarmedRepeatZeroReencodes сравнивает адреса первых
+// байтов encoded до и после десяти сохранений неизменного состояния.
+// Затем проверяет значения и содержимое всех четырёх срезов.
 func TestScalarCache_WarmedRepeatZeroReencodes(t *testing.T) {
 	cm := newScalarCacheCM(1, -1, -1, -1)
 	persistToStorageForTest(cm)
@@ -129,9 +117,8 @@ func TestScalarCache_WarmedRepeatZeroReencodes(t *testing.T) {
 	assertScalarEntry(t, after.lastSnapshotTerm, -1)
 }
 
-// TestScalarCache_OneChangeReencodesExactlyOne проверяет ровно одно
-// изменение: заменяется только элемент изменившегося скаляра, остальные
-// три массива сохраняют идентичность, новое значение кодируется заново.
+// TestScalarCache_OneChangeReencodesExactlyOne проверяет, что при смене
+// терма только у currentTerm меняются значение и адрес первого байта encoded.
 func TestScalarCache_OneChangeReencodesExactlyOne(t *testing.T) {
 	cm := newScalarCacheCM(1, -1, -1, -1)
 	persistToStorageForTest(cm)
@@ -155,11 +142,9 @@ func TestScalarCache_OneChangeReencodesExactlyOne(t *testing.T) {
 	assertScalarEntry(t, after.lastSnapshotTerm, -1)
 }
 
-// TestScalarCache_ABAReencodesA проверяет путь A→B→A на отдельном элементе
-// кодировщика: история из двух значений не хранится, поэтому возврат к A
-// кодирует A заново — массив отличается и от A-первого, и от B-промежуточного,
-// байты снова равны gob(A). Значения подаются напрямую в кодировщик под cm.mu;
-// терм и голоса CM при этом не изменяются.
+// TestScalarCache_ABAReencodesA проверяет последовательность A → B → A.
+// Все три среза начинаются по разным адресам, а последний вновь содержит
+// представление A в формате gob.
 func TestScalarCache_ABAReencodesA(t *testing.T) {
 	cm := newScalarCacheCM(1, -1, -1, -1)
 
@@ -179,12 +164,10 @@ func TestScalarCache_ABAReencodesA(t *testing.T) {
 	assertScalarEntry(t, after, 5)
 }
 
-// TestScalarCache_BoundaryAndNegativeValues проверяет граничные и
-// отрицательные значения int на отдельном элементе кодировщика: каждый переход
-// между значениями кодируется заново с байтами, равными прежнему gob; повтор
-// того же значения массив не заменяет. Значения подаются напрямую в кодировщик
-// под cm.mu, поэтому невозможные для терма корректного узла величины (нули,
-// отрицательные, границы int) не записываются как состояние CM.
+// TestScalarCache_BoundaryAndNegativeValues проверяет кодирование нуля,
+// отрицательных и граничных значений int без изменения состояния узла.
+// Адрес первого байта encoded меняется при смене значения и сохраняется
+// при повторной передаче того же значения.
 func TestScalarCache_BoundaryAndNegativeValues(t *testing.T) {
 	values := []int{
 		0, -1, 1, math.MinInt64, math.MaxInt64, math.MinInt32, math.MaxInt32,
@@ -211,9 +194,9 @@ func TestScalarCache_BoundaryAndNegativeValues(t *testing.T) {
 	}
 }
 
-// TestScalarCache_TwoCMsIndependent проверяет два CM: кэш — состояние
-// экземпляра, у каждого свои массивы, изменение одного CM не затрагивает
-// кэш другого даже при одинаковых значениях.
+// TestScalarCache_TwoCMsIndependent проверяет, что два узла хранят
+// одинаковый терм в разных массивах и смена терма у одного узла
+// не затрагивает кэш другого.
 func TestScalarCache_TwoCMsIndependent(t *testing.T) {
 	cm1 := newScalarCacheCM(1, -1, -1, -1)
 	cm2 := newScalarCacheCM(1, -1, -1, -1)
@@ -234,12 +217,9 @@ func TestScalarCache_TwoCMsIndependent(t *testing.T) {
 	assertScalarEntry(t, cacheSnapshotOf(cm1).currentTerm, 7)
 }
 
-// TestScalarCache_RestoreLeavesCacheEmpty проверяет восстановленный CM:
-// restore не прогревает кэш от диска — все элементы невалидны, а первое
-// сохранение снова кодирует четыре текущих значения. Инициализация
-// выполняется как в производственном конструкторе: границы отсутствующего
-// снимка равны -1, поэтому после restore при отсутствии snapshot-ключей
-// сохраняются именно -1, а не нулевое значение Go.
+// TestScalarCache_RestoreLeavesCacheEmpty проверяет, что после восстановления
+// из MapStorage кэш пуст. Первое сохранение заполняет все четыре элемента.
+// Если ключей снимка нет, его индекс и терм сохраняют начальное значение −1.
 func TestScalarCache_RestoreLeavesCacheEmpty(t *testing.T) {
 	storage := store.NewMapStorage()
 	storage.Set("currentTerm", gobEncode(t, 2))
@@ -266,16 +246,14 @@ func TestScalarCache_RestoreLeavesCacheEmpty(t *testing.T) {
 	assertScalarEntry(t, cache.lastSnapshotTerm, -1)
 }
 
-// recordedSet — одна наблюдённая запись (ключ, клонированное значение).
+// recordedSet хранит ключ и копию значения для одной операции записи.
 type recordedSet struct {
 	key   string
 	value []byte
 }
 
-// valueRecordingStorage — обёртка над LogStorage, фиксирующая каждую пару
-// (ключ, значение) в порядке вызовов Set и псевдоключ "log" на операцию
-// записи журнала. Значение клонируется на записи, чтобы наблюдения не
-// зависели от повторного использования буферов вызывающим.
+// valueRecordingStorage запоминает ключи и копии значений в порядке
+// вызовов Set. Запись журнала отмечает ключом "log" со значением nil.
 type valueRecordingStorage struct {
 	LogStorage
 	mu    sync.Mutex
@@ -309,8 +287,8 @@ func (r *valueRecordingStorage) callsSnapshot() []recordedSet {
 	return slices.Clone(r.calls)
 }
 
-// assertRecordedSets сверяет наблюдаемую последовательность Set с
-// ожидаемыми ключами и значениями (каждое — байтовое равенство gob).
+// assertRecordedSets проверяет число и порядок операций, ключи
+// и побайтовое совпадение значений.
 func assertRecordedSets(t *testing.T, got []recordedSet, want []recordedSet) {
 	t.Helper()
 	if len(got) != len(want) {
@@ -324,11 +302,9 @@ func assertRecordedSets(t *testing.T, got []recordedSet, want []recordedSet) {
 	}
 }
 
-// TestScalarCache_SetCalledOnEveryPersist проверяет контракт
-// «кэш не означает долговечности»: записывающий LogStorage видит прежние
-// 4 Set на каждом скалярном вызове и пятую операцию журнала в режиме полной замены,
-// порядок ключей и значения равны базе — в том числе на повторных
-// попаданиях в кэш.
+// TestScalarCache_SetCalledOnEveryPersist проверяет, что каждое сохранение
+// вызывает Set для четырёх ключей в одном порядке, даже если значения
+// уже есть в кэше. При полной замене журнала RewriteLog вызывается последним.
 func TestScalarCache_SetCalledOnEveryPersist(t *testing.T) {
 	rec := &valueRecordingStorage{LogStorage: store.NewMapStorage()}
 	cm := &ConsensusModule{storage: rec}
@@ -373,13 +349,11 @@ func TestScalarCache_SetCalledOnEveryPersist(t *testing.T) {
 	assertRecordedSets(t, rec.callsSnapshot(), changedWant)
 }
 
-// TestScalarCache_FileStorageWriteSequenceUnchanged проверяет, что
-// детерминированное число записей FileStorage при одинаковой
-// последовательности состояний не изменилось: первое сохранение — четыре
-// скалярных записи и одна запись журнала, неизменённое состояние — 0,
-// смена одного скаляра — 1, возврат A → B → A — снова 1
-// (значение на диске меняется в обе стороны).
-// Скалярные записи считает FileStorage, запись журнала — матрица сохранений CM.
+// TestScalarCache_FileStorageWriteSequenceUnchanged проверяет число записей
+// в FileStorage. При первом сохранении WriteCount учитывает четыре записи
+// по ключам, а journalCountingStorage отмечает одну запись журнала.
+// Повторное сохранение не увеличивает WriteCount. Смена votedFor и возврат
+// к исходному значению увеличивают его на единицу каждый раз.
 func TestScalarCache_FileStorageWriteSequenceUnchanged(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -422,9 +396,9 @@ func TestScalarCache_FileStorageWriteSequenceUnchanged(t *testing.T) {
 	}
 }
 
-// TestScalarCache_StorageCopyMutationLeavesEncodedIntact проверяет
-// защитные копии Storage: изменение копии, выдаваемой хранилищем, не влияет
-// ни на байты, ни на подлежащий массив кэша кодирования.
+// TestScalarCache_StorageCopyMutationLeavesEncodedIntact проверяет, что
+// изменение копии из MapStorage.Get не влияет на содержимое среза encoded
+// и адрес его первого байта в кэше.
 func TestScalarCache_StorageCopyMutationLeavesEncodedIntact(t *testing.T) {
 	storage := store.NewMapStorage()
 	cm := &ConsensusModule{storage: storage}
@@ -450,13 +424,11 @@ func TestScalarCache_StorageCopyMutationLeavesEncodedIntact(t *testing.T) {
 	assertScalarEntry(t, after, 5)
 }
 
-// TestScalarCache_StateChangeBetweenAECommitAndAEFinish проверяет
-// достижимый сценарий, где постоянное состояние меняется между двумя
-// сохранениями одного AppendEntries: после ae_commit cm.mu отпускается
-// для processLogs (raft_cm_rpc.go:134–136), и конкурентный RequestVote
-// поднимает терм до повторного захвата блокировки в ae_finish. Кэш обязан
-// заметить изменение: на диск и в кэш попадает новый терм, а не устаревшее
-// кодирование.
+// TestScalarCache_StateChangeBetweenAECommitAndAEFinish проверяет, что
+// AppendEntries при завершении учитывает новый терм и голос. На время
+// отправки записей в fsmMutateCh блокировка cm.mu освобождается,
+// и RequestVote сохраняет терм 2 и голос за узел 99. Оба значения должны
+// остаться в кэше и на диске после завершения AppendEntries.
 func TestScalarCache_StateChangeBetweenAECommitAndAEFinish(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 

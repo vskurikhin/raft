@@ -19,7 +19,7 @@ import (
 // TestLoadLogForRestore_MissingAndEmpty проверяет различение отсутствующего
 // и существующего пустого журнала на пути восстановления: отсутствие — это
 // маркерная ошибка с прежним смыслом «log not found», пустой созданный
-// журнал даёт пустой срез и nil.
+// журнал даёт непустой по указателю (non-nil) пустой срез и nil-ошибку.
 func TestLoadLogForRestore_MissingAndEmpty(t *testing.T) {
 	missing := &ConsensusModule{storage: store.NewMapStorage()}
 	if _, err := missing.loadLogForRestore(); !errors.Is(err, contract.ErrLogNotFound) {
@@ -210,9 +210,10 @@ func totalLogCalls(s persistenceSnapshot) int64 {
 	return total
 }
 
-// TestSuffixDirtyModeTransition проверяет правила явной точки грязи:
-// suffix объединяется минимумом индекса, полная замена доминирует и не
-// понижается последующим изменением суффикса, успех очищает состояние.
+// TestSuffixDirtyModeTransition проверяет правила явного состояния
+// незаписанных изменений: suffix объединяется минимумом индекса, полная
+// замена доминирует и не понижается последующим изменением суффикса,
+// очистка сбрасывает состояние.
 func TestSuffixDirtyModeTransition(t *testing.T) {
 	cm := new(ConsensusModule)
 	cm.markLogSuffixDirtyLocked(5)

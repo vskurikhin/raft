@@ -11,8 +11,8 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/transp"
 )
 
-// clusterNode — файловый стенд одного узла для теста полного рестарта
-// кластера: FileStorage + FileSnapshot в отдельной директории.
+// clusterNode представляет один узел в тесте полного перезапуска кластера.
+// Для журнала и снимков каждого узла выделен отдельный каталог.
 type clusterNode struct {
 	id        int
 	dir       string
@@ -42,7 +42,8 @@ func newClusterNode(t *testing.T, id, n int, baseDir string) *clusterNode {
 	return node
 }
 
-// start создаёт хранилища, транспорт, CM и готовит канал ready.
+// start открывает файловые хранилища, создаёт машину состояний,
+// транспорт и модуль консенсуса, затем закрывает канал ready.
 func (n *clusterNode) start(t *testing.T) {
 	t.Helper()
 	n.storage = store.NewFileStorage(n.dir)
@@ -54,7 +55,7 @@ func (n *clusterNode) start(t *testing.T) {
 	n.fsm = newSnapshotTestFSM()
 	n.transport = transp.NewInmemTransport(ServerAddress(fmt.Sprintf("raft-cluster-%d", n.id)))
 	ready := make(chan any)
-	n.cm = NewConsensusModule(n.id, n.peerIds, n.transport, n.storage, n.fsm, ready, stor)
+	n.cm = newAtomicTestCM(t, n.id, n.peerIds, n.transport, n.storage, n.fsm, ready, stor)
 	close(ready)
 }
 
@@ -64,7 +65,7 @@ func (n *clusterNode) stop() {
 	n.transport.Close()
 }
 
-// connect соединяет транспорт узла с транспортом другого.
+// connect устанавливает двустороннюю связь между узлами.
 func (n *clusterNode) connect(other *clusterNode) {
 	n.transport.Connect(ServerID(other.id), other.transport)
 	other.transport.Connect(ServerID(n.id), n.transport)
@@ -77,7 +78,8 @@ func (n *clusterNode) isLeader() bool {
 	return n.cm.cmState.state == Leader
 }
 
-// waitForClusterLeader ждёт появления лидера среди узлов и возвращает его.
+// waitForClusterLeader возвращает первого найденного лидера.
+// Если за 10 с лидер не найден, завершает тест с ошибкой.
 func waitForClusterLeader(t *testing.T, nodes []*clusterNode) *clusterNode {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -94,10 +96,9 @@ func waitForClusterLeader(t *testing.T, nodes []*clusterNode) *clusterNode {
 	return nil
 }
 
-// applyClusterCommand применяет команду через текущего лидера. Кластер
-// может переизбрать лидера во время фиксации (таймеры выборов в
-// многоузловом стенде), поэтому при потере лидерства команда повторяется
-// через нового лидера — как это делает реальный клиент.
+// applyClusterCommand отправляет команду текущему лидеру.
+// При ошибке Apply заново ищет лидера и повторяет попытку.
+// На повторные попытки отводится 30 с.
 func applyClusterCommand(t *testing.T, nodes []*clusterNode, cmd string) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
@@ -113,10 +114,9 @@ func applyClusterCommand(t *testing.T, nodes []*clusterNode, cmd string) {
 	t.Fatalf("Apply %q failed after retries", cmd)
 }
 
-// TestSnapshot_ClusterFullRestart — регрессионный тест:
-// после снимков и сжатия журналов полный рестарт ВСЕХ узлов
-// кластера обязан восстановить FSM каждого узла из его снимка на диске,
-// а кластер — продолжить принимать записи.
+// TestSnapshot_ClusterFullRestart проверяет, что после создания снимков,
+// сжатия журналов и перезапуска кластера все узлы восстанавливают
+// ранее записанные значения и применяют новую команду.
 func TestSnapshot_ClusterFullRestart(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 

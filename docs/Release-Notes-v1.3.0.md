@@ -1,11 +1,11 @@
 # Release Notes — v1.3.0
 
-**Qualification draft; final release commit: PENDING OWNER.**
+**Version 1.3.0 was released as `v1.3.0` at commit `3d5e0bc1263a486e4111f30700d6d1bb34e2381f` (merge of PR #144).**
 
 The P-PERF-3 milestone includes commits `b51e637` (defaults) and `5fcf815`
-(byte Data contract and codec). The owner will create the final documentation
-and qualification commit after the remaining gates. These notes do not declare
-the milestone DONE or identify an unpublished commit as a released version.
+(byte Data contract and codec). The validation table below preserves the
+statuses recorded when these notes were prepared. Publishing the tag did
+not supply the missing verification evidence.
 
 Version 1.3.0 updates load and node defaults and introduces an explicit byte
 contract for application commands. **The Go API, log format and AppendEntries

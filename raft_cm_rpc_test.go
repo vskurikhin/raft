@@ -13,17 +13,13 @@ import (
 // TestAppendEntries_ConflictIndexSnapshotBoundary проверяет корректность
 // нижней границы ConflictIndex при работе с границей снимка.
 //
-// Сценарий: рассматривается ветка кода (raft_cm_rpc.go),
-// где PrevLogIndex > lastLogIndex — это случай, когда у последователя
-// пустой журнал, но есть снимок на индексе N.
+// Сценарий: ветка, где PrevLogIndex > lastLogIndex — у ведомого пустой
+// журнал, но есть снимок на индексе N.
 //
-// Ключевое поведение: в такой ситуации follower возвращает ConflictIndex = N+1,
-// а не 0. Это важно: последователь никогда не запрашивает записи, которые
-// уже покрыты его снимком — он сразу указывает на первую запись, которая
-// должна идти после снимка.
-//
-// Тест также подтверждает, что после обработки ответа согласованное состояние
-// сохраняется: lastLogIndex остаётся равным N.
+// Ключевое поведение: в такой ситуации ведомый возвращает ConflictIndex = N+1
+// (max(lastLogIndex, lastSnapshotIndex) + 1), а не 0. Это важно: ведомый
+// никогда не запрашивает записи, уже покрытые его снимком, — он сразу
+// указывает на первую запись, которая должна идти после снимка.
 func TestAppendEntries_ConflictIndexSnapshotBoundary(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -58,9 +54,9 @@ func TestAppendEntries_ConflictIndexSnapshotBoundary(t *testing.T) {
 	}
 }
 
-// TestAppendEntries_ConflictIndexSnapshotBoundaryCorrupted — defense-in-depth
-// даже при испорченном lastLogIndex (-1, состояние,
-// порождавшее инцидент) граница работает: ConflictIndex = max(-1, N)+1 = N+1.
+// TestAppendEntries_ConflictIndexSnapshotBoundaryCorrupted — защита в
+// несколько слоёв: даже при испорченном lastLogIndex (-1) граница работает:
+// ConflictIndex = max(-1, N)+1 = N+1.
 func TestAppendEntries_ConflictIndexSnapshotBoundaryCorrupted(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -95,7 +91,7 @@ func TestAppendEntries_ConflictIndexSnapshotBoundaryCorrupted(t *testing.T) {
 	}
 }
 
-// TestAppendEntries_StaleTermFollower_NoStateChange пинирует ветку устаревшего
+// TestAppendEntries_StaleTermFollower_NoStateChange фиксирует ветку устаревшего
 // терма: ведомый с непустым журналом получает AppendEntries с термом ниже
 // собственного. Утверждаются ответ (Success: false, reply.Term равен
 // собственному большему терму, ServerID узла) и неизменность состояния узла —
@@ -160,12 +156,11 @@ func TestAppendEntries_StaleTermFollower_NoStateChange(t *testing.T) {
 	}
 }
 
-// TestAppendEntries_CandidateFromLeadershipTransfer_NoStepDown пинирует ветку
-// кандидата передачи лидерства: кандидат с установленным флагом
-// candidateFromLeadershipTransfer не делает шаг вниз при AppendEntries от
-// старого лидера с равным или на единицу меньшим термом, и только терм строго
-// больше собственного приводит к переходу в Follower со сбросом флага. Во всех
-// трёх подслучаях узел обязан был сохранить на диск текущий терм.
+// TestAppendEntries_CandidateFromLeadershipTransfer_NoStepDown проверяет,
+// что кандидат отклоняет AppendEntries при передаче лидерства. Если терм
+// запроса равен текущему или на единицу меньше, узел остаётся кандидатом.
+// При большем терме он становится ведомым и сбрасывает признак передачи.
+// Во всех трёх случаях тест сверяет терм в хранилище с ожидаемым.
 func TestAppendEntries_CandidateFromLeadershipTransfer_NoStepDown(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -242,15 +237,9 @@ func TestAppendEntries_CandidateFromLeadershipTransfer_NoStepDown(t *testing.T) 
 	}
 }
 
-// TestAppendEntries_HigherTerm_StepsDownInHandler пинит ветку продвижения терма
-// самого обработчика: AppendEntries со строго большим термом обязан вернуть
-// узел в ведомые, поднять currentTerm, сбросить голос и сохранить состояние —
-// и только после этого исполняется ветка равного терма.
-//
-// Прицельный страж нужен отдельно: интеграционный
-// TestLeader_StepDown_AppendEntriesHigherTerm разрешает свой future и без этой
-// ветки, потому что изолированный лидер теряет лидерство и по потере кворума,
-// то есть удаление becomeFollowerLocked из обработчика тем тестом не ловится.
+// TestAppendEntries_HigherTerm_StepsDownInHandler проверяет, что при
+// получении AppendEntries с большим термом кандидат становится ведомым,
+// сбрасывает голос, сохраняет новый терм и принимает запрос лидера.
 func TestAppendEntries_HigherTerm_StepsDownInHandler(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 

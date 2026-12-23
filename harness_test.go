@@ -20,72 +20,48 @@ const _submitTimeout = 5 * time.Second
 // Разделение Protocol timeout / Test deadline / Poll interval.
 
 const (
-	// _testReelectionTimeout — база тайм-аута выборов тестовых приспособлений.
-	// Независима от продуктового умолчания DefaultReelectionTimeout: сценарные
-	// тесты сохраняют исходный профиль 430 мс независимо от будущей смены
-	// продуктовой базы (TASK-1010-2). Профиль 430/33/20/50 мс проходит
-	// ValidateTiming (430 >= 10·33, 20 <= 43, 50 <= 430).
+	// _testReelectionTimeout задаёт базовый интервал перевыборов в тестах
+	// независимо от значения DefaultReelectionTimeout.
 	_testReelectionTimeout = 430 * time.Millisecond
 
-	// _maxElectionTimeout — максимальный election timeout:
-	// 2*_testReelectionTimeout = 860ms.
+	// _maxElectionTimeout — верхняя граница времени до начала выборов в тестах.
 	_maxElectionTimeout = 2 * _testReelectionTimeout
 
-	// _preVoteRound — worst-case раунда Pre-Vote (≈ _maxElectionTimeout).
+	// _preVoteRound — время, отведённое на один раунд предварительного голосования.
 	_preVoteRound = _maxElectionTimeout
 
-	// _inmemRPCTimeout — тайм-аут одного RPC внутрипроцессного
-	// транспорта; ссылается на transp.InmemTransportTimeout, рассинхрон
-	// с транспортом исключён компилятором.
+	// _inmemRPCTimeout — предельное время одного RPC через InmemTransport.
 	_inmemRPCTimeout = transp.InmemTransportTimeout
 
-	// _commitBudgetSteady — бюджет ожидания фиксации при устоявшемся лидере:
-	// 4*(DefaultApplyBatchInterval + _inmemRPCTimeout) = 4*(50ms+500ms) = 2.2s.
+	// _commitBudgetSteady — время ожидания фиксации при стабильном лидерстве.
 	_commitBudgetSteady = 4 * (DefaultApplyBatchInterval + _inmemRPCTimeout)
 
-	// _failoverBudgetMargin — запас бюджета after-failover для поглощения
-	// межфазных задержек (worst-case 2*860 + 860 + 50 + 200 ≈ 2.8s = 2830 мс).
+	// _failoverBudgetMargin — запас времени на задержки при смене лидера.
 	_failoverBudgetMargin = 200 * time.Millisecond
 
-	// _commitBudgetAfterFailover — бюджет ожидания фиксации для сценариев
-	// с возможными перевыборами (disconnect/restart/leadership transfer):
-	// 2*_maxElectionTimeout + _preVoteRound + DefaultApplyBatchInterval + запас = 2830 мс.
+	// _commitBudgetAfterFailover учитывает время на перевыборы, предварительное
+	// голосование и применение записей после смены лидера.
 	_commitBudgetAfterFailover = 2*_maxElectionTimeout + _preVoteRound + DefaultApplyBatchInterval + _failoverBudgetMargin
 
-	// _leaderElectionBudget — бюджет ожидания выборов лидера
-	// (§9 architecture.md): 2*_maxElectionTimeout + _preVoteRound = 2580 мс.
-	// Применяется CheckSingleLeader вместо прежнего необоснованного
-	// окна 8×150ms = 1.2s.
+	// _leaderElectionBudget — время на два интервала выборов и раунд
+	// предварительного голосования.
 	_leaderElectionBudget = 2*_maxElectionTimeout + _preVoteRound
 
-	// _singleLeaderBudget — бюджет схождения кластера к единственному лидеру.
-	// Два независимых worst-case: выборы (_leaderElectionBudget) и задержка
-	// step-down призрачного лидера прежнего терма, ограниченная потолком
-	// задержки повторов репликации (_minReplicationBackoff):
-	// 2580ms + 1000ms = 3580ms.
+	// _singleLeaderBudget даёт время на выборы и повторную отправку записей,
+	// чтобы прежний лидер успел узнать о новом терме.
 	_singleLeaderBudget = _leaderElectionBudget + _minReplicationBackoff
 
-	// _snapshotConvergenceBudget — бюджет схождения снимка к вершине журнала.
-	// Вывод при интервале снимков, заданном тестом (например, 50 мс):
-	// после возврата последнего Apply машина состояний догоняет журнал
-	// не позднее чем за DefaultApplyBatchInterval (50 мс), а ближайший тик цикла
-	// снимков создаёт снимок с индексом машины состояний; худший случай —
-	// DefaultApplyBatchInterval + 2*snapshotInterval = 150 мс при интервале 50 мс.
-	// Значение берётся равным _commitBudgetSteady = 2.2 с: тот же способ
-	// вывода из констант, запас более чем 14-кратный, отдельная константа
-	// с литералом не вводится.
+	// _snapshotConvergenceBudget — время ожидания снимка, включающего
+	// последнюю запись журнала. Оно учитывает задержку применения записей
+	// и ожидание очередного снимка.
 	_snapshotConvergenceBudget = _commitBudgetSteady
 
-	// _pollInterval — интервал опроса condition-wait примитивов
-	// (Poll interval модели §9 architecture.md: 5–10ms). Не зависит
-	// от бюджета ожидания.
+	// _pollInterval — интервал между повторными проверками условия.
 	_pollInterval = 10 * time.Millisecond
 )
 
-// testTimerConfig возвращает тестовый временной профиль узла:
-// база перевыборов _testReelectionTimeout и штатные пульс/тикер/батч.
-// Применяется к узлам Harness и snapshotHarness при создании и перезапуске
-// до закрытия канала готовности.
+// testTimerConfig задаёт для стенда интервал перевыборов _testReelectionTimeout.
+// Остальные временные параметры сохраняют значения по умолчанию.
 func testTimerConfig() TimerConfig {
 	return TimerConfig{
 		ApplyBatch: DefaultApplyBatchInterval,
@@ -99,22 +75,13 @@ func init() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
 }
 
-// Harness — тестовый стенд для unit-тестирования Raft.
-// Использует InmemTransport вместо TCP, не открывает порты.
+// Harness — тестовый стенд Raft. Узлы обмениваются сообщениями через
+// InmemTransport без открытия сетевых портов.
 //
-// Владение состоянием: поля commits, connected и
-// alive защищены h.mu — и читатели, и писатели работают короткими
-// критическими секциями. Инвариант границ: h.mu НИКОГДА не
-// удерживается через блокирующие операции жизненного цикла — cm.Stop(),
-// transport.Close(), close(commitChans[i]), join коллекторов, а также
-// через вызовы cm.Report() (значения connected/alive снимаются под
-// h.mu, опрос CM выполняется вне её).
-//
-// Конвенция wait/assert (§8 architecture.md,): предикаты wait
-// (committedOn, cond и diag в waitFor) исполняются с УЖЕ удерживаемой
-// h.mu; assert-функции CheckCommitted/CheckCommittedN/CheckNotCommitted
-// берут h.mu сами — их вызов под удерживаемой h.mu запрещён
-// (h.mu нереентерабельна).
+// Мьютекс h.mu защищает commits, connected и alive. Перед остановкой
+// узлов, работой с транспортом и вызовом Report его освобождают.
+// Функции cond и diag в waitFor выполняются под h.mu, а методы
+// CheckCommitted, CheckCommittedN и CheckNotCommitted захватывают его сами.
 type Harness struct {
 	mu sync.Mutex
 
@@ -160,29 +127,21 @@ type Harness struct {
 	t *testing.T
 }
 
-// HarnessOption — опция конфигурации узлов Harness. Применяется к
-// каждому созданному ConsensusModule ДО close(ready), т.е. до старта
-// фоновых горутин (конфигурация — до старта, без изменений после запуска).
-// Поддерживает кластерное применение.
+// HarnessOption настраивает узел после создания и до закрытия канала ready.
 type HarnessOption func(cm *ConsensusModule)
 
-// DisablePreVote — опция Harness: отключение Pre-Vote на узле
-// (preVoteDisabled=true до старта горутин). При передаче в
-// NewHarnessWithOptions применяется ко всем узлам кластера.
+// DisablePreVote отключает предварительное голосование на всех узлах стенда.
 func DisablePreVote() HarnessOption {
 	return func(cm *ConsensusModule) { cm.preVoteDisabled = true }
 }
 
-// NewHarness создаёт новую тестовую запряжку,
-// инициализированную n серверами, соединёнными друг с другом
-// через InmemTransport.
+// NewHarness создаёт стенд из n узлов, соединённых через InmemTransport.
 func NewHarness(t *testing.T, n int) *Harness {
 	return NewHarnessWithOptions(t, n)
 }
 
-// NewHarnessWithOptions создаёт Harness с опциями opts, применяемыми
-// к каждому узлу после конструктора, запустившего фоновые горутины,
-// и до close(ready).
+// NewHarnessWithOptions создаёт стенд и применяет настройки opts
+// к каждому узлу до закрытия общего канала готовности.
 func NewHarnessWithOptions(t *testing.T, n int, opts ...HarnessOption) *Harness {
 	cluster := make([]*ConsensusModule, n)
 	transports := make([]*transp.InmemTransport, n)
@@ -219,14 +178,14 @@ func NewHarnessWithOptions(t *testing.T, n int, opts ...HarnessOption) *Harness 
 
 		storage[i] = store.NewMapStorage()
 		commitChans[i] = make(chan CommitEntry)
-		cluster[i] = NewConsensusModule(
+		cluster[i] = newAtomicTestCM(t,
 			i, peerIds, transports[i],
 			storage[i], NewCommitChannelFSM(commitChans[i]), ready,
 		)
 		// Тестовый временной профиль применяется после конструктора (до
 		// пользовательских HarnessOption) и до close(ready); setter владеет
-		// cm.mu в одной функции. Узлы работают на тестовой базе независимо
-		// от продуктового умолчания.
+		// cm.mu в одной функции.
+		// Узлы работают на тестовой базе независимо от умолчания.
 		cluster[i].setTimerConfig(testTimerConfig())
 		// Опции применяются после конструктора (фоновые горутины узла уже
 		// запущены) и до close(ready); никаких изменений после запуска.
@@ -256,19 +215,10 @@ func NewHarnessWithOptions(t *testing.T, n int, opts ...HarnessOption) *Harness 
 	return h
 }
 
-// Shutdown останавливает все серверы в тестовом окружении.
-// Идемпотентен — повторные вызовы безопасны.
-//
-// Последовательность: cm.Stop() (join) →
-// transports[i].Close() → close(commitChans[i]) → join коллекторов.
-// Контракт порядка: transport.Close() выполняется до или одновременно
-// с join горутин CM — фактически сразу после Stop(), поэтому
-// отправители RPC не могут блокироваться навсегда.
-// Инвариант границ критических секций h.mu: h.mu удерживается
-// только короткими секциями над полями Harness и НИКОГДА не удерживается
-// через cm.Stop(), transport.Close(), close(commitChans[i]) и join
-// коллекторов (цикл h.mu → join runFSM → Apply в канал → collectCommits
-// ждёт h.mu = вечный deadlock).
+// Shutdown останавливает работающие узлы. Для каждого узла метод ждёт
+// завершения его горутин, затем закрывает транспорт и канал фиксации.
+// После закрытия всех каналов метод ждёт завершения сборщиков записей.
+// Ожидание проходит без удержания h.mu. Повторные вызовы безопасны.
 func (h *Harness) Shutdown() {
 	h.shutdownOnce.Do(func() {
 		for i := 0; i < h.n; i++ {
@@ -293,11 +243,8 @@ func (h *Harness) Shutdown() {
 	})
 }
 
-// DisconnectPeer отключает сервер от всех остальных серверов кластера
-// через разрыв логического соединения в InmemTransport.
-//
-// Изменение connected — короткой секцией h.mu: операции над
-// транспортами выполняются вне блокировки.
+// DisconnectPeer разрывает соединения узла со всеми соседями.
+// Состояние connected изменяется под h.mu, соединения закрываются вне блокировки.
 func (h *Harness) DisconnectPeer(id int) {
 	tlog("Disconnect %d", id)
 	h.transports[id].DisconnectAll()
@@ -311,14 +258,8 @@ func (h *Harness) DisconnectPeer(id int) {
 	h.mu.Unlock()
 }
 
-// ReconnectPeer повторно подключает сервер к остальным живым серверам
-// кластера, логически подключённым в этот момент. Сервер, отключённый
-// отдельным вызовом DisconnectPeer, остаётся изолированным: восстановление
-// связи с ним нарушило бы учёт connected и делало бы «отключённый» узел
-// участником кворума.
-//
-// Значения alive и connected снимаются под h.mu до работы с транспортами;
-// изменение connected — отдельной короткой секцией.
+// ReconnectPeer восстанавливает связь узла с работающими и подключёнными
+// соседями. Узлы, отключённые отдельно, остаются изолированными.
 func (h *Harness) ReconnectPeer(id int) {
 	tlog("Reconnect %d", id)
 	alive := h.aliveSnapshot()
@@ -334,8 +275,7 @@ func (h *Harness) ReconnectPeer(id int) {
 	h.mu.Unlock()
 }
 
-// aliveSnapshot возвращает копию среза alive, снятую под h.mu.
-// Контракт: вызывается БЕЗ удерживаемой h.mu.
+// aliveSnapshot возвращает копию alive. Метод сам захватывает h.mu.
 func (h *Harness) aliveSnapshot() []bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -344,8 +284,7 @@ func (h *Harness) aliveSnapshot() []bool {
 	return out
 }
 
-// connectedSnapshot возвращает копию среза connected, снятую под h.mu.
-// Контракт: вызывается БЕЗ удерживаемой h.mu.
+// connectedSnapshot возвращает копию connected. Метод сам захватывает h.mu.
 func (h *Harness) connectedSnapshot() []bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -354,16 +293,10 @@ func (h *Harness) connectedSnapshot() []bool {
 	return out
 }
 
-// CrashPeer «аварийно завершает работу» сервера, отключая его
-// и останавливая CM. Хранилище сохраняется.
-//
-// Quiesce-барьер: канал commitChans[id] пересоздаётся
-// per-incarnation под владением Harness — закрытие старого канала → join
-// коллектора старой incarnation → новый канал → новый коллектор → очистка
-// h.commits[id] под h.mu после join. Инвариант: в момент возврата ни одна
-// горутина не держит ссылку на старый канал, h.commits[id] пуст и остаётся
-// пустым. Инвариант границ h.mu: блокирующие операции жизненного цикла
-// выполняются ВНЕ h.mu.
+// CrashPeer имитирует сбой узла, сохраняя его хранилище.
+// После остановки узла метод закрывает канал фиксации и ждёт завершения
+// сборщика без удержания h.mu. Затем создаёт новый канал, запускает
+// сборщик и очищает h.commits[id] до перезапуска узла.
 func (h *Harness) CrashPeer(id int) {
 	tlog("Crash %d", id)
 	h.DisconnectPeer(id)
@@ -390,17 +323,8 @@ func (h *Harness) CrashPeer(id int) {
 	h.mu.Unlock()
 }
 
-// RestartPeer «перезапускает» сервер, создавая новый CM и InmemTransport.
-//
-// Инвариант связности: рестарт НЕ восстанавливает логически разорванные
-// связи — h.connected является единственным источником истины о связности;
-// новый транспорт соединяется только с узлами alive[j] && connected[j].
-// Сам перезапускаемый узел возвращается в кластер подключённым
-// (connected[id] = true): он был аварийно остановлен (CrashPeer
-// отключает его), а не разделён перегородкой.
-//
-// Значения alive и connected снимаются под h.mu; создание CM, подключение
-// транспортов и ready-wait выполняются вне блокировки.
+// RestartPeer перезапускает узел с сохранёнными данными и новым транспортом.
+// Узел подключается только к работающим соседям, которые не были изолированы.
 func (h *Harness) RestartPeer(id int) {
 	h.mu.Lock()
 	alive := make([]bool, h.n)
@@ -435,7 +359,7 @@ func (h *Harness) RestartPeer(id int) {
 		}
 	}
 
-	h.cluster[id] = NewConsensusModule(
+	h.cluster[id] = newAtomicTestCM(h.t,
 		id, peerIds, h.transports[id],
 		h.storage[id], NewCommitChannelFSM(h.commitChans[id]), ready,
 	)
@@ -450,13 +374,8 @@ func (h *Harness) RestartPeer(id int) {
 	h.waitForPeerReady(id)
 }
 
-// waitForPeerReady ожидает готовность перезапущенного узла: CM отвечает
-// на Report() (CM создан и restore завершён синхронно в конструкторе)
-// и транспорт узла подключён ко всем соседям, с которыми связь ожидается
-// (alive && connected — разрыв с логически отключённым соседом не является
-// неготовностью, иначе ожидание тянулось бы до исчерпания бюджета).
-// Бюджет — _commitBudgetSteady (условия обычно истинны сразу — опрос
-// немедленный).
+// waitForPeerReady ждёт, пока Report вернёт идентификатор перезапущенного
+// узла и восстановится связь со всеми работающими подключёнными соседями.
 func (h *Harness) waitForPeerReady(id int) {
 	h.t.Helper()
 	deadline := time.Now().Add(_commitBudgetSteady)
@@ -488,41 +407,28 @@ func (h *Harness) waitForPeerReady(id int) {
 	h.t.Fatalf("restarted peer %d did not become ready within %v", id, _commitBudgetSteady)
 }
 
-// PeerDropCallsAfterN — больше не поддерживается (RPCProxy удалён).
-// Метод сохранён для совместимости, но не выполняет никаких действий.
+// PeerDropCallsAfterN сохранён для совместимости и не влияет на доставку RPC.
 func (h *Harness) PeerDropCallsAfterN(id int, n int) {
 	tlog("peer %d drop calls after %d (no-op)", id, n)
 }
 
-// PeerDontDropCalls — больше не поддерживается (RPCProxy удалён).
+// PeerDontDropCalls сохранён для совместимости и не влияет на доставку RPC.
 func (h *Harness) PeerDontDropCalls(id int) {
 	tlog("peer %d don't drop calls (no-op)", id)
 }
 
-// CheckSingleLeader проверяет инвариант Election Safety: не более одного
-// лидера в пределах одного терма. Два подключённых узла в состоянии Leader
-// с одинаковым термом — немедленный фатальный отказ (нарушение инварианта
-// Raft при любом порядке снятия состояний: каждое наблюдение означает
-// состоявшуюся победу в этом терме). Два лидера в разных термах —
-// допустимое переходное состояние: изолированный лидер прежнего терма не
-// имеет кворума, ничего не фиксирует и уходит в step-down только при первом
-// контакте с большим термом, который откладывается задержкой повторов
-// репликации до _minReplicationBackoff; опрос продолжается до схождения.
-//
-// Бюджет — _singleLeaderBudget = _leaderElectionBudget + _minReplicationBackoff
-// (два независимых worst-case: выборы и step-down призрачного лидера).
-// Значения connected снимаются под h.mu, Report() опрашивается вне
-// блокировки (инвариант границ). По исчерпании бюджета (ноль лидеров либо
-// сохраняющаяся множественность) — фатальный отказ со структурированной
-// диагностикой nodeStates() (id, роль, терм, connected, alive).
+// CheckSingleLeader ждёт, пока среди подключённых узлов останется один
+// лидер, и возвращает его идентификатор и терм. Два лидера в одном терме
+// означают ошибку теста. Если термы различаются, опрос продолжается
+// в пределах _singleLeaderBudget. Прежний лидер может стать ведомым,
+// узнав о большем терме или потеряв связь с кворумом.
 func (h *Harness) CheckSingleLeader() (int, int) {
 	h.t.Helper()
 	return h.waitSingleLeader(_singleLeaderBudget)
 }
 
-// waitSingleLeader — общая логика опроса для CheckSingleLeader и
-// WaitForSingleLeader: схождение к ровно одному лидеру в пределах бюджета.
-// Семантика множественности — term-aware (см. CheckSingleLeader).
+// waitSingleLeader возвращает идентификатор и терм единственного лидера.
+// При ошибке опроса завершает тест и выводит состояние узлов.
 func (h *Harness) waitSingleLeader(budget time.Duration) (int, int) {
 	h.t.Helper()
 	id, term, err := h.pollSingleLeader(budget)
@@ -532,9 +438,9 @@ func (h *Harness) waitSingleLeader(budget time.Duration) (int, int) {
 	return id, term
 }
 
-// pollSingleLeader — non-fatal ядро waitSingleLeader: возвращает лидера
-// и его терм либо ошибку (нарушение Election Safety либо исчерпание
-// бюджета). Используется напрямую в юнит-тестах харнесса.
+// pollSingleLeader возвращает идентификатор и терм единственного лидера.
+// Если обнаружены два лидера в одном терме или время ожидания истекло,
+// возвращает ошибку.
 func (h *Harness) pollSingleLeader(budget time.Duration) (int, int, error) {
 	deadline := time.Now().Add(budget)
 	for {
@@ -580,10 +486,9 @@ func (h *Harness) pollSingleLeader(budget time.Duration) (int, int, error) {
 	)
 }
 
-// nodeStates возвращает строку состояния всех узлов (id, state, term,
-// connected/alive) для диагностики при исчерпании бюджета ожидания.
-// Контракт: вызывается БЕЗ удерживаемой h.mu (внутри снимает её на
-// время чтения connected/alive и опрашивает CM вне блокировки).
+// nodeStates сообщает для каждого узла, работает ли он, подключён ли
+// к кластеру, каков его терм и считает ли он себя лидером.
+// Метод освобождает h.mu перед вызовами Report.
 func (h *Harness) nodeStates() string {
 	connected := h.connectedSnapshot()
 	alive := h.aliveSnapshot()
@@ -608,21 +513,15 @@ func (h *Harness) nodeStates() string {
 	return sb.String()
 }
 
-// WaitForSingleLeader ждёт, пока среди подключённых узлов останется ровно
-// один лидер, и возвращает его ID и term. Отличие от CheckSingleLeader —
-// только явный бюджет ожидания: обе функции пользуются одной term-aware
-// логикой опроса (Election Safety: два лидера в одном терме — немедленный
-// фатальный отказ; в разных термах — переходное состояние, шаг-down
-// изолированного лидера откладывается задержкой повторов репликации
-// до _minReplicationBackoff). По исчерпании бюджета — фатальный отказ
-// с диагностикой nodeStates(), без повторного прохода по бюджету.
+// WaitForSingleLeader выполняет проверку CheckSingleLeader с заданным
+// временем ожидания и возвращает идентификатор лидера и его терм.
 func (h *Harness) WaitForSingleLeader(timeout time.Duration) (int, int) {
 	h.t.Helper()
 	return h.waitSingleLeader(timeout)
 }
 
-// GetTerm возвращает текущий term указанного сервера.
-// Используется в тестах для проверки стабильности term при Pre-Vote.
+// GetTerm возвращает текущий терм узла или −1, если идентификатор
+// в ответе Report не совпадает с serverID.
 func (h *Harness) GetTerm(serverID int) int {
 	id, term, _ := h.cluster[serverID].Report()
 	if id != serverID {
@@ -647,22 +546,13 @@ func (h *Harness) CheckNoLeader() {
 	}
 }
 
-// waitFor опрашивает предикат cond с интервалом _pollInterval, пока он
-// не станет истинным либо не истечёт budget.
+// waitFor периодически проверяет условие cond. Если время ожидания
+// истекло, возвращает ошибку с описанием условия и состоянием узлов.
+// Дополнительные сведения собирает diag, если эта функция задана.
 //
-// Контракт блокировки (§8 architecture.md,,): cond и diag
-// вызываются с УЖЕ удерживаемой h.mu — waitFor захватывает h.mu перед
-// каждым вычислением и освобождает сразу после. Поэтому cond/diag не
-// должны вызывать функции, самостоятельно берущие h.mu (CheckCommitted,
-// CheckCommittedN, CheckNotCommitted, *Snapshot) — h.mu нереентерабельна,
-// нарушение даёт немедленное зависание. Вызывать waitFor следует
-// БЕЗ удерживаемой h.mu.
-//
-// desc описывает ожидаемое состояние; diag (может быть nil) строит
-// расширенную диагностику и вызывается только при timeout — happy path
-// не несёт издержек. Возвращает nil при успехе, иначе ошибку с
-// диагностикой (§21 architecture.md); решение о t.Errorf/t.Fatalf
-// принимает вызывающий.
+// Вызывающий код должен освободить h.mu до вызова waitFor.
+// Функции cond и diag выполняются под h.mu и не должны захватывать
+// этот мьютекс повторно.
 func (h *Harness) waitFor(desc string, budget time.Duration, cond func() bool, diag func() string) error {
 	var diagCond func() string
 	if diag != nil {
@@ -681,26 +571,15 @@ func (h *Harness) waitFor(desc string, budget time.Duration, cond func() bool, d
 	if err == nil {
 		return nil
 	}
-	// Хвост nodeStates() — часть контракта диагностики waitFor (волна 1);
+	// Хвост nodeStates() — часть контракта диагностики waitFor;
 	// вызывается без удерживаемой h.mu.
 	return fmt.Errorf("%s\n  %s", err, h.nodeStates())
 }
 
-// waitCond опрашивает предикат cond с интервалом _pollInterval, пока он
-// не станет истинным либо не истечёт budget; возвращает nil при успехе,
-// иначе ошибку с бюджетом, описанием и деталями diag.
-//
-// Тестовая инфраструктура по назначению. Файл harness_test.go размещён вне
-// _test-сборки по историческим причинам (внешние потребители харнесса
-// живут в других пакетах) и компилируется в обычную сборку пакета raft,
-// поэтому waitCond попадает в production-бинарники как неиспользуемый код;
-// применять её в production-коде не предполагается.
-//
-// waitCond не берёт никаких блокировок: захват мьютексов, необходимых
-// cond и diag (например cm.mu), — ответственность вызывающего. Проверка
-// cond выполняется до первой паузы: условие, истинное сразу, возвращает
-// nil немедленно. diag может быть nil и вызывается только при исчерпании
-// бюджета (happy path не несёт издержек).
+// waitCond проверяет cond сразу и затем с интервалом _pollInterval.
+// Возвращает nil при выполнении условия. Если время истекло, возвращает
+// ошибку с описанием условия и результатом diag, если функция задана.
+// Функции cond и diag сами обеспечивают необходимую синхронизацию.
 func waitCond(desc string, budget time.Duration, cond func() bool, diag func() string) error {
 	deadline := time.Now().Add(budget)
 	for {
@@ -723,16 +602,16 @@ func waitCond(desc string, budget time.Duration, cond func() bool, diag func() s
 	)
 }
 
-// intCommandBytes кодирует числовой идентификатор команды тестового
-// приспособления в байты фиксации: CommitEntry.Data имеет тип []byte.
+// intCommandBytes кодирует номер команды для CommitEntry.Data
+// восемью байтами, начиная со старшего.
 func intCommandBytes(cmd int) []byte {
 	b := make([]byte, 8)
 	binary.BigEndian.PutUint64(b, uint64(cmd))
 	return b
 }
 
-// intCommandValue декодирует числовой идентификатор команды из байтов
-// фиксации; неканоническая длина — ошибка приспособления.
+// intCommandValue восстанавливает номер команды из восьми байтов.
+// При другой длине данных завершает тест с ошибкой.
 func intCommandValue(t testing.TB, data []byte) int {
 	t.Helper()
 	if len(data) != 8 {
@@ -741,19 +620,12 @@ func intCommandValue(t testing.TB, data []byte) int {
 	return int(binary.BigEndian.Uint64(data))
 }
 
-// committedOn возвращает (nc, converged):
-//   - nc — число подключённых узлов, у которых команда cmd присутствует
-//     в h.commits (в любой позиции);
-//   - converged == true, когда выполнены предусловия CheckCommitted:
-//     у всех подключённых узлов равные длины commits И запись cmd
-//     находится у них на одной и той же позиции с одинаковым Index.
+// committedOn возвращает число подключённых узлов, зафиксировавших cmd.
+// Признак converged истинен, если списки фиксации всех подключённых узлов
+// имеют равную длину и содержат cmd на одной позиции с одинаковым
+// индексом журнала.
 //
-// Предикат non-fatal (не вызывает t.Error*/t.Fatal*) и по построению
-// НЕ слабее assert'а CheckCommitted: узел, «ушедший вперёд» по commits,
-// удерживает converged == false, поэтому ожидание не может завершиться раньше,
-// чем assert станет выполнимым.
-//
-// Контракт: h.mu must be held.
+// Требует удержания h.mu.
 func (h *Harness) committedOn(cmd int) (nc int, converged bool) {
 	commitsLen := -1
 	lenEqual := true
@@ -804,19 +676,11 @@ func (h *Harness) committedOn(cmd int) (nc int, converged bool) {
 	return nc, false
 }
 
-// commitValuesOn возвращает (nc, lengthsConverged):
-//   - nc — число подключённых узлов, у которых команда cmd присутствует
-//     в h.commits (в любой позиции);
-//   - lengthsConverged == true, когда у всех подключённых узлов равные
-//     длины списков фиксации.
+// commitValuesOn возвращает число подключённых узлов, зафиксировавших
+// cmd, и признак равенства длин списков фиксации. Позиции команды
+// и индексы журнала могут различаться.
 //
-// В отличие от committedOn, не требует одинаковой позиции/Index записи:
-// после перевыборов предыстории журналов могут расходиться (перезапись
-// незафиксированного хвоста), и для проверки восстановления достаточно
-// наличия команды по значению. Предикат non-fatal (не вызывает
-// t.Error*/t.Fatal*).
-//
-// Контракт: h.mu must be held.
+// Требует удержания h.mu.
 func (h *Harness) commitValuesOn(cmd int) (nc int, lengthsConverged bool) {
 	commitsLen := -1
 	lengthsEqual := true
@@ -842,12 +706,8 @@ func (h *Harness) commitValuesOn(cmd int) (nc int, lengthsConverged bool) {
 	return nc, lengthsEqual
 }
 
-// checkCommittedValues утверждает наличие команды cmd по значению на
-// каждом подключённом узле, не требуя одинаковой позиции/Index записи
-// (см. commitValuesOn). Чистый assert БЕЗ ожидания: вызывается после
-// wait по commitValuesOn, когда cmd уже присутствует на всех
-// подключённых узлах; наличие монотонно, поэтому assert не гоняется с
-// коллектором.
+// checkCommittedValues проверяет без ожидания, что есть подключённые узлы
+// и каждый из них зафиксировал cmd. Позиция и индекс записи не учитываются.
 func (h *Harness) checkCommittedValues(cmd int) {
 	h.t.Helper()
 	h.mu.Lock()
@@ -875,7 +735,7 @@ func (h *Harness) checkCommittedValues(cmd int) {
 }
 
 // commitsDiag возвращает строку состояния h.commits для диагностики.
-// Контракт: h.mu must be held.
+// Требует удержания h.mu.
 func (h *Harness) commitsDiag() string {
 	var sb strings.Builder
 	sb.WriteString("commits:")
@@ -888,17 +748,13 @@ func (h *Harness) commitsDiag() string {
 	return sb.String()
 }
 
-// CheckCommitted проверяет, что команда cmd зафиксирована на всех
-// подключённых серверах с одинаковым индексом.
+// CheckCommitted проверяет, что все подключённые узлы зафиксировали cmd
+// на одной позиции с одинаковым индексом журнала. Возвращает число
+// этих узлов и индекс записи.
 //
-// Контракт: это чистый assert БЕЗ ожидания. Future команды разрешается
-// в applySingle сразу после того, как коллектор принял значение из
-// небуферизованного канала фиксации, но ДО захвата h.mu и записи
-// в h.commits — поэтому возврат SubmitToServer/future.Error() ещё не
-// гарантирует видимости записи. Применять CheckCommitted к условию,
-// удовлетворяемому асинхронно относительно возврата SubmitToServer,
-// запрещено; корректная схема — wait (WaitForCommit /
-// WaitForCommitBudget / WaitForCommitAll) затем assert.
+// Метод не ждёт поступления записей. После возврата SubmitToServer
+// сборщик ещё может не успеть обновить h.commits. Для ожидания
+// и последующей проверки используйте WaitForCommit.
 func (h *Harness) CheckCommitted(cmd int) (nc int, index int) {
 	h.t.Helper()
 	h.mu.Lock()
@@ -952,10 +808,8 @@ func (h *Harness) CheckCommitted(cmd int) (nc int, index int) {
 	return -1, -1
 }
 
-// CheckCommittedN проверяет, что команда cmd зафиксирована на n серверах.
-//
-// Контракт: чистый assert БЕЗ ожидания (см. CheckCommitted) — требуется
-// предшествующий wait по той же команде.
+// CheckCommittedN выполняет проверку CheckCommitted без ожидания
+// и сверяет число узлов, зафиксировавших cmd, с n.
 func (h *Harness) CheckCommittedN(cmd int, n int) {
 	h.t.Helper()
 	nc, _ := h.CheckCommitted(cmd)
@@ -964,25 +818,16 @@ func (h *Harness) CheckCommittedN(cmd int, n int) {
 	}
 }
 
-// WaitForCommit ждёт сходимости фиксации команды cmd минимум на n
-// подключённых серверах и затем проверяет фиксацию assert'ом
-// CheckCommittedN.
-//
-// Бюджет по умолчанию — _commitBudgetAfterFailover: сценарий вызова
-// может содержать перевыборы. Для сценариев с заведомо устоявшимся
-// лидером используйте WaitForCommitBudget(cmd, n, _commitBudgetSteady).
+// WaitForCommit ждёт согласованной фиксации cmd на подключённых узлах
+// и проверяет, что их ровно n. Время ожидания учитывает возможные перевыборы.
 func (h *Harness) WaitForCommit(cmd int, n int) {
 	h.t.Helper()
 	h.WaitForCommitBudget(cmd, n, _commitBudgetAfterFailover)
 }
 
-// WaitForCommitBudget — WaitForCommit с явным бюджетом ожидания
-// (_commitBudgetSteady / _commitBudgetAfterFailover —).
-//
-// Схема (§8 architecture.md): wait по предикату сходимости committedOn
-// (под h.mu) → assert CheckCommittedN (без h.mu). Раннего return без
-// assert'а нет — assert выполняется и при успешном ожидании, и при
-// исчерпании бюджета (ожидание не слабее assert'а).
+// WaitForCommitBudget ждёт согласованной фиксации cmd как минимум
+// на n подключённых узлах в течение заданного времени. Затем вызывает
+// CheckCommittedN для проверки точного числа узлов, даже если время истекло.
 func (h *Harness) WaitForCommitBudget(cmd int, n int, budget time.Duration) {
 	h.t.Helper()
 	desc := fmt.Sprintf("cmd=%d committed on >=%d connected peers (converged)", cmd, n)
@@ -1001,10 +846,8 @@ func (h *Harness) WaitForCommitBudget(cmd int, n int, budget time.Duration) {
 	h.CheckCommittedN(cmd, n)
 }
 
-// WaitForCommitAll ждёт сходимости фиксации команды cmd на всех
-// подключённых серверах и проверяет фиксацию assert'ом CheckCommitted.
-// Предикат сходимости — тот же committedOn (равные длины commits,
-// одинаковая позиция и Index записи).
+// WaitForCommitAll ждёт согласованной фиксации cmd на всех подключённых
+// узлах, затем вызывает CheckCommitted.
 func (h *Harness) WaitForCommitAll(cmd int, timeout time.Duration) {
 	h.t.Helper()
 	desc := fmt.Sprintf("cmd=%d committed on all connected peers (converged)", cmd)
@@ -1028,29 +871,17 @@ func (h *Harness) WaitForCommitAll(cmd int, timeout time.Duration) {
 	h.CheckCommitted(cmd)
 }
 
-// WaitForCommitConvergedValues ждёт, пока списки фиксации подключённых
-// узлов не сойдутся по длине и команда cmd не появится минимум на n
-// подключённых узлах, затем утверждает наличие cmd по значению на всех
-// подключённых узлах.
-//
-// В отличие от WaitForCommit, не требует одинаковой позиции/Index записи:
-// после перевыборов предыстории журналов могут расходиться (перезапись
-// незафиксированного хвоста), и это требование невыполнимо; для проверки
-// восстановления достаточно наличия команды по значению.
-//
-// Бюджет по умолчанию — _commitBudgetAfterFailover.
+// WaitForCommitConvergedValues ждёт, пока списки фиксации сравняются
+// по длине и cmd появится хотя бы на n подключённых узлах. Затем проверяет
+// наличие cmd на каждом подключённом узле независимо от позиции и индекса.
 func (h *Harness) WaitForCommitConvergedValues(cmd int, n int) {
 	h.t.Helper()
 	h.WaitForCommitConvergedValuesBudget(cmd, n, _commitBudgetAfterFailover)
 }
 
-// WaitForCommitConvergedValuesBudget — WaitForCommitConvergedValues
-// с явным бюджетом ожидания.
-//
-// Схема: wait по предикату commitValuesOn (равные длины и наличие cmd
-// на >= n узлах) под h.mu → assert checkCommittedValues (без h.mu).
-// Наличие cmd монотонно, поэтому assert выполняется и при успешном
-// ожидании, и при исчерпании бюджета (ожидание не слабее assert'а).
+// WaitForCommitConvergedValuesBudget выполняет ту же проверку, что и
+// WaitForCommitConvergedValues, с заданным временем ожидания.
+// Итоговая проверка выполняется и по истечении этого времени.
 func (h *Harness) WaitForCommitConvergedValuesBudget(cmd int, n int, budget time.Duration) {
 	h.t.Helper()
 	desc := fmt.Sprintf("cmd=%d present on >=%d connected peers (converged lengths)", cmd, n)
@@ -1068,13 +899,9 @@ func (h *Harness) WaitForCommitConvergedValuesBudget(cmd int, n int, budget time
 	h.checkCommittedValues(cmd)
 }
 
-// waitForSuffrage ждёт, пока узел observerID не увидит в своей последней
-// конфигурации сервер target с правом голоса suffrage — наблюдаемый признак
-// того, что изменение членства дошло до этого узла и применено.
-//
-// Примитив не-commit ожидания: ConfigurationFuture, возвращаемый
-// GetConfiguration, доступен на любом узле (снимок configurations.latest
-// под cm.mu), поэтому h.mu не участвует.
+// waitForSuffrage ждёт, пока в конфигурации узла observerID право голоса
+// узла target будет соответствовать suffrage. Возвращаемая GetConfiguration
+// конфигурация может быть ещё не зафиксирована.
 func (h *Harness) waitForSuffrage(observerID int, target ServerID, suffrage ServerSuffrage, budget time.Duration) {
 	h.t.Helper()
 	deadline := time.Now().Add(budget)
@@ -1097,14 +924,8 @@ func (h *Harness) waitForSuffrage(observerID int, target ServerID, suffrage Serv
 	)
 }
 
-// waitForIsolated ждёт, пока изоляция узла id фактически вступит в силу:
-// транспорт id не видит ни одного другого живого узла и ни один живой
-// узел не видит id.
-//
-// Примитив не-commit ожидания (§8 architecture.md, группа B):
-// заменяет фиксированный sleep после DisconnectPeer. Условие наблюдаемо
-// напрямую (состояние InmemTransport), поэтому ожидание, как правило,
-// завершается на первом опросе.
+// waitForIsolated ждёт разрыва связи в обоих направлениях между
+// узлом id и каждым другим работающим узлом.
 func (h *Harness) waitForIsolated(id int, budget time.Duration) {
 	h.t.Helper()
 	deadline := time.Now().Add(budget)
@@ -1136,14 +957,8 @@ func (h *Harness) waitForIsolated(id int, budget time.Duration) {
 	)
 }
 
-// applyInflightCount возвращает число future в leaderState.inflight
-// узла id — записей, отправленных в журнал лидера и ещё не
-// применённых к FSM. Читается под cm.mu; h.mu не участвует.
-//
-// Используется как база отсчёта для waitForApplyInflight: у только что
-// избранного лидера в inflight может оставаться собственная noop-запись,
-// поэтому «inflight непусто» само по себе не означает, что до лидерского
-// цикла дошла именно команда теста.
+// applyInflightCount возвращает число записей в leaderState.inflight
+// узла id. У нового лидера в это число может входить запись LogNoop.
 func (h *Harness) applyInflightCount(id int) int {
 	cm := h.cluster[id]
 	cm.mu.Lock()
@@ -1151,14 +966,9 @@ func (h *Harness) applyInflightCount(id int) int {
 	return len(cm.leaderState.inflight)
 }
 
-// waitForApplyInflight ждёт, пока число future в leaderState.inflight
-// узла id не достигнет want — т.е. отправленный Apply дошёл до
-// лидерского цикла и ожидает фиксации.
-//
-// Примитив не-commit ожидания (§8 architecture.md,): состояние
-// читается под cm.mu, h.mu не участвует — вложенных блокировок нет.
-// Порог want задаётся вызывающим как applyInflightCount(id) + N,
-// снятый ДО вызова Apply.
+// waitForApplyInflight ждёт, пока в leaderState.inflight узла id
+// будет хотя бы want записей. При выборе порога учитывают число
+// записей, уже находившихся там до вызова Apply.
 func (h *Harness) waitForApplyInflight(id int, want int, budget time.Duration) {
 	h.t.Helper()
 	deadline := time.Now().Add(budget)
@@ -1188,7 +998,6 @@ func (h *Harness) lastLogIndex(id int) int {
 }
 
 // readTimerConfig возвращает временные параметры узла id под cm.mu.
-// Блокировка снимается в той же функции (Lock/defer Unlock).
 func (h *Harness) readTimerConfig(id int) (reelection, heartbeat, ticker, applyBatch time.Duration) {
 	cm := h.cluster[id]
 	cm.mu.Lock()
@@ -1196,10 +1005,8 @@ func (h *Harness) readTimerConfig(id int) (reelection, heartbeat, ticker, applyB
 	return cm.reelectionTimeout, cm.heartbeatTimeout, cm.tickerTimeout, cm.applyBatchInterval
 }
 
-// waitForLastLogIndex ждёт, пока журнал узла id не дорастёт до индекса want:
-// команда, отправленная клиентом, дошла до лидерского цикла и записана
-// в журнал. Барьер не зависит от скорости применения к машине состояний,
-// в отличие от ожидания непустой очереди inflight.
+// waitForLastLogIndex ждёт, пока индекс последней записи журнала узла id
+// достигнет want или превысит его. Применения записи ждать не требуется.
 func (h *Harness) waitForLastLogIndex(id, want int, budget time.Duration) {
 	h.t.Helper()
 	if err := waitCond(
@@ -1212,12 +1019,9 @@ func (h *Harness) waitForLastLogIndex(id, want int, budget time.Duration) {
 	}
 }
 
-// CheckNotCommitted проверяет, что команда cmd ещё не зафиксирована.
-//
-// Контракт: чистый assert БЕЗ ожидания (см. CheckCommitted). Для негативных
-// проверок «не зафиксирована» корректен только после барьера, гарантирующего
-// завершение асинхронных фиксаций (например, после WaitForCommit другой
-// команды, упорядоченной после проверяемой).
+// CheckNotCommitted проверяет без ожидания, что ни один подключённый
+// узел не зафиксировал cmd. Перед проверкой следует дождаться завершения
+// предыдущих операций, например фиксации следующей команды.
 func (h *Harness) CheckNotCommitted(cmd int) {
 	h.t.Helper()
 	h.mu.Lock()
@@ -1235,7 +1039,8 @@ func (h *Harness) CheckNotCommitted(cmd int) {
 	}
 }
 
-// SubmitToServer отправляет команду серверу и дожидается фиксации.
+// SubmitToServer отправляет команду узлу и ждёт результата Apply.
+// Возвращает индекс записи, а при ошибке или истечении времени ожидания — −1.
 func (h *Harness) SubmitToServer(serverId int, cmd int) int {
 	future := h.cluster[serverId].Apply(intCommandBytes(cmd), 0)
 
@@ -1264,9 +1069,8 @@ func sleepMs(n int) {
 	time.Sleep(time.Duration(n) * time.Millisecond)
 }
 
-// startCollector запускает коллектор узла i для канала ch и возвращает
-// канал завершения коллектора. Коллектор регистрируется в h.wg (join в
-// Shutdown) и закрывает done по завершении (quiesce-барьер CrashPeer).
+// startCollector запускает сборщик записей узла i и возвращает канал,
+// который закрывается при завершении сборщика.
 func (h *Harness) startCollector(i int, ch chan CommitEntry) chan struct{} {
 	done := make(chan struct{})
 	h.wg.Add(1)
@@ -1278,17 +1082,9 @@ func (h *Harness) startCollector(i int, ch chan CommitEntry) chan struct{} {
 	return done
 }
 
-// collectCommits читает сообщения из канала ch и добавляет их в
-// h.commits[i] под h.mu. Завершается по закрытию канала (range).
-//
-// Инвариант монотонности видимости: на каждый узел существует ровно одна
-// горутина-коллектор, читающая FIFO-канал фиксации и дописывающая
-// h.commits[i] последовательно. Следовательно, видимость записи k влечёт
-// видимость всех записей, доставленных ранее, — на этот инвариант
-// разрешено опираться: одного ожидания последней команды достаточно
-// для корректности последующей серии CheckCommitted*. Его нарушение
-// (второй коллектор на узел, буферизация канала с переупорядочением)
-// является осознанным изменением контракта харнесса.
+// collectCommits добавляет записи из канала ch в h.commits[i] под h.mu.
+// У каждого узла один сборщик, поэтому записи видны в порядке поступления.
+// После закрытия канала сборщик завершает работу.
 func (h *Harness) collectCommits(i int, ch <-chan CommitEntry) {
 	for c := range ch {
 		h.mu.Lock()
@@ -1303,9 +1099,8 @@ func (h *Harness) LeadershipTransfer(serverID int, targetID ServerID) Leadership
 	return h.cluster[serverID].LeadershipTransfer(targetID)
 }
 
-// SendTimeoutNow отправляет TimeoutNow напрямую через транспорт.
-// Используется в тестах для проверки реакции на TimeoutNow без участия
-// лидера (например, тест TimeoutNow на Follower).
+// SendTimeoutNow отправляет запрос TimeoutNow напрямую через транспорт
+// от узла from к узлу to.
 func (h *Harness) SendTimeoutNow(from, to int) (TimeoutNowResponse, error) {
 	return h.transports[from].TimeoutNow(
 		ServerID(to),
@@ -1327,7 +1122,7 @@ func (h *Harness) CheckLeaderIs(expectedID int) {
 	}
 }
 
-// itoa — простейшее преобразование int в строку (без импорта strconv).
+// itoa возвращает десятичную запись неотрицательного числа.
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

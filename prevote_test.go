@@ -18,18 +18,9 @@ import (
 // RequestPreVote всем голосующим и ждёт кворум. Только после этого
 // запускаются настоящие выборы.
 
-// TestPreVote_DisconnectedFollower_NoElection проверяет, что отключённый
-// follower НЕ инициирует выборы и term кластера остаётся стабильным.
-//
-// Сценарий:
-//  1. Кластер из 3 узлов, лидер выбран
-//  2. Отключаем один follower от всех
-//  3. Ждём несколько election timeout — отключённый узел пытается PreVote,
-//     но получает отказ (лидер известен, log-safety не проходит)
-//  4. Проверяем: лидер остался тем же, term не изменился
-//
-// Это ключевое преимущество Pre-Vote перед классическим Raft: в классическом
-// Raft отключённый follower увеличил бы term при каждой попытке выборов.
+// TestPreVote_DisconnectedFollower_NoElection проверяет, что после
+// изоляции ведомого лидер и терм в оставшейся части кластера
+// не меняются за время ожидания выборов.
 func TestPreVote_DisconnectedFollower_NoElection(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -59,16 +50,8 @@ func TestPreVote_DisconnectedFollower_NoElection(t *testing.T) {
 	}
 }
 
-// TestPreVote_CrashedLeader_NewElection проверяет, что при краше лидера
-// PreVote НЕ блокирует выборы нового лидера.
-//
-// Сценарий:
-//  1. Кластер из 3 узлов, лидер выбран
-//  2. Крашим лидера (CrashPeer) — он полностью недоступен
-//  3. Два оставшихся узла не получают heartbeat
-//  4. Один из них проходит PreVote (leaderLastContact устарел, log-safety OK)
-//     и запускает настоящие выборы
-//  5. Проверяем: выбран новый лидер (не crashed)
+// TestPreVote_CrashedLeader_NewElection проверяет, что при включённом
+// PreVote после сбоя лидера оставшиеся узлы выбирают нового лидера.
 func TestPreVote_CrashedLeader_NewElection(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -90,17 +73,8 @@ func TestPreVote_CrashedLeader_NewElection(t *testing.T) {
 	}
 }
 
-// TestPreVote_MajorityPartition проверяет, что при разделении сети
-// (majority partition) лидер остается в большинстве, а minority не
-// может инициировать выборы.
-//
-// Сценарий:
-//  1. Кластер из 3 узлов, лидер выбран
-//  2. Отключаем один follower (minority partition — {лидер, follower} | {follower})
-//  3. Majority ({лидер, follower}) продолжает работу — лидер остаётся
-//  4. Minority (отключённый узел) пытается PreVote, но получает отказ
-//     от majority (leader known)
-//  5. Проверяем: лидер из majority, term не изменился
+// TestPreVote_MajorityPartition проверяет, что после изоляции одного
+// из трёх узлов лидер остаётся в группе с кворумом, а терм не меняется.
 func TestPreVote_MajorityPartition(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -131,16 +105,8 @@ func TestPreVote_MajorityPartition(t *testing.T) {
 	}
 }
 
-// TestPreVote_ReconnectStable проверяет, что при циклическом
-// отключении/подключении follower'а лидер и term остаются стабильными.
-//
-// Сценарий:
-//  1. Кластер из 3 узлов, лидер выбран
-//  2. Циклически (5 раз): отключаем follower, ждём, подключаем обратно
-//  3. После каждого цикла PreVote предотвращает выборы отключённым узлом
-//  4. После всех циклов проверяем: term не изменился
-//
-// Это стресс-тест стабильности Pre-Vote при повторяющихся сетевых сбоях.
+// TestPreVote_ReconnectStable проверяет, что после пяти отключений
+// и повторных подключений ведомого терм кластера остаётся прежним.
 func TestPreVote_ReconnectStable(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -166,16 +132,8 @@ func TestPreVote_ReconnectStable(t *testing.T) {
 	}
 }
 
-// TestPreVote_Disabled проверяет, что при preVoteDisabled = true поведение
-// соответствует классическому Raft: отключённый узел увеличивает term.
-//
-// Сценарий:
-//  1. Кластер из 3 узлов с отключённым PreVote, лидер выбран
-//  2. Отключаем один follower
-//  3. Отключённый узел переходит в Candidate (без PreVote) и увеличивает term
-//  4. После переподключения follower'а обнаруживается его более высокий term,
-//     что приводит к stepDown текущего лидера и новым выборам
-//  5. Проверяем: term вырос (выборы состоялись)
+// TestPreVote_Disabled проверяет, что при отключённом PreVote
+// терм изолированного ведомого становится выше исходного терма лидера.
 func TestPreVote_Disabled(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -209,10 +167,8 @@ func TestPreVote_Disabled(t *testing.T) {
 	}
 }
 
-// mockPreVoteGrant — минимальный транспорт для unit-теста retry-пути
-// кандидата. RequestPreVote всегда предоставляет голос с термом соседа,
-// равным текущему терму кандидата (сценарий split vote), а RequestVote
-// возвращает пустой ответ, чтобы узел не выигрывал реальные выборы.
+// mockPreVoteGrant отвечает на RequestPreVote согласием с термом peerTerm.
+// На RequestVote возвращает пустой ответ, чтобы кандидат не выиграл выборы.
 type mockPreVoteGrant struct {
 	Transport
 	peerTerm int
@@ -233,21 +189,9 @@ func (m *mockPreVoteGrant) RequestVote(_ ServerID, _ RequestVoteArgs) (RequestVo
 	return RequestVoteReply{}, nil
 }
 
-// TestPreVote_CandidateRetry проверяет, что кандидат, не набравший кворум
-// на реальных выборах (split vote), не «застревает» в состоянии Candidate,
-// а повторяет выборы через PreVote.
-//
-// Раньше runPreCandidate выходил сразу, если узел находился в состоянии
-// Candidate. Таймер выборов (runElectionTimer) передавал управление в
-// runPreCandidate и завершался, а тот возвращался, ничего не сделав — после
-// проигранных выборов кандидат навсегда оставался в Candidate, и кластер
-// мог навсегда остаться без лидера (livelock). На практике это проявлялось
-// как флаки-тесты вида «leader not found».
-//
-// Тест напрямую вызывает runPreCandidate на узле в состоянии Candidate с
-// транспортной заглушкой, предоставляющей PreVote. Если retry работает, узел
-// выигрывает PreVote, запускает настоящие выборы и увеличивает терм; если
-// runPreCandidate выходит сразу (старое поведение) — терм остаётся прежним.
+// TestPreVote_CandidateRetry проверяет, что кандидат после успешного
+// повторного голосования PreVote начинает выборы в следующем терме.
+// Без голоса соседа узел остаётся кандидатом.
 func TestPreVote_CandidateRetry(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -297,10 +241,9 @@ func TestPreVote_CandidateRetry(t *testing.T) {
 	}
 }
 
-// newPreVoteTestCM собирает узел для прямого вызова runPreCandidate: сам узел
-// и один сосед с правом голоса, инициализированные каналы завершения таймера
-// выборов и остановки. becomeFollowerLocked запускает runElectionTimer, поэтому
-// вызывающий обязан закрыть cm.shutdownCh до проверки утечки горутин.
+// newPreVoteTestCM создаёт узел с одним голосующим соседом для вызова
+// runPreCandidate. При переходе в состояние ведомого запускается таймер
+// выборов, поэтому до проверки утечек горутин нужно закрыть cm.shutdownCh.
 func newPreVoteTestCM(transport Transport, term int) *ConsensusModule {
 	cm := &ConsensusModule{
 		id:         0,
@@ -345,9 +288,8 @@ func runPreCandidateOnce(t *testing.T, cm *ConsensusModule) time.Duration {
 	return time.Since(start)
 }
 
-// blockingPreVoteTransport — транспорт, чей RequestPreVote блокируется до
-// закрытия канала release. Ответы в канал сбора не приходят вовсе, поэтому
-// select выходит по таймауту, а пост-select проверка потери недостижима.
+// blockingPreVoteTransport задерживает ответ на RequestPreVote до закрытия
+// канала release, чтобы истёк лимит времени сбора голосов.
 type blockingPreVoteTransport struct {
 	Transport
 	release chan struct{}
@@ -362,9 +304,8 @@ func (m *blockingPreVoteTransport) RequestVote(_ ServerID, _ RequestVoteArgs) (R
 	return RequestVoteReply{}, nil
 }
 
-// refusingPreVoteTransport — транспорт, отвечающий отказом (VoteGranted: false)
-// на каждый запрос pre-vote с термом, равным текущему. Все ответы приходят,
-// кворум не собирается, и шаг вниз выполняет пост-select проверка потери.
+// refusingPreVoteTransport отклоняет каждый запрос RequestPreVote
+// и указывает в ответе заданный терм.
 type refusingPreVoteTransport struct {
 	Transport
 	term int
@@ -382,8 +323,8 @@ func (m *refusingPreVoteTransport) RequestVote(_ ServerID, _ RequestVoteArgs) (R
 	return RequestVoteReply{}, nil
 }
 
-// notImplementedPreVoteTransport — транспорт, чей RequestPreVote возвращает
-// contract.ErrNotImplemented: ошибка засчитывается как выданный голос.
+// notImplementedPreVoteTransport возвращает contract.ErrNotImplemented
+// при каждом вызове RequestPreVote.
 type notImplementedPreVoteTransport struct {
 	Transport
 }
@@ -396,11 +337,9 @@ func (m *notImplementedPreVoteTransport) RequestVote(_ ServerID, _ RequestVoteAr
 	return RequestVoteReply{}, nil
 }
 
-// TestPreVote_CollectTimeout_StepsDownToFollower пинирует ветку таймаута сбора
-// pre-vote: транспорт блокирует RequestPreVote, ответы не приходят, и select
-// выходит по кейсу таймаута. Узел завершает в Follower с неизменённым
-// currentTerm (pre-vote терм не инкрементирует), а переход занимает не менее
-// DefaultReelectionTimeout — это отличает ветку таймаута от ветки потери.
+// TestPreVote_CollectTimeout_StepsDownToFollower проверяет, что без ответа
+// соседа узел возвращается в состояние ведомого с прежним термом.
+// Ожидание длится не менее DefaultReelectionTimeout.
 func TestPreVote_CollectTimeout_StepsDownToFollower(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -424,11 +363,9 @@ func TestPreVote_CollectTimeout_StepsDownToFollower(t *testing.T) {
 	}
 }
 
-// TestPreVote_QuorumLost_StepsDownToFollower пинирует пост-select проверку
-// потери: транспорт отвечает отказом всем соседям, все ответы приходят,
-// votersResponded достигает totalVoters, и шаг вниз выполняет проверка потери,
-// а не кейс таймаута. Переход происходит строго быстрее DefaultReelectionTimeout —
-// без этой границы тест не отличает ветку потери от ветки таймаута.
+// TestPreVote_QuorumLost_StepsDownToFollower проверяет, что после отказа
+// единственного соседа узел возвращается в состояние ведомого с прежним
+// термом до истечения DefaultReelectionTimeout.
 func TestPreVote_QuorumLost_StepsDownToFollower(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -450,10 +387,9 @@ func TestPreVote_QuorumLost_StepsDownToFollower(t *testing.T) {
 	}
 }
 
-// TestPreVote_ErrNotImplemented_Granted пинирует грант pre-vote при
-// contract.ErrNotImplemented: транспорт, не поддерживающий PreVote, засчитывает голос
-// предоставленным. Узел переходит к выборам — состояние становится Candidate
-// (или Leader), currentTerm инкрементирован на 1.
+// TestPreVote_ErrNotImplemented_Granted проверяет, что sendPreVoteToPeer
+// засчитывает голос соседа при ошибке contract.ErrNotImplemented.
+// Узел увеличивает терм на единицу и становится кандидатом или лидером.
 func TestPreVote_ErrNotImplemented_Granted(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 

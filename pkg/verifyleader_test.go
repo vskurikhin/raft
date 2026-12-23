@@ -14,12 +14,9 @@ import (
 	"github.com/vskurikhin/raft/pkg/api"
 )
 
-// verifyLeaderRequest выполняет HTTP-запрос к эндпоинту /verifyleader/.
-// Запрос строится через http.NewRequestWithContext с контекстным
-// тайм-аутом (зеркало checkServiceReachable): handleVerifyLeader ждёт
-// future блокирующим .Error() и не видит отмены запроса, поэтому голый
-// http.Get/http.Post при потере кворума дал бы зависание теста вместо
-// внятного падения.
+// verifyLeaderRequest отправляет запрос к /verifyleader/ с лимитом времени.
+// Лимит задан на стороне клиента, поскольку обработчик ждёт результата
+// VerifyLeader и не проверяет отмену запроса.
 func verifyLeaderRequest(t *testing.T, method, addr string) *http.Response {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 1800*time.Millisecond)
@@ -35,9 +32,8 @@ func verifyLeaderRequest(t *testing.T, method, addr string) *http.Response {
 	return resp
 }
 
-// TestVerifyLeaderGetOnLeader — контракт перевода: GET /verifyleader/
-// на лидере отвечает 200, тело декодируется в StatusResponse со
-// статусом StatusOK.
+// TestVerifyLeaderGetOnLeader проверяет, что на GET /verifyleader/
+// лидер отвечает кодом 200 и возвращает StatusOK.
 func TestVerifyLeaderGetOnLeader(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -60,14 +56,9 @@ func TestVerifyLeaderGetOnLeader(t *testing.T) {
 	}
 }
 
-// TestVerifyLeaderGetOnFollower — симметрия R3: готовность на любой
-// роли — GET на адрес ведомого → 200, тело декодируется, статус
-// StatusOK либо StatusNotLeader (оба допустимы). ОБЯЗАТЕЛЬНЫЙ ассерт
-// Cache-Control=="no-store": ветка StatusNotLeader — единственное место,
-// где следствие «оба ответа несут no-store» имеет действующего
-// свидетеля (на ведомом rs.VerifyLeader() немедленно возвращает
-// ErrNotLeader — тест гарантированно проходит по этой ветке; ответ
-// ведомого — самый частый ответ эндпоинта в кластере).
+// TestVerifyLeaderGetOnFollower проверяет код 200 и заголовок
+// Cache-Control: no-store в ответе на GET /verifyleader/ у ведомого.
+// Допустимы StatusNotLeader и StatusOK, поскольку роль узла может измениться.
 func TestVerifyLeaderGetOnFollower(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -93,10 +84,9 @@ func TestVerifyLeaderGetOnFollower(t *testing.T) {
 	}
 }
 
-// TestVerifyLeaderPostMethodNotAllowed — после перевода POST отвергается
-// стандартным ответом маршрутизатора: 405 с заголовком Allow (содержит
-// GET). Кейс HEAD: неявное обслуживание GET-паттерном — 200, тело
-// подавлено, Cache-Control: no-store.
+// TestVerifyLeaderPostMethodNotAllowed проверяет, что POST /verifyleader/
+// возвращает код 405 с методом GET в заголовке Allow. Для HEAD ожидаются
+// код 200, заголовок Cache-Control: no-store и пустое тело ответа.
 func TestVerifyLeaderPostMethodNotAllowed(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -140,9 +130,10 @@ func TestVerifyLeaderPostMethodNotAllowed(t *testing.T) {
 	}
 }
 
-// TestVerifyLeaderResponseNotCacheable — вердикт о лидерстве актуален
-// только на момент кворумного подтверждения ReadIndex: ответ GET
-// /verifyleader/ несёт Cache-Control: no-store.
+// TestVerifyLeaderResponseNotCacheable проверяет наличие заголовка
+// Cache-Control: no-store в ответе на GET /verifyleader/.
+// Сохранять ответ нельзя, поскольку лидерство подтверждено только
+// на момент проверки кворума.
 func TestVerifyLeaderResponseNotCacheable(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 
@@ -158,10 +149,9 @@ func TestVerifyLeaderResponseNotCacheable(t *testing.T) {
 	}
 }
 
-// TestVerifyLeaderClientRoundTrip — сквозной round-trip через клиент:
-// многоадресный клиент Harness возвращает индекс действующего лидера
-// без ошибки. Единственная живая защита корректности декодирования
-// (до перевода метод декодировал ответ в интерфейс и всегда ошибался).
+// TestVerifyLeaderClientRoundTrip проверяет, что клиент получает индекс
+// лидера без ошибки. Адрес узла по этому индексу сравнивается с адресом
+// лидера, определённого после вызова VerifyLeader.
 func TestVerifyLeaderClientRoundTrip(t *testing.T) {
 	defer leaktest.CheckTimeout(t, raft.LeaktestBudget)()
 

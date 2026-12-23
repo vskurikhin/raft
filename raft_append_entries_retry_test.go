@@ -8,11 +8,11 @@ import (
 	"github.com/fortytw2/leaktest"
 )
 
-// TestStage4AppendEntriesRetryNoReapply — матрица «Повтор AE»: настоящий
-// AppendEntries с текущим термом после штатных выборов, а затем повтор с теми
-// же bytes после перезапуска ведомого не применяют запись к машине состояний
-// повторно: зафиксированная запись испускается в канал фиксации ровно один
-// раз на воплощение узла, совпадающий повтор не порождает записей журнала.
+// TestStage4AppendEntriesRetryNoReapply проверяет повторную отправку
+// той же записи через AppendEntries до и после перезапуска ведомого.
+// За каждый запуск ведомого в канал фиксации поступает ровно одно
+// уведомление об этой записи. До перезапуска тест также проверяет,
+// что повторный запрос не вызывает запись в журнал.
 func TestStage4AppendEntriesRetryNoReapply(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -105,9 +105,8 @@ func TestStage4AppendEntriesRetryNoReapply(t *testing.T) {
 	assertCommitCountStable(t, countCommits, 1)
 }
 
-// assertCommitCountStable требует, чтобы число фиксаций оставалось равным
-// want на протяжении окна стабильности: повторное применение записи
-// появилось бы в канале фиксации немедленно.
+// assertCommitCountStable проверяет каждые 10 мс в течение двух
+// интервалов DefaultApplyBatchInterval, что число фиксаций равно want.
 func assertCommitCountStable(t *testing.T, count func() int, want int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * DefaultApplyBatchInterval)

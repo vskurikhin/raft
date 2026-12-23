@@ -21,7 +21,8 @@ import (
 	"github.com/vskurikhin/raft/pkg/kvclient"
 )
 
-// resetMetrics обнуляет счётчики и накопители времени ответа между тестами.
+// resetMetrics обнуляет счётчики и заново создаёт накопители времени
+// ответа и скорости операций.
 func resetMetrics() {
 	counters := []*atomic.Uint64{
 		&_getOK, &_getFail, &_putOK, &_putFail, &_verifyOK, &_verifyBad,
@@ -112,8 +113,8 @@ func (s *kvStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Проводные типы ответа продублированы, чтобы тест зависел только от формата
-// JSON, а не от внутренних типов сервиса.
+// statusOK обозначает успешный ответ в JSON. Код состояния и типы
+// сообщений определены в тесте независимо от реализации сервиса.
 const statusOK = 1
 
 type getRequest struct{ Key string }
@@ -132,7 +133,7 @@ type putResponse struct {
 	PrevValue  string
 }
 
-// deleteResponse — ответ удаления, дублирующий DeleteResponse клиента.
+// deleteResponse описывает поля ответа на удаление ключа в формате JSON.
 type deleteResponse struct {
 	RespStatus int
 	KeyFound   bool
@@ -150,7 +151,7 @@ func encode(w http.ResponseWriter, resp any) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-// serverAddr возвращает адрес вида host:port тестового сервера.
+// serverAddr возвращает адрес тестового сервера в формате host:port.
 func serverAddr(t *testing.T, srv *httptest.Server) string {
 	t.Helper()
 	addr, ok := strings.CutPrefix(srv.URL, "http://")
@@ -160,8 +161,8 @@ func serverAddr(t *testing.T, srv *httptest.Server) string {
 	return addr
 }
 
-// TestTickInterval проверяет, что темп меньше одного тика в секунду
-// отвергается до вычисления периода и не приводит к панике.
+// TestTickInterval проверяет, что при темпе меньше одного запроса
+// в секунду функция возвращает ошибку.
 func TestTickInterval(t *testing.T) {
 	for _, rate := range []int{0, -1, -100} {
 		interval, err := tickInterval(rate)
@@ -181,13 +182,8 @@ func TestTickInterval(t *testing.T) {
 	}
 }
 
-// TestTicksDue таблично проверяет чистую функцию абсолютного расписания:
-// число тиков, подлежащих выпуску к моменту elapsed от старта. Покрыты
-// отрицательное и нулевое elapsed, неположительный интервал, граница
-// «на один наносекундный тик меньше интервала» (ровно ноль), точное
-// равенство интервалу (ровно один тик), кратное число тиков и опоздание
-// на два–пять тиков, а также хвост, не дотягивающий до следующего тика.
-// Каждый случай описан комментарием; ожидание — целая часть elapsed/interval.
+// TestTicksDue проверяет число полных интервалов на границах расписания,
+// при запоздалом вызове и при недопустимых значениях аргументов.
 func TestTicksDue(t *testing.T) {
 	const interval = 10 * time.Millisecond
 	tests := []struct {
@@ -292,8 +288,8 @@ func TestTicksDue(t *testing.T) {
 	}
 }
 
-// TestGenerateLimitsConcurrency проверяет, что число одновременно
-// выполняющихся запросов не превышает заданной конкурентности.
+// TestGenerateLimitsConcurrency проверяет ограничение числа одновременных
+// запросов и завершение всех запросов до возврата из generate.
 func TestGenerateLimitsConcurrency(t *testing.T) {
 	for _, concurrency := range []int{1, 8} {
 		t.Run(fmt.Sprintf("concurrency-%d", concurrency), func(t *testing.T) {
@@ -339,8 +335,8 @@ func TestGenerateLimitsConcurrency(t *testing.T) {
 	}
 }
 
-// TestGenerateCountsDroppedTicks проверяет, что тик при занятом семафоре
-// учитывается счётчиком, а не теряется молча.
+// TestGenerateCountsDroppedTicks проверяет, что при достижении предела
+// одновременных запросов пропуски учитываются в _dropped.
 func TestGenerateCountsDroppedTicks(t *testing.T) {
 	resetMetrics()
 	setValues(t, config.Values{
@@ -365,14 +361,9 @@ func TestGenerateCountsDroppedTicks(t *testing.T) {
 	}
 }
 
-// TestGenerateReleasesScheduledTicks проверяет на реальной нагрузке через
-// подставной сервис инвариант цикла выдачи: каждый подлежащий выпуску тик
-// либо начал операцию, либо учтён счётчиком _dropped, поэтому
-// get + _dropped равны числу выпущенных тиков. Смесь фиксирована (только
-// сильные чтения, без verify/delete/weak-get) — иначе дополнительные
-// перечитывания исказили бы равенство. Темп 200 (интервал 5 мс),
-// длительность ~2 с; допуск 99 % оставляет запас на тики, не обработанные
-// к моменту отмены контекста, и не меняет порог валидности прогона 99,5 %.
+// TestGenerateReleasesScheduledTicks проверяет, что завершённые
+// и пропущенные запросы составляют не менее 99 % запланированных.
+// Для точного подсчёта выполняются только сильные чтения.
 func TestGenerateReleasesScheduledTicks(t *testing.T) {
 	resetMetrics()
 	setValues(t, config.Values{
@@ -460,8 +451,8 @@ func TestOperationCountersCountEachOperationOnce(t *testing.T) {
 	}
 }
 
-// TestOperationCountersOnErrorPaths проверяет, что операция учитывается ровно
-// один раз и при ответе сервера с ошибкой, и при таймауте.
+// TestOperationCountersOnErrorPaths проверяет однократный учёт операции
+// при ошибке сервера и при истечении времени ожидания.
 func TestOperationCountersOnErrorPaths(t *testing.T) {
 	// Обработчик получает канал, закрытие которого освобождает запросы,
 	// оставшиеся без ответа к концу теста.
@@ -532,8 +523,8 @@ func TestOperationCountersOnErrorPaths(t *testing.T) {
 	}
 }
 
-// TestObserveCountsDroppedLatency проверяет, что отклонённое измерение
-// учитывается счётчиком и не блокирует горутину запроса.
+// TestObserveCountsDroppedLatency проверяет, что при заполнении накопителя
+// observe учитывает отклонённое измерение и завершается в отведённое время.
 func TestObserveCountsDroppedLatency(t *testing.T) {
 	resetMetrics()
 	recorder := newLatencyRecorder(1, 1)
@@ -558,7 +549,7 @@ func TestObserveCountsDroppedLatency(t *testing.T) {
 	}
 }
 
-// TestMakeValueSize проверяет, что значение имеет заданный размер.
+// TestMakeValueSize проверяет размер значения и сохранение ключа в его начале.
 func TestMakeValueSize(t *testing.T) {
 	for _, size := range []int{16, 128, 1024} {
 		value := makeValue("key-1", size)
@@ -591,12 +582,8 @@ func TestPercentileAndMean(t *testing.T) {
 	}
 }
 
-// TestChooseOp исчерпывающе проверяет лестницу распределения операций для
-// всех r ∈ [0,100) на наборах долей, покрывающих все режимы: нулевые новые
-// доли (инвариант текущего поведения), насыщение одной полосой, полная
-// лестница без усечения и усечения последней достигнутой полосы при сумме
-// долей больше 100. Тест полностью детерминирован и не использует посев
-// генератора случайных чисел.
+// TestChooseOp проверяет выбор операции для каждого r от 0 до 99
+// при разных сочетаниях долей, включая суммы свыше 100 %.
 func TestChooseOp(t *testing.T) {
 	tests := []struct {
 		name string
@@ -695,10 +682,9 @@ func TestChooseOp(t *testing.T) {
 	}
 }
 
-// TestDeletePercentSaturating проверяет интеграционное поведение при
-// DeletePercent=100 и VerifyPercent=100: каждая операция — удаление, после
-// каждого успешного удаления выполняется verify-after-delete слабым чтением,
-// а сумма всех шести *Done равна числу выполненных HTTP-запросов.
+// TestDeletePercentSaturating проверяет, что при DeletePercent=100
+// и VerifyPercent=100 за каждым успешным удалением следует слабое чтение,
+// а общее число операций совпадает с числом HTTP-запросов.
 func TestDeletePercentSaturating(t *testing.T) {
 	resetMetrics()
 	setValues(t, config.Values{
@@ -760,9 +746,8 @@ func TestDeletePercentSaturating(t *testing.T) {
 	}
 }
 
-// TestWeakGetPercentSaturating проверяет интеграционное поведение при
-// WeakGetPercent=100: каждая операция — слабое чтение, _weakGetDone равен
-// числу HTTP-запросов стаба.
+// TestWeakGetPercentSaturating проверяет, что при WeakGetPercent=100
+// все HTTP-запросы учитываются как слабые чтения.
 func TestWeakGetPercentSaturating(t *testing.T) {
 	resetMetrics()
 	setValues(t, config.Values{
@@ -798,12 +783,9 @@ func TestWeakGetPercentSaturating(t *testing.T) {
 	}
 }
 
-// Эталонные строки run: и done: взяты дословно из исторического артефакта
-// .doc/TODO/2026-09-06.P-PERF-2/2026-09-06-P-PERF-2-base-consensus/trace/P-PERF-2-base-consensus_loadkv.out
-// (строки 60–61). Артефакт снят текущим форматом вывода генератора до правок
-// TASK-001, поэтому строки обязаны совпадать побайтово, включая двойные
-// пробелы (межверсионный гейт RISK-013). Литералы не собираются через
-// fmt.Sprintf с форматами main.go: источник — ссылка на артефакт.
+// Эталонные строки run: и done: заданы независимо от функций
+// форматирования генератора. Вывод должен совпадать с ними
+// побайтово, включая двойные пробелы.
 const (
 	goldenRunLine  = "run: concurrency=128 request-rate=500 value-size=128 duration=1m0s TRACE_LOG_LEVEL=не задан  mix: delete=0 weak-get=0 get=75 put=25 (эффективные)"
 	goldenDoneLine = "done: get=22485 put=7418 verify=0 weak-get=0 delete=0 delete-verify=0  GET ok=22485 fail=0  PUT ok=7418 fail=0  VERIFY ok=0 bad=0  WEAK GET ok=0 fail=0  DELETE ok=0 fail=0  DELETE-VERIFY ok=0 bad=0  _dropped=0 _latencyDropped=0"
@@ -827,7 +809,7 @@ func (h *messageHandler) Handle(_ context.Context, r slog.Record) error {
 func (h *messageHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *messageHandler) WithGroup(string) slog.Handler      { return h }
 
-// slogCapture — буфер сообщений стандартного логгера, перехваченных тестом.
+// slogCapture хранит сообщения, перехваченные тестом через slog.
 type slogCapture struct {
 	buf bytes.Buffer
 }
@@ -846,12 +828,9 @@ func (c *slogCapture) reset() {
 	c.buf.Reset()
 }
 
-// captureSlog перенаправляет стандартный логгер slog в буфер и возвращает
-// объект для чтения сообщений. slog.SetDefault перенаправляет и пакет log,
-// поэтому вместе с slog.Default() сохраняются и восстанавливаются
-// log.Writer() и log.Flags() — возврат одного slog.Default() вывод
-// log.Printf не возвращает (утечка глобального состояния в следующие
-// тесты). Восстановление выполняется через t.Cleanup.
+// captureSlog перенаправляет сообщения slog в буфер на время теста.
+// Поскольку slog.SetDefault меняет и вывод пакета log, при завершении
+// теста восстанавливаются также log.Writer и log.Flags.
 func captureSlog(t *testing.T) *slogCapture {
 	t.Helper()
 	origDefault := slog.Default()
@@ -882,10 +861,8 @@ func checkLine(t *testing.T, lines []string, prefix, want string) {
 	t.Errorf("line with prefix %q not found in output: %q", prefix, lines)
 }
 
-// TestComputeRpsStats проверяет чистую функцию статистики посекундного ряда
-// по вручную посчитанным эталонам: краевые случаи n = 0, 1, 2, нечётное
-// и чётное n с дробной медианой, выборочное стандартное отклонение
-// (делитель n−1) и тождество «среднее × секунд = сумма».
+// TestComputeRpsStats сверяет статистику с рассчитанными вручную
+// значениями для пустого ряда и рядов чётной и нечётной длины.
 func TestComputeRpsStats(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -970,11 +947,9 @@ func TestComputeRpsStats(t *testing.T) {
 	}
 }
 
-// TestSummaryOutputGolden сверяет строки сводки с жёсткими литералами:
-// run: и done: — дословно с историческим артефактом, rps: и ops: — точные
-// значения для заданных входов. Дополнительно проверяется изоляция _rps:
-// два последовательных вызова summary() с разными рядами не влияют друг
-// на друга (resetMetrics пересоздаёт накопитель).
+// TestSummaryOutputGolden сверяет строки run:, done:, rps: и ops:
+// с эталонами и проверяет, что после resetMetrics данные предыдущего
+// прогона не влияют на следующую сводку.
 func TestSummaryOutputGolden(t *testing.T) {
 	// Параметры прогона из артефакта: темп 500, одновременность 128,
 	// размер 128, длительность 1m0s, доли 0/0/75/25.
@@ -1057,11 +1032,8 @@ func TestSummaryOutputGolden(t *testing.T) {
 	})
 }
 
-// TestSummaryExcludesFirstSecond проверяет правило неполных секунд
-// первая секунда ряда исключается из всех шести величин.
-// Проверка потока RPS= здесь недоступна — его печатает
-// только горутина stats; инвариант «ряд = печатаемые строки» проверяется
-// тестом TestStatsSeriesMatchesPrintedLines.
+// TestSummaryExcludesFirstSecond проверяет, что при расчёте статистики
+// скорости операций первая секунда прогона исключается.
 func TestSummaryExcludesFirstSecond(t *testing.T) {
 	resetMetrics()
 	setValues(t, config.Values{
@@ -1082,11 +1054,9 @@ func TestSummaryExcludesFirstSecond(t *testing.T) {
 		"rps: seconds=3 mean=200.0 median=200.0 stddev=10.0 min=190 max=210 total=600")
 }
 
-// TestStatsSeriesMatchesPrintedLines проверяет на реальной нагрузке через
-// подставной сервис инвариант «ряд = печатаемые строки RPS=» и завершение
-// по контексту (F-LOAD-003). Параметры заданы явно: заглушка ~20 мс,
-// интервал тика 5 мс (темп 200), одновременность 8; контекст отменяется
-// через ~2,5 с. Длительность теста ~3 с — приемлемо для пакета.
+// TestStatsSeriesMatchesPrintedLines сверяет накопленные посекундные
+// значения со строками RPS= и проверяет завершение сбора статистики
+// при отмене контекста.
 func TestStatsSeriesMatchesPrintedLines(t *testing.T) {
 	resetMetrics()
 	setValues(t, config.Values{
@@ -1145,7 +1115,7 @@ func TestStatsSeriesMatchesPrintedLines(t *testing.T) {
 		t.Errorf("series grew after stats exit: %d -> %d", len(series), len(after))
 	}
 	// Долёт запросов после последнего тика учтён счётчиками, но не рядом:
-	// doneTotal строго больше суммы ряда (F-LOAD-003).
+	// doneTotal строго больше суммы ряда.
 	var sum uint64
 	for _, v := range series {
 		sum += v

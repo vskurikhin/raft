@@ -69,8 +69,8 @@ func TestPersistCounters_AppendEntriesHeartbeatScalar(t *testing.T) {
 // TestPersistCounters_AppendEntriesCommitAdvance проверяет приём записей с
 // продвижением индекса фиксации: прежнее ожидаемое число фактических
 // записей — одна; вызовов сохранения больше, потому что processLogs
-// добавляет собственный полный вызов с источником apply между удержаниями
-// блокировки. Ровно два общих вызова не требуются.
+// добавляет собственный скалярный вызов с источником apply между удержаниями
+// блокировки; общее число вызовов тестом не утверждается.
 func TestPersistCounters_AppendEntriesCommitAdvance(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -205,7 +205,7 @@ func TestPersistCounters_CandidateFromLeadershipTransfer(t *testing.T) {
 
 // TestPersistCounters_RequestVote проверяет предоставление голоса с
 // подъёмом терма: сначала сохраняется новый терм (follower_term), затем
-// собственный голос (vote); обе записи — скалярные, фактических записей две
+// собственный голос (vote); оба вызова — скалярные, фактических записей две
 // (смена терма и смена votedFor).
 func TestPersistCounters_RequestVote(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
@@ -263,7 +263,7 @@ func TestPersistCounters_ElectionLeaderAppendApply(t *testing.T) {
 	ready := make(chan any)
 	close(ready)
 	transport := transp.NewInmemTransport("single")
-	cm := NewConsensusModule(0, []int{}, transport, storage, newSnapshotTestFSM(), ready)
+	cm := newLegacyTestCM(t, 0, []int{}, transport, storage, newSnapshotTestFSM(), ready)
 	defer func() {
 		cm.Stop()
 		transport.Close()
@@ -333,7 +333,7 @@ func TestPersistCounters_TakeSnapshot(t *testing.T) {
 
 	transport := transp.NewInmemTransport("single")
 	storage := store.NewFileStorage(t.TempDir())
-	cm := NewConsensusModule(
+	cm := newLegacyTestCM(t,
 		0, []int{}, transport,
 		storage, newSnapshotTestFSM(), closedReadyChan(),
 		store.NewInmemSnapshot(),

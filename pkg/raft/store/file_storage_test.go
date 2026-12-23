@@ -14,8 +14,7 @@ import (
 	"github.com/vskurikhin/raft"
 )
 
-// gobEncode кодирует value в gob-формат, как это делает raft_cm_storage.go.
-// Локальная копия, предназначенная для тестов пакета store.
+// gobEncode кодирует value в формате gob.
 func gobEncode(t *testing.T, value any) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -25,8 +24,7 @@ func gobEncode(t *testing.T, value any) []byte {
 	return buf.Bytes()
 }
 
-// gobDecode декодирует data в value, как это делает raft_cm_storage.go.
-// Локальная копия, предназначенная для тестов пакета store.
+// gobDecode читает из data значение в формате gob и сохраняет его в value.
 func gobDecode(t *testing.T, data []byte, value any) {
 	t.Helper()
 	if err := gob.NewDecoder(bytes.NewBuffer(data)).Decode(value); err != nil {
@@ -63,7 +61,7 @@ func TestFileStorage_HasData(t *testing.T) {
 }
 
 // TestFileStorage_RestartSimulation проверяет восстановление всех ключей
-// при создании нового FileStorage в той же директории.
+// при повторном открытии хранилища в том же каталоге.
 func TestFileStorage_RestartSimulation(t *testing.T) {
 	dir := t.TempDir()
 
@@ -145,8 +143,8 @@ func TestFileStorage_CrashSafety_NoTmpLeft(t *testing.T) {
 	}
 }
 
-// TestFileStorage_CrashSafety_OrphanTmpIgnored проверяет, что orphan .tmp
-// файл игнорируется при загрузке и не помечает хранилище как имеющее данные.
+// TestFileStorage_CrashSafety_OrphanTmpIgnored проверяет, что загрузчик
+// пропускает оставшийся файл с расширением .tmp и HasData возвращает false.
 func TestFileStorage_CrashSafety_OrphanTmpIgnored(t *testing.T) {
 	dir := t.TempDir()
 	orphanPath := filepath.Join(dir, "orphan.dat.tmp")
@@ -226,8 +224,9 @@ func TestFileStorage_LargeValue(t *testing.T) {
 	}
 }
 
-// TestFileStorage_GobCompatibility проверяет round-trip для типов,
-// используемых raft_cm_storage.go: int и []LogEntry.
+// TestFileStorage_GobCompatibility проверяет запись и чтение четырёх значений
+// типа int в формате gob через Set и Get. Записи журнала тест отдельно
+// сохраняет через RewriteLog и сверяет с результатом LoadLog.
 func TestFileStorage_GobCompatibility(t *testing.T) {
 	dir := t.TempDir()
 	fs := NewFileStorage(dir)

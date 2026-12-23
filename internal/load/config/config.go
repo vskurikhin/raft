@@ -1,4 +1,5 @@
-// Package config Разбор аргументов командной строки
+// Package config разбирает аргументы командной строки генератора
+// нагрузки loadkv.
 package config
 
 import (

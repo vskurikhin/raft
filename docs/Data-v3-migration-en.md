@@ -1,5 +1,9 @@
 # Moving to the byte Data contract: clean cluster, backup, and rollback
 
+> This guide covers the earlier move to byte `Data` (log v2 → v3).
+> For 1.4.0, see the [offline v3 → v4 conversion](API-Data-v3-en.md#explicit-v3--v4-conversion).
+> Do not clear existing data for that upgrade.
+
 ## Purpose
 
 This document describes moving a `raftkv` cluster to the build with the

@@ -14,20 +14,17 @@ var (
 	ErrUnsupportedProtocol          = errors.New("raft: unsupported protocol version")
 	ErrLeadershipTransferInProgress = errors.New("raft: leadership transfer in progress")
 
-	// ErrTooManyUncommittedEntries возвращается клиенту, когда
-	// незафиксированный хвост журнала лидера достиг _maxUncommittedEntries.
-	// Признак того, что фиксация не продвигается: кворум недоступен либо
-	// соседи не успевают за нагрузкой.
+	// ErrTooManyUncommittedEntries означает, что при добавлении записей
+	// число незафиксированных записей превысило бы _maxUncommittedEntries.
 	ErrTooManyUncommittedEntries = errors.New("raft: too many uncommitted log entries")
 
-	// ErrNothingNewToSnapshot возвращается, когда нет новых зафиксированных
-	// записей для создания снимка.
+	// ErrNothingNewToSnapshot означает, что машина состояний ещё не применила
+	// ни одной записи или её индекс не превышает индекс последнего снимка.
 	ErrNothingNewToSnapshot = errors.New("raft: nothing new to snapshot")
 
-	// ErrBatchFSMResponseMismatch — ошибка несоответствия количества ответов от FSM.
-	// BatchingFSM требует, чтобы ApplyBatch возвращал ровно столько ответов,
-	// сколько записей журнала было в батче. Ошибка передаётся клиенту через
-	// ApplyFuture.Error(); горутина runFSM при этом не завершается.
+	// ErrBatchFSMResponseMismatch означает, что число ответов ApplyBatch
+	// не совпало с числом переданных записей. Клиент получает ошибку через
+	// ApplyFuture.Error, а горутина runFSM продолжает работу.
 	ErrBatchFSMResponseMismatch = errors.New("raft: ApplyBatch response count mismatch")
 )
 
@@ -35,29 +32,29 @@ var (
 type Future interface {
 	Error() error
 	// ErrorCh возвращает канал, по которому приходит ошибка выполнения.
-	// Позволяет использовать select для ожидания без создания го-рутины.
+	// Позволяет использовать select для ожидания без создания горутины.
 	ErrorCh() <-chan error
 }
 
-// IndexFuture — Future, возвращающая индекс записи в журнале.
+// IndexFuture позволяет узнать индекс записи в журнале.
 type IndexFuture interface {
 	Future
 	Index() int
 }
 
-// ApplyFuture — Future для Apply-операции.
+// ApplyFuture позволяет получить результат применения команды к машине состояний.
 type ApplyFuture interface {
 	IndexFuture
 	Response() any
 }
 
-// ConfigurationFuture — Future, возвращающая конфигурацию кластера.
+// ConfigurationFuture позволяет получить конфигурацию кластера.
 type ConfigurationFuture interface {
 	IndexFuture
 	Configuration() Configuration
 }
 
-// SnapshotFuture — публичный future для пользовательского Snapshot().
+// SnapshotFuture позволяет дождаться завершения создания снимка.
 type SnapshotFuture struct {
 	deferError
 }
@@ -83,8 +80,8 @@ func (d *deferError) Error() error {
 	return d.err
 }
 
-// ErrorCh возвращает канал, по которому приходит ошибка выполнения future.
-// Позволяет использовать select для ожидания без создания го-рутины.
+// ErrorCh возвращает канал результата операции для ожидания через select.
+// При успешном завершении операции в канал поступает nil.
 func (d *deferError) ErrorCh() <-chan error {
 	return d.errCh
 }
@@ -107,7 +104,7 @@ func (d *deferError) respond(err error) {
 	d.mu.Lock()
 }
 
-// logFuture — future для одной записи журнала.
+// logFuture хранит запись журнала и результат её обработки.
 type logFuture struct {
 	deferError
 
@@ -126,7 +123,7 @@ func (l *logFuture) Response() any {
 	return l.response
 }
 
-// configurationsFuture — future для GetConfiguration.
+// configurationsFuture хранит результат GetConfiguration.
 type configurationsFuture struct {
 	deferError
 
@@ -149,7 +146,7 @@ type LeadershipTransferFuture interface {
 	Future
 }
 
-// leadershipTransferFuture — future для отслеживания передачи лидерства.
+// leadershipTransferFuture хранит состояние операции передачи лидерства.
 type leadershipTransferFuture struct {
 	deferError
 
@@ -158,7 +155,7 @@ type leadershipTransferFuture struct {
 
 var _ LeadershipTransferFuture = (*leadershipTransferFuture)(nil)
 
-// errorFuture — future с заранее известной ошибкой.
+// errorFuture представляет операцию, завершившуюся ошибкой.
 type errorFuture struct {
 	err error
 }
@@ -176,24 +173,20 @@ func (e errorFuture) Index() int                   { return 0 }
 func (e errorFuture) Response() any                { return nil }
 func (e errorFuture) Configuration() Configuration { return Configuration{} }
 
-// reqSnapshotFuture — внутренний future для запроса снимка у runFSM.
+// reqSnapshotFuture передаёт запрос на создание снимка в runFSM.
 type reqSnapshotFuture struct {
 	deferError
 
-	index    int
-	term     int
-	snapshot FSMSnapshot
+	index         int
+	term          int
+	snapshot      FSMSnapshot
+	configuration Configuration
+	configIndex   int
 }
 
-// verifyFuture — Future для подтверждения ReadIndex (Raft §8).
-// Помещается в verifyCh и обрабатывается в runLeaderLoop.
-// При получении кворумного подтверждения от большинства голосующих
-// вызывается respond(nil). Если лидер утратил лидерство — respond(ErrNotLeader).
-//
-// Поля votes, voted, quorumSize и epoch не требуют отдельного мьютекса:
-// оба места вызова vote() (обработчик verifyCh в runLeaderLoop и ветка
-// успешного ответа leaderSendAEsToPeer) выполняются под блокировкой cm.mu
-// ConsensusModule, что гарантирует потокобезопасность.
+// verifyFuture собирает подтверждения лидерства для ReadIndex.
+// Каждый голосующий узел учитывается один раз. Поля подсчёта голосов
+// и номер раунда проверки защищены cm.mu.
 type verifyFuture struct {
 	deferError
 
@@ -221,13 +214,10 @@ type verifyFuture struct {
 
 var _ Future = (*verifyFuture)(nil)
 
-// vote регистрирует голос узла peerID при подтверждении лидерства.
-// Если лидерство не подтверждено (leader == false), future завершается
-// с ErrNotLeader.
-// Повторный голос от того же peerID игнорируется (дедупликация).
-// При достижении кворума (votes >= quorumSize) future завершается
-// успешно (nil).
-// Метод потокобезопасен, если все вызовы выполняются под блокировкой cm.mu.
+// vote учитывает первое подтверждение от узла peerID.
+// При достижении кворума проверка завершается успешно.
+// Если leader равен false, проверка завершается с ошибкой ErrNotLeader.
+// Требует удержания cm.mu.
 func (v *verifyFuture) vote(peerID int, leader bool) {
 	if !leader {
 		v.respond(ErrNotLeader)

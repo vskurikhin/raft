@@ -8,7 +8,7 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/store"
 )
 
-// benchNoopFSM — тривиальная машина состояний для измерений apply-пути.
+// benchNoopFSM реализует FSM без изменения состояния.
 type benchNoopFSM struct{}
 
 func (benchNoopFSM) Apply(*LogEntry) any { return nil }
@@ -17,8 +17,7 @@ func (benchNoopFSM) Snapshot() (FSMSnapshot, error) { return nil, nil }
 
 func (benchNoopFSM) Restore(io.ReadCloser) error { return nil }
 
-// newBenchCM собирает ConsensusModule с постоянным хранилищем в каталоге dir
-// прямой инициализацией структуры, без запуска горутин.
+// newBenchCM создаёт узел с FileStorage в каталоге dir без запуска горутин.
 func newBenchCM(dir string) *ConsensusModule {
 	cm := &ConsensusModule{storage: store.NewFileStorage(dir)}
 	cm.cmState.currentTerm = 1
@@ -28,10 +27,9 @@ func newBenchCM(dir string) *ConsensusModule {
 	return cm
 }
 
-// BenchmarkPersistToStorageUnchanged измеряет сохранение состояния, при
-// котором журнал не менялся: пишутся только дешёвые ключи. Вызов требует
-// удержания cm.mu, поэтому блокировка берётся один раз до b.ResetTimer и
-// снимается отложенно в этой же функции: Lock/Unlock не входят в ns/op.
+// BenchmarkPersistToStorageUnchanged измеряет сохранение четырёх значений
+// через Set при неизменном журнале. FileStorage пропускает повторную запись
+// тех же значений на диск. Захват и освобождение cm.mu в измерение не входят.
 func BenchmarkPersistToStorageUnchanged(b *testing.B) {
 	cm := newBenchCM(b.TempDir())
 	cm.cmState.log = benchLogEntries(100, benchValueSizeLog)
@@ -46,9 +44,8 @@ func BenchmarkPersistToStorageUnchanged(b *testing.B) {
 	b.StopTimer()
 }
 
-// BenchmarkPersistToStorageLogChanged измеряет сохранение состояния, при
-// котором журнал меняется на каждой итерации и переписывается целиком.
-// Обвязка блокировки идентична BenchmarkPersistToStorageUnchanged.
+// BenchmarkPersistToStorageLogChanged измеряет полную перезапись журнала
+// на каждой итерации. Терм последней записи задаётся как i + 1.
 func BenchmarkPersistToStorageLogChanged(b *testing.B) {
 	cm := newBenchCM(b.TempDir())
 	cm.cmState.log = benchLogEntries(100, benchValueSizeLog)
@@ -67,8 +64,10 @@ func BenchmarkPersistToStorageLogChanged(b *testing.B) {
 	b.StopTimer()
 }
 
-// BenchmarkProcessLogsFileStorage измеряет продвижение применённых записей
-// на постоянном хранилище с тривиальной машиной состояний.
+// BenchmarkProcessLogsFileStorage измеряет вызовы processLogs при неизменном
+// commitIndex = 0. Только первый вызов продвигает lastApplied с −1 до 0,
+// сохраняет состояние и отправляет запись в fsmMutateCh. Остальные вызовы
+// сразу возвращаются. Потребитель канала не вызывает Apply.
 func BenchmarkProcessLogsFileStorage(b *testing.B) {
 	cm := newBenchCM(b.TempDir())
 	cm.fsm = benchNoopFSM{}
@@ -105,13 +104,13 @@ func BenchmarkProcessLogsFileStorage(b *testing.B) {
 	<-consumerDone
 }
 
-// benchValueSizeLog — размер, сопоставимый с журналом работающего узла.
-// Локальная копия, предназначенная для тестов пакета raft.
+// benchValueSizeLog задаёт целевой объём данных команд в байтах
+// для измерений сохранения журнала.
 const benchValueSizeLog = 97 * 1024
 
-// benchLogEntries формирует журнал, кодированный размер которого близок
-// к totalBytes: полезная нагрузка распределена по entries записям.
-// Локальная копия, предназначенная для тестов пакета raft.
+// benchLogEntries создаёт entries записей типа LogCommand. Параметр
+// totalBytes задаёт примерный суммарный размер полей Data без заголовков
+// записей и служебных данных журнала.
 func benchLogEntries(entries, totalBytes int) []LogEntry {
 	payload := totalBytes / entries
 	log := make([]LogEntry, 0, entries)

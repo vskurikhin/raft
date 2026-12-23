@@ -26,9 +26,9 @@ import (
 // CM без запущенной stats (как в raft_cm_metrics_test.go). Ни один тест не
 // изменяет _traceCM.
 
-// newVerifyCounterCM собирает литеральный CM в роли лидера с двумя
-// голосующими (0 — сам узел, 1 — сосед) и заданной очередью pendingVerify.
-// vf.init выполняется вызывающим — счётчики завершаются через канал future.
+// newVerifyCounterCM создаёт лидера с одним голосующим соседом
+// и задаёт счётчик пульсов и очередь запросов подтверждения лидерства.
+// Вызывающий код заранее инициализирует каждый запрос.
 func newVerifyCounterCM(heartbeatTicks uint64, pending ...*verifyFuture) *ConsensusModule {
 	return &ConsensusModule{
 		id:         0,
@@ -55,9 +55,9 @@ func newVerifyCounterCM(heartbeatTicks uint64, pending ...*verifyFuture) *Consen
 	}
 }
 
-// completedVerify собирает verify-запрос с уже собранным кворумом голосов:
-// votes == quorumSize, поэтому при засчитывании голосов соседа он завершается
-// успешно на первом же вызове countVerifyVotesLocked.
+// completedVerify создаёт запрос подтверждения лидерства с голосами
+// обоих узлов. Кворум уже собран, поэтому countVerifyVotesLocked
+// может завершить запрос без дополнительных голосов.
 func completedVerify(enqueuedAtHeartbeat uint64) *verifyFuture {
 	vf := &verifyFuture{
 		quorumSize:          2,
@@ -69,9 +69,9 @@ func completedVerify(enqueuedAtHeartbeat uint64) *verifyFuture {
 	return vf
 }
 
-// TestVerifyCounters_CompletedBeforeHeartbeatTick — verify, завершённый без
-// единого тика пульса после постановки, попадает в знаменатель, но не в
-// числитель: verifyCompleted=1, verifyWaitedHeartbeat=0.
+// TestVerifyCounters_CompletedBeforeHeartbeatTick проверяет, что
+// подтверждение лидерства до следующего пульса увеличивает только
+// счётчик verifyCompleted.
 func TestVerifyCounters_CompletedBeforeHeartbeatTick(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -86,9 +86,9 @@ func TestVerifyCounters_CompletedBeforeHeartbeatTick(t *testing.T) {
 	}
 }
 
-// TestVerifyCounters_CompletedAfterHeartbeatTick — verify, завершённый после
-// тика пульса (счётчик тиков вырос относительно постановки), попадает и в
-// числитель, и в знаменатель: verifyCompleted=1, verifyWaitedHeartbeat=1.
+// TestVerifyCounters_CompletedAfterHeartbeatTick проверяет, что
+// подтверждение лидерства после очередного пульса увеличивает
+// счётчики verifyCompleted и verifyWaitedHeartbeat.
 func TestVerifyCounters_CompletedAfterHeartbeatTick(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -103,12 +103,9 @@ func TestVerifyCounters_CompletedAfterHeartbeatTick(t *testing.T) {
 	}
 }
 
-// TestVerifyCounters_ErrorCompletionDoesNotCount — verify, завершённый с
-// ошибкой (потеря лидерства, выход из цикла лидера), не изменяет ни
-// числитель, ни знаменатель. Проверяются два пути:
-//   - завершение ошибкой напрямую (respond(ErrLeadershipLost), как при выходе
-//     из цикла лидера);
-//   - ранний возврат countVerifyVotesLocked, когда узел уже не лидер.
+// TestVerifyCounters_ErrorCompletionDoesNotCount проверяет, что
+// завершение запроса с ErrLeadershipLost и попытка подсчёта голосов
+// на ведомом оставляют оба счётчика подтверждений без изменений.
 func TestVerifyCounters_ErrorCompletionDoesNotCount(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -139,8 +136,10 @@ func TestVerifyCounters_ErrorCompletionDoesNotCount(t *testing.T) {
 	}
 }
 
-// TestVerifyCounters_MultiplePending — несколько завершающихся запросов
-// учитываются независимо: один дождался тика пульса, другой нет.
+// TestVerifyCounters_MultiplePending проверяет раздельный учёт двух
+// успешных запросов. Счётчик verifyCompleted увеличивается на два,
+// а verifyWaitedHeartbeat — на один, поскольку пульса дождался только
+// один запрос.
 func TestVerifyCounters_MultiplePending(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -165,12 +164,9 @@ func TestVerifyCounters_MultiplePending(t *testing.T) {
 // отправляет свежий AppendEntries с новой эпохой сразу после снятия флага,
 // не меняя ни одного правила кворума.
 
-// verifyRedispatchTransport — транспорт для таймингового теста AC-1: считает
-// вызовы AppendEntries и придерживает каждый из них в полёте до закрытия
-// канала blockCh (после закрытия вызовы проходят немедленно). Поля lastArgs
-// не ведёт, поэтому нет гонки записи между параллельными горутинами
-// репликации (в отличие от mockTransportAE). blockCh унаследован от
-// встроенного mockTransportAE.
+// verifyRedispatchTransport считает вызовы AppendEntries и задерживает
+// ответы до закрытия blockCh, если этот канал задан. После закрытия
+// канала все вызовы завершаются сразу.
 type verifyRedispatchTransport struct {
 	*mockTransportAE
 	calls atomic.Int32
@@ -184,11 +180,9 @@ func (t *verifyRedispatchTransport) AppendEntries(_ ServerID, _ AppendEntriesArg
 	return AppendEntriesReply{Term: 1, Success: true}, nil
 }
 
-// newRedispatchLeaderCM собирает литеральный CM в роли лидера с соседом 1,
-// готовый к запуску цикла лидера (runLeaderLoop). Цикл обрабатывает verifyCh
-// (VerifyLeader), heartbeat-тик и выход по shutdownCh. Поля, нужные только
-// веткам applyCh/commitCh, заданы консервативно (commitIndex = -1, поэтому
-// processLogs по страховочному таймеру не вызывается).
+// newRedispatchLeaderCM создаёт лидера с одним голосующим соседом
+// для проверки повторной отправки AppendEntries. Цикл runLeaderLoop
+// запускает сам тест.
 func newRedispatchLeaderCM(transport Transport) *ConsensusModule {
 	cm := &ConsensusModule{
 		id:                 0,
@@ -247,10 +241,8 @@ func newRedispatchLeaderCM(transport Transport) *ConsensusModule {
 	return cm
 }
 
-// newRedispatchReplicationCM собирает литеральный CM в роли лидера с соседом 1
-// без цикла лидера: рассылка запускается напрямую через
-// leaderSendAEsToPeerIfIdle, а verify-запросы задаются вручную в
-// pendingVerify. Для AC-4 (нет самовоспроизводящейся рассылки).
+// newRedispatchReplicationCM создаёт лидера с одним соседом без запуска
+// runLeaderLoop. Тест сам заполняет pendingVerify и запускает репликацию.
 func newRedispatchReplicationCM(transport *mockTransportAE) *ConsensusModule {
 	cm := &ConsensusModule{
 		id:         0,
@@ -291,10 +283,9 @@ func newRedispatchReplicationCM(transport *mockTransportAE) *ConsensusModule {
 	return cm
 }
 
-// newPendingVerify собирает verify-запрос с уже учтённым голосом лидера
-// (votes = 1) и эпохой epoch: для кворума из 2 голосующих нужен ещё один голос
-// соседа, и голос засчитывается только от AppendEntries, отправленного не
-// раньше постановки запроса (vf.epoch <= dispatchEpoch).
+// newPendingVerify создаёт запрос заданной эпохи с голосом лидера.
+// Для кворума нужен ещё один голос от соседа в ответ на AppendEntries,
+// отправленный не раньше постановки запроса в очередь.
 func newPendingVerify(epoch uint64) *verifyFuture {
 	vf := &verifyFuture{
 		voted:      map[int]struct{}{0: {}},
@@ -315,9 +306,8 @@ func (cm *ConsensusModule) inflightAELoaded(peerID int) bool {
 		cm.leaderState.inflightAE[peerID].Load()
 }
 
-// waitFor опрашивает условие cond с бюджетом budget (poll-интервал condition,
-// а не фиксированная пауза). Единственная допустимая форма ожидания условия
-// в новых тестах.
+// waitFor периодически проверяет условие cond и завершает тест
+// с ошибкой, если оно не выполнено за время budget.
 func waitFor(t *testing.T, desc string, budget time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(budget)
@@ -330,25 +320,12 @@ func waitFor(t *testing.T, desc string, budget time.Duration, cond func() bool) 
 	t.Fatalf("не дождались условия: %s (за %v)", desc, budget)
 }
 
-// TestVerifyRedispatch_AC1_CompletesBeforeHeartbeat — главный тайминговый
-// критерий AC-1: VerifyLeader, поставленный в момент активной горутины
-// репликации соседа, завершается быстрее DefaultHeartbeatTimeout благодаря
-// немедленной перерассылке.
-//
-// Сценарий:
-//  1. Запущен цикл лидера (обрабатывает verifyCh и heartbeat).
-//  2. Активная горутина репликации соседа 1: флаг inflightAE[1] занят,
-//     транспорт придерживает первый AppendEntries в полёте (dispatchEpoch = 0).
-//  3. VerifyLeader поставлен в этот момент: цикл лидера инкрементирует эпоху
-//     до 1 и ставит запрос в pendingVerify; голос от летящего AppendEntries
-//     (старой эпохи 0) не засчитывается, а новый AppendEntries не отправляется
-//     (флаг занят).
-//  4. Транспорт освобождается: завершившаяся горутина перерассылает свежий
-//     AppendEntries с новой эпохой 1, голос засчитывается, запрос завершается.
-//     Время от освобождения до завершения — микросекунды, много меньше пульса.
-//
-// До изменения (без перерассылки) запрос завершился бы только ближайшим тиком
-// пульса — до 33 мс, порог проверки 20 мс (30 мс под -race) нарушается.
+// TestVerifyRedispatch_AC1_CompletesBeforeHeartbeat проверяет, как быстро
+// завершается VerifyLeader при повторной отправке AppendEntries.
+// Тест задерживает первый ответ, ставит запрос в очередь и ждёт пульса.
+// Замер начинается непосредственно перед снятием блокировки и заканчивается
+// при получении результата. Допустимое время составляет менее 20 мс
+// или менее 30 мс при непустой переменной окружения GORACE.
 func TestVerifyRedispatch_AC1_CompletesBeforeHeartbeat(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -412,10 +389,9 @@ func TestVerifyRedispatch_AC1_CompletesBeforeHeartbeat(t *testing.T) {
 	}
 }
 
-// TestVerifyRedispatch_AC2_NonvoterDoesNotVote — критерий AC-2: голос не
-// засчитывается от узла вне голосующих актуальной конфигурации
-// (hasVote(latest, peerID) == false). Сосед 1 демотирован в неголосующего:
-// его подтверждение пульса голосом не является.
+// TestVerifyRedispatch_AC2_NonvoterDoesNotVote проверяет, что голос
+// соседа не учитывается, если в конфигурации latest он уже лишён
+// права голоса, хотя в committed ещё числится голосующим.
 func TestVerifyRedispatch_AC2_NonvoterDoesNotVote(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -456,9 +432,9 @@ func TestVerifyRedispatch_AC2_NonvoterDoesNotVote(t *testing.T) {
 	}
 }
 
-// TestVerifyRedispatch_AC3_StaleEpochDoesNotVote — критерий AC-3: голос не
-// засчитывается от ответа на AppendEntries, отправленный до постановки
-// verify-запроса (vf.epoch > dispatchEpoch). Эпоха-фильтр не ослаблен.
+// TestVerifyRedispatch_AC3_StaleEpochDoesNotVote проверяет, что ответ
+// на AppendEntries из предыдущей эпохи не засчитывается как голос
+// за текущий запрос, а ответ из эпохи запроса засчитывается.
 func TestVerifyRedispatch_AC3_StaleEpochDoesNotVote(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -509,15 +485,10 @@ func TestVerifyRedispatch_AC3_StaleEpochDoesNotVote(t *testing.T) {
 	}
 }
 
-// TestVerifyRedispatch_AC4_NoSelfReproducingDispatch — критерий AC-4: нет
-// самовоспроизводящейся рассылки. Проверяется числом вызовов AppendEntries
-// на транспорте:
-//   - при пустом pendingVerify завершение горутины репликации не порождает
-//     новой рассылки;
-//   - при одном verify — порождает не более одной дополнительной рассылки на
-//     соседа (после завершения запроса очередь пуста, повторной перерассылки
-//     нет);
-//   - при завершении по _replicationSkip — не порождает вовсе.
+// TestVerifyRedispatch_AC4_NoSelfReproducingDispatch проверяет число
+// вызовов AppendEntries. Один новый запрос подтверждения лидерства
+// вызывает ровно одну повторную отправку. При пустой очереди или
+// пропуске репликации (_replicationSkip) повторной отправки нет.
 func TestVerifyRedispatch_AC4_NoSelfReproducingDispatch(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -605,9 +576,9 @@ func TestVerifyRedispatch_AC4_NoSelfReproducingDispatch(t *testing.T) {
 	})
 }
 
-// TestVerifyRedispatch_AC5_FlagsResetOnBecomeFollower — критерий AC-5 (часть 1):
-// после смены роли (becomeFollowerLocked) все inflightAE сбрасываются в false —
-// флаг не залипает.
+// TestVerifyRedispatch_AC5_FlagsResetOnBecomeFollower проверяет,
+// что при переходе в роль ведомого becomeFollowerLocked сбрасывает
+// флаг inflightAE для соседа.
 func TestVerifyRedispatch_AC5_FlagsResetOnBecomeFollower(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -626,10 +597,9 @@ func TestVerifyRedispatch_AC5_FlagsResetOnBecomeFollower(t *testing.T) {
 	}
 }
 
-// TestVerifyRedispatch_AC5_FlagsResetOnLeaderLoopExit — критерий AC-5 (часть 2):
-// после выхода из цикла лидера все inflightAE сбрасываются в false. Выход по
-// остановке узла (shutdownCh) не проходит через becomeFollowerLocked — сброс
-// выполняет defer цикла лидера.
+// TestVerifyRedispatch_AC5_FlagsResetOnLeaderLoopExit проверяет,
+// что при остановке узла выход из runLeaderLoop сбрасывает флаг
+// inflightAE для соседа.
 func TestVerifyRedispatch_AC5_FlagsResetOnLeaderLoopExit(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -655,10 +625,9 @@ func TestVerifyRedispatch_AC5_FlagsResetOnLeaderLoopExit(t *testing.T) {
 	}
 }
 
-// TestVerifyRedispatch_AC6_LeadershipTransfer — критерий AC-6: передача
-// лидерства (handleLeadershipTransfer) успешна, без утечек горутин (leaktest),
-// и после передачи на новом лидере ни один флаг inflightAE не залипает
-// (инвариант «на одного соседа не более одной живой горутины репликации»).
+// TestVerifyRedispatch_AC6_LeadershipTransfer проверяет, что лидерство
+// переходит к выбранному узлу и у нового лидера в момент проверки
+// сброшены флаги inflightAE для всех соседей.
 func TestVerifyRedispatch_AC6_LeadershipTransfer(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -697,9 +666,9 @@ func TestVerifyRedispatch_AC6_LeadershipTransfer(t *testing.T) {
 	cm.mu.Unlock()
 }
 
-// TestVerifyRedispatch_AECounter — контроль счётчика исходящих AppendEntries
-// (aeSentPerPeer): каждая фактическая отправка AE соседу инкрементирует
-// счётчик по соседу, и счётчик экспонируется в статистике CM.
+// TestVerifyRedispatch_AECounter проверяет, что после одной отправки
+// AppendEntries счётчик aeSentPerPeer для соседа равен единице
+// и отчёт содержит AESent=1.
 func TestVerifyRedispatch_AECounter(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -731,10 +700,8 @@ func TestVerifyRedispatch_AECounter(t *testing.T) {
 // verifyRedispatched). Окно не переживает смену лидерства, а частота
 // перерассылок ограничена по построению.
 
-// throttleTransport — транспорт для тестов троттлинга: считает вызовы
-// AppendEntries и придерживает КАЖДЫЙ вызов в полёте до получения токена из
-// release (по одному токену на вызов). Даёт детерминированный контроль над
-// моментом завершения каждого AppendEntries без фиксированных пауз.
+// throttleTransport считает вызовы AppendEntries и задерживает каждый
+// ответ до получения отдельного сигнала из канала release.
 type throttleTransport struct {
 	*mockTransportAE
 	calls   atomic.Int32
@@ -747,10 +714,9 @@ func (t *throttleTransport) AppendEntries(_ ServerID, _ AppendEntriesArgs) (Appe
 	return AppendEntriesReply{Term: 1, Success: true}, nil
 }
 
-// newThrottleCM собирает литеральный CM в роли лидера с соседом 1 и заданным
-// интервалом троттлинга verifyRedispatchMinInterval. По образцу
-// newRedispatchReplicationCM; окно троттлинга инициализируется там же, где
-// inflightAE (лидер работающей системы всегда имеет свежую карту окна).
+// newThrottleCM создаёт лидера с одним соседом и задаёт минимальный
+// интервал между повторными отправками AppendEntries для подтверждения
+// лидерства.
 func newThrottleCM(transport Transport, interval time.Duration) *ConsensusModule {
 	cm := &ConsensusModule{
 		id:         0,
@@ -792,22 +758,19 @@ func newThrottleCM(transport Transport, interval time.Duration) *ConsensusModule
 	return cm
 }
 
-// redispatchCounters возвращает счётчики перерассылок по соседу 1 под cm.mu.
+// redispatchCounters возвращает два счётчика для соседа 1.
+// Первый учитывает повторные отправки, второй — пропуски
+// из-за ограничения частоты.
 func (cm *ConsensusModule) redispatchCounters() (redispatched, suppressed int64) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	return cm.counters.verifyRedispatched[1], cm.counters.verifyRedispatchSuppressed[1]
 }
 
-// TestVerifyRedispatchThrottle_AC2_WindowSuppressesRedispatch — критерий AC-2
-// (детерминированный): окно троттлинга блокирует повторную перерассылку.
-// Сценарий: выполненная перерассылка ставит метку окна (интервал задан
-// заведомо большим, поэтому окно не истекает); новый verify-запрос с эпохой
-// позже отправки в пределах окна НЕ порождает отправку: счётчик
-// verifyRedispatched не растёт, verifyRedispatchSuppressed растёт, вызовов
-// AppendEntries больше нет. Детерминизм — без sleep: окно активно по
-// построению (большой интервал), управление завершением AppendEntries — через
-// транспорт.
+// TestVerifyRedispatchThrottle_AC2_WindowSuppressesRedispatch проверяет,
+// что до истечения заданного интервала новый запрос подтверждения
+// лидерства увеличивает verifyRedispatchSuppressed без дополнительного
+// вызова AppendEntries.
 func TestVerifyRedispatchThrottle_AC2_WindowSuppressesRedispatch(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -863,9 +826,9 @@ func TestVerifyRedispatchThrottle_AC2_WindowSuppressesRedispatch(t *testing.T) {
 	}
 }
 
-// TestVerifyRedispatchThrottle_AC3_PastWindowAllowsRedispatch — критерий AC-3
-// (детерминированная часть): при метке окна в прошлом (окно свободно)
-// перерассылка выполняется — счётчик verifyRedispatched растёт.
+// TestVerifyRedispatchThrottle_AC3_PastWindowAllowsRedispatch проверяет,
+// что при значении nextVerifyRedispatchAt в прошлом лидер повторно
+// отправляет AppendEntries ровно один раз.
 func TestVerifyRedispatchThrottle_AC3_PastWindowAllowsRedispatch(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -915,11 +878,10 @@ func TestVerifyRedispatchThrottle_AC3_PastWindowAllowsRedispatch(t *testing.T) {
 	}
 }
 
-// TestVerifyRedispatchThrottle_AC3_IntervalExpiryAllowsRedispatch — критерий
-// AC-3 (тайминговая форма): при укороченном интервале окно подавляет
-// перерассылку до истечения интервала и возобновляет её после. Проверка
-// «не ранее истечения интервала» — по счётчику. Допуск на CI — серия
-// -race -count=10 (не более 1 отказа из 10).
+// TestVerifyRedispatchThrottle_AC3_IntervalExpiryAllowsRedispatch
+// проверяет, что в течение 30 мс после повторной отправки AppendEntries
+// лидер пропускает следующую попытку. Когда интервал истекает,
+// новый запрос снова вызывает повторную отправку.
 func TestVerifyRedispatchThrottle_AC3_IntervalExpiryAllowsRedispatch(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1008,10 +970,9 @@ func TestVerifyRedispatchThrottle_AC3_IntervalExpiryAllowsRedispatch(t *testing.
 	})
 }
 
-// TestVerifyRedispatchThrottle_AC4_WindowDoesNotSurviveLeadership — критерий
-// AC-4: окно троттлинга не переживает смену лидерства. После becomeFollowerLocked
-// и нового вступления в лидерство карта окна свежая (нулевые метки), поэтому
-// первая перерассылка нового лидерства немедленна.
+// TestVerifyRedispatchThrottle_AC4_WindowDoesNotSurviveLeadership
+// проверяет, что при повторном избрании лидером узел начинает работу
+// с пустой таблицей nextVerifyRedispatchAt.
 func TestVerifyRedispatchThrottle_AC4_WindowDoesNotSurviveLeadership(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1046,10 +1007,10 @@ func TestVerifyRedispatchThrottle_AC4_WindowDoesNotSurviveLeadership(t *testing.
 	}
 }
 
-// TestVerifyRedispatchThrottle_AC5_FrequencyBound — критерий AC-5: граница
-// частоты перерассылок по построению. При укороченном интервале за окно
-// времени T (≥ 5 интервалов) число фактических перерассылок соседу не
-// превышает ceil(T/интервал) + 1 независимо от числа запросов.
+// TestVerifyRedispatchThrottle_AC5_FrequencyBound проверяет верхнюю
+// границу числа повторных отправок AppendEntries одному соседу.
+// За время elapsed допускается не более ceil(elapsed / interval) + 1
+// таких отправок.
 func TestVerifyRedispatchThrottle_AC5_FrequencyBound(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1107,13 +1068,9 @@ func TestVerifyRedispatchThrottle_AC5_FrequencyBound(t *testing.T) {
 	}
 }
 
-// TestVerifyLeader_TwoNodes_FollowerDownNoQuorum — пороговый тест n=2:
-// при отключённом follower'е подтверждение лидерства НЕ наступает
-// (порог quorumSize(2)=2, есть только self-голос); после восстановления
-// связи — наступает после первого ack'а follower'а.
-//
-// Старый код (порог len(peerIds)/2+1 = 1) подтверждал бы лидерство
-// в одиночку — тест дискриминирует.
+// TestVerifyLeader_TwoNodes_FollowerDownNoQuorum проверяет, что
+// в кластере из двух узлов запрос VerifyLeader остаётся в ожидании
+// при отключённом ведомом и завершается после восстановления связи.
 func TestVerifyLeader_TwoNodes_FollowerDownNoQuorum(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 2)
@@ -1139,14 +1096,10 @@ func TestVerifyLeader_TwoNodes_FollowerDownNoQuorum(t *testing.T) {
 	}
 }
 
-// TestVerifyLeader_FourNodes_OneFollowerNotEnough — порог 3/4:
-// self + один подключённый follower (2/4) НЕ подтверждают лидерство,
-// сколько бы повторных подтверждений пульса ни прислал тот же follower
-// (дедупликация голосов по peer). После подключения второго follower'а
-// (3/4 = кворум) подтверждение наступает.
-//
-// Старый код (порог len(peerIds)/2+1 = 2) подтверждал бы при self + 1
-// follower — тест дискриминирует.
+// TestVerifyLeader_FourNodes_OneFollowerNotEnough проверяет, что
+// в кластере из четырёх узлов лидеру для подтверждения лидерства
+// нужны голоса двух разных ведомых. Повторных ответов одного ведомого
+// недостаточно.
 func TestVerifyLeader_FourNodes_OneFollowerNotEnough(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 4)
@@ -1177,11 +1130,8 @@ func TestVerifyLeader_FourNodes_OneFollowerNotEnough(t *testing.T) {
 	}
 }
 
-// TestVerifyLeader_FourNodes_OneDownStillVerifies — позитивный контроль:
-// при одном отключённом follower (живы 3/4) подтверждение наступает.
-// Окно ожидания включает несколько heartbeat-интервалов
-// (подтверждение может задержаться до следующего тика heartbeat из-за
-// занятого inflightAE).
+// TestVerifyLeader_FourNodes_OneDownStillVerifies проверяет, что
+// трёх доступных узлов из четырёх достаточно для подтверждения лидерства.
 func TestVerifyLeader_FourNodes_OneDownStillVerifies(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 4)
@@ -1198,13 +1148,9 @@ func TestVerifyLeader_FourNodes_OneDownStillVerifies(t *testing.T) {
 	}
 }
 
-// TestVerifyLeader_NonvoterAckDoesNotVote — негатив по неголосующему:
-// после DemoteVoter живы только лидер и неголосующий с непрерывными
-// ack'ами — подтверждение НЕ наступает: ack неголосующего голосом не
-// является, порог 2 голосов (3 voters) собирается только из голосующих.
-//
-// Старый код голосовал на каждый success-ответ без фильтра Suffrage —
-// self + неголосующий давали бы 2 голоса и ложное подтверждение.
+// TestVerifyLeader_NonvoterAckDoesNotVote проверяет, что после
+// DemoteVoter ответы соседа без права голоса не дают лидеру кворума,
+// когда остальные голосующие узлы отключены.
 func TestVerifyLeader_NonvoterAckDoesNotVote(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 4)
@@ -1256,10 +1202,8 @@ func TestVerifyLeader_NonvoterAckDoesNotVote(t *testing.T) {
 	}
 }
 
-// TestVerifyFuture_VoteDeduplication — белый короб на verifyFuture.vote:
-// повторные голоса одного peerID не накапливаются.
-// Прямая проверка счётчика: два голоса одного узла дают votes=1,
-// голос другого узла — votes=2.
+// TestVerifyFuture_VoteDeduplication проверяет, что verifyFuture.vote
+// засчитывает только один голос от каждого узла.
 func TestVerifyFuture_VoteDeduplication(t *testing.T) {
 	vf := &verifyFuture{
 		voted:      make(map[int]struct{}),
@@ -1278,19 +1222,11 @@ func TestVerifyFuture_VoteDeduplication(t *testing.T) {
 	}
 }
 
-// TestVerifyLeader_EpochFilter: голос учитывается только если AE отправлен
-// не раньше постановки запроса (vf.epoch <= dispatchEpoch).
-//
-// Предмет обоих подслучаев — «AE, отправленный до постановки, не голосует» —
-// требует vf.epoch > dispatchEpoch, то есть ровно условия перерассылки:
-// завершившаяся горутина репликации видит в pendingVerify запрос с эпохой позже
-// отправки и немедленно отправляет свежий AE с новой эпохой. Поэтому подслучай
-// «до постановки» разбит на две фазы, разделённые гейтом транспорта: фаза 1
-// фиксирует, что ответ AE старой эпохи голосом не является (утверждение
-// детерминировано — перерассылка придержана гейтом); фаза 2 освобождает гейт и
-// проверяет, что перерассланный AE с новой эпохой голос засчитывает. Без гейта
-// утверждение фазы 1 было бы гоночным, а несогласованная фикстура (verifyEpoch,
-// не покрывающая эпоху запроса) дала бы бесконечную эстафету горутин.
+// TestVerifyLeader_EpochFilter проверяет, что голос соседа учитывается
+// только при vf.epoch <= dispatchEpoch. Тест задерживает ответ на
+// повторный вызов AppendEntries и проверяет, что ответ из более ранней
+// эпохи не дал голоса. После снятия блокировки запрос получает один
+// голос. Третьей отправки нет.
 func TestVerifyLeader_EpochFilter(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1404,27 +1340,13 @@ func TestVerifyLeader_EpochFilter(t *testing.T) {
 	})
 }
 
-// TestVerifyLeader_MultiplePendingDifferentEpochs — фильтр по раунду
-// верификации применяется к каждому ожидающему запросу отдельно.
-//
-// dispatchEpoch — раунд, снятый в момент отправки AppendEntries. Голос
-// засчитывается только тем запросам верификации, которые были поставлены не
-// позже отправки (epoch запроса не больше dispatchEpoch). Набравшие кворум
-// запросы покидают очередь, остальные сохраняются в исходном порядке.
-//
-// В очереди есть запрос с эпохой 7 при dispatchEpoch = 5 (поставленный позже
-// отправки) — ровно условие перерассылки: завершившаяся горутина отправляет
-// свежий AE с новой эпохой. Поэтому проверка разбита на две фазы, разделённые
-// гейтом транспорта: фаза 1 фиксирует голоса от AE старой эпохи (детерминировано
-// — перерассылка придержана гейтом); фаза 2 освобождает гейт и проверяет
-// сходимость после перерассланного AE. Согласованная фикстура
-// (verifyEpoch = максимум эпох) делает эстафету конечной: 7 <= 7.
-//
-// Запрос vfSame (эпоха 5, кворум 3) недобирает голос до кворума: в фикстуре
-// лишь два источника голоса — лидер (self-голос учтён при создании) и сосед 1
-// (единственный получатель AppendEntries). Повторный голос соседа от
-// перерассланного AE дедуплицируется (verifyFuture.vote), поэтому vfSame
-// остаётся в очереди с 2 голосами из 3 — это и есть честная сходимость фазы 2.
+// TestVerifyLeader_MultiplePendingDifferentEpochs проверяет подсчёт
+// голосов для каждого запроса с сохранением порядка очереди.
+// Ответ на AppendEntries эпохи 5 завершает запрос эпохи 3 и даёт
+// второй голос запросу эпохи 5. Повторная отправка в эпохе 7 позволяет
+// завершить запрос этой эпохи. Запрос эпохи 5 остаётся в очереди
+// с двумя голосами из трёх, поскольку повторный ответ того же соседа
+// не добавляет голоса.
 func TestVerifyLeader_MultiplePendingDifferentEpochs(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -1575,13 +1497,10 @@ func TestVerifyLeader_MultiplePendingDifferentEpochs(t *testing.T) {
 	}
 }
 
-// TestVerifyLeader_NoVoteOnFailureAndSnapshotPath фиксирует существующее
-// консервативное поведение: подтверждением лидерства считается только
-// успешный ответ AppendEntries. Отказ ведомого (Success: false) и путь
-// отправки снимка голосом не являются, запрос остаётся в очереди.
-//
-// Вопрос о том, следует ли считать такие контакты подтверждением лидерства,
-// за пределами данной проверки и производственным кодом не решается.
+// TestVerifyLeader_NoVoteOnFailureAndSnapshotPath проверяет, что
+// при отказе ведомого принять AppendEntries или при отправке снимка
+// голос соседа не засчитывается. Запрос подтверждения лидерства
+// остаётся в очереди.
 func TestVerifyLeader_NoVoteOnFailureAndSnapshotPath(t *testing.T) {
 	// newCM собирает литерального лидера с одним ожидающим запросом
 	// верификации: голос лидера уже учтён, для кворума нужен ещё один.

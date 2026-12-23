@@ -10,15 +10,12 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/store"
 )
 
-// errStorageWriteAborted — значение паники прерывающего хранилища.
+// errStorageWriteAborted служит значением panic при имитации сбоя записи.
 var errStorageWriteAborted = errors.New("storage write aborted")
 
-// abortOnWriteStorage — хранилище, прерывающее исполнение на первой записи
-// после взведения. Моделирует единственный способ, которым постоянное
-// хранилище может сообщить о невозможности записи: Storage.Set не
-// возвращает ошибку, поэтому FileStorage при отказе записи завершает
-// исполнение через log.Fatalf. Прерывание внутри процесса позволяет
-// наблюдать, что узел успел пообещать лидеру к моменту отказа записи.
+// abortOnWriteStorage имитирует сбой записи в MapStorage. Метод Set
+// не возвращает ошибку, поэтому хранилище прерывает запись вызовом panic.
+// Тест перехватывает панику и проверяет ответ ведомого лидеру.
 type abortOnWriteStorage struct {
 	*store.MapStorage
 
@@ -36,10 +33,8 @@ func (s *abortOnWriteStorage) Set(key string, value []byte) {
 	s.MapStorage.Set(key, value)
 }
 
-// Методы StoreLogEntries и RewriteLog переопределены явно: из‑за встраивания
-// *MapStorage эти методы автоматически доступны, но без явного переопределения
-// управляемая точка отказа не сработала бы на пути записи журнала.
-// Скалярные и журнальные отказы проверяются раздельно.
+// StoreLogEntries и RewriteLog вызывают maybeAbort перед записью журнала.
+// Без этих методов вызов попадал бы сразу во встроенное MapStorage.
 func (s *abortOnWriteStorage) StoreLogEntries(fromIndex int, entries []LogEntry) LogWriteResult {
 	s.maybeAbort(true)
 	return s.MapStorage.StoreLogEntries(fromIndex, entries)
@@ -50,9 +45,8 @@ func (s *abortOnWriteStorage) RewriteLog(entries []LogEntry) LogWriteResult {
 	return s.MapStorage.RewriteLog(entries)
 }
 
-// maybeAbort прерывает выполнение операции записи, если ранее была активирована
-// точка отказа. Параметр journal указывает, что операция относится к журналу:
-// в этом случае дополнительно учитывается состояние флага journalArmed.
+// maybeAbort имитирует сбой записи, увеличивая счётчик и вызывая panic.
+// Флаг armed включает сбой для любой записи, а journalArmed — только для журнала.
 func (s *abortOnWriteStorage) maybeAbort(journal bool) {
 	if s.armed.Load() || (journal && s.journalArmed.Load()) {
 		s.hits.Add(1)
@@ -60,9 +54,10 @@ func (s *abortOnWriteStorage) maybeAbort(journal bool) {
 	}
 }
 
-// newAbortOnWriteInstallSnapshotCM собирает ведомого с уже установленным
-// снимком (lastSnapshotIndex=10, терм 2, пустой журнал) и хранилищем,
-// прерывающим запись постоянного состояния.
+// newAbortOnWriteInstallSnapshotCM создаёт ведомого с хранилищем,
+// в котором можно прервать Set или запись журнала. Для этого состояние
+// и журнал сохраняются раздельно. При атомарном сохранении обе операции
+// заменяет один вызов StoreState.
 func newAbortOnWriteInstallSnapshotCM() (*ConsensusModule, *abortOnWriteStorage) {
 	storage := &abortOnWriteStorage{MapStorage: store.NewMapStorage()}
 	cm, _ := newInstallSnapshotCM()
@@ -70,31 +65,36 @@ func newAbortOnWriteInstallSnapshotCM() (*ConsensusModule, *abortOnWriteStorage)
 	return cm, storage
 }
 
-// runInstallSnapshotUntilAbort доставляет InstallSnapshot в обработчик из
-// отдельной горутины и возвращает ответ, отправленный отложенным блоком.
-// Прерывание записи постоянного состояния поглощается; любая другая паника
-// пробрасывается дальше.
+// runInstallSnapshotUntilAbort запускает runFSM и обработчик InstallSnapshot
+// в отдельных горутинах и возвращает ответ ведомого. В горутине runFSM
+// перехватывает только панику с ошибкой errStorageWriteAborted.
 func runInstallSnapshotUntilAbort(
 	t *testing.T, cm *ConsensusModule, req *InstallSnapshotRequest, data []byte,
 ) InstallSnapshotResponse {
 	t.Helper()
 	respCh := make(chan RPCResponse, 1)
 	done := make(chan struct{})
+	fsmDone := make(chan struct{})
 	go func() {
-		defer close(done)
+		defer close(fsmDone)
+		defer close(cm.shutdownCh)
 		defer func() {
 			r := recover()
-			if r == nil {
-				return
-			}
 			if err, ok := r.(error); ok && errors.Is(err, errStorageWriteAborted) {
 				return
 			}
-			panic(r)
+			if r != nil {
+				panic(r)
+			}
 		}()
+		cm.runFSM()
+	}()
+	go func() {
+		defer close(done)
 		cm.handleInstallSnapshot(RPC{Command: req, Reader: bytes.NewReader(data), RespChan: respCh}, req)
 	}()
 	<-done
+	<-fsmDone
 
 	resp := <-respCh
 	reply, ok := resp.Reply.(*InstallSnapshotResponse)
@@ -104,16 +104,16 @@ func runInstallSnapshotUntilAbort(
 	return *reply
 }
 
-// TestInstallSnapshot_NotSuccessfulBeforePersist проверяет порядок
-// «сохранение → Success» на отказе скалярной записи: если запись постоянного
-// состояния не завершилась, ведомый не имеет права сообщить лидеру об
-// успешной установке снимка. Ответ об успехе, выставленный до сохранения,
-// означал бы, что лидер перестанет досылать снимок, а ведомый после
-// перезапуска его не найдёт.
+// TestInstallSnapshot_NotSuccessfulBeforePersist проверяет, что при сбое
+// первого вызова Set ведомый не подтверждает установку снимка.
 func TestInstallSnapshot_NotSuccessfulBeforePersist(t *testing.T) {
+	t.Log("profile=legacy; atomic snapshot integration is deferred")
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	cm, storage := newAbortOnWriteInstallSnapshotCM()
+	if cm.atomicStorage != nil {
+		t.Fatal("expected legacy snapshot profile")
+	}
 	data := installSnapshotRequestData(t, map[string]string{"k0": "v0"})
 	req := installSnapshotRequest(99, 12, 2, data) // новее имеющегося (10)
 
@@ -128,15 +128,17 @@ func TestInstallSnapshot_NotSuccessfulBeforePersist(t *testing.T) {
 	}
 }
 
-// TestInstallSnapshot_NotSuccessfulBeforeJournalPersist проверяет тот же
-// порядок на отказе именно операции журнала: скаляры снимка записаны, но
-// полная замена журнала не завершилась — Success всё равно обязан быть
-// ложным. Переопределение обеих операций журнала не позволяет
-// promoted-методу обойти управляемую точку отказа.
+// TestInstallSnapshot_NotSuccessfulBeforeJournalPersist проверяет, что
+// ведомый не подтверждает установку снимка при сбое замены журнала,
+// даже если все четыре значения уже сохранены через Set.
 func TestInstallSnapshot_NotSuccessfulBeforeJournalPersist(t *testing.T) {
+	t.Log("profile=legacy; atomic snapshot integration is deferred")
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	cm, storage := newAbortOnWriteInstallSnapshotCM()
+	if cm.atomicStorage != nil {
+		t.Fatal("expected legacy snapshot profile")
+	}
 	data := installSnapshotRequestData(t, map[string]string{"k0": "v0"})
 	req := installSnapshotRequest(99, 12, 2, data) // новее имеющегося (10)
 
@@ -151,13 +153,17 @@ func TestInstallSnapshot_NotSuccessfulBeforeJournalPersist(t *testing.T) {
 	}
 }
 
-// TestInstallSnapshot_StateDurableOnSuccess проверяет вторую половину того
-// же порядка: к моменту, когда ведомый отвечает Success, водяные знаки
-// снимка и уплотнённый журнал уже лежат в хранилище.
+// TestInstallSnapshot_StateDurableOnSuccess проверяет содержимое MapStorage
+// после успешного ответа ведомого. Индекс и терм снимка должны быть сохранены,
+// а журнал должен быть пуст.
 func TestInstallSnapshot_StateDurableOnSuccess(t *testing.T) {
+	t.Log("profile=legacy; atomic snapshot integration is deferred")
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
 	cm, _ := newInstallSnapshotCM()
+	if cm.atomicStorage != nil {
+		t.Fatal("expected legacy snapshot profile")
+	}
 	storage, ok := cm.storage.(*store.MapStorage)
 	if !ok {
 		t.Fatalf("unexpected storage type %T", cm.storage)

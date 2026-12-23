@@ -5,11 +5,15 @@ import "errors"
 // ErrRaftShutdown — ошибка, возвращаемая операциями остановленного узла Raft.
 var ErrRaftShutdown = errors.New("raft: raft is shutdown")
 
-// ErrEnqueueTimeout — ошибка истечения срока ожидания постановки операции в очередь.
+// ErrEnqueueTimeout означает, что истекло время ожидания постановки
+// операции в очередь или получения ответа на RPC.
 var ErrEnqueueTimeout = errors.New("raft: timeout enqueuing operation")
 
-// ErrLogNotFound — маркерная ошибка отсутствия сохранённого журнала. LoadLog
-// возвращает её, когда журнал ещё не создан; существующий пустой журнал даёт
-// пустой срез и nil. Сравнивается через errors.Is; ошибка чтения или
-// декодирования этой ошибкой не маскируется.
+// ErrLogNotFound означает, что журнал ещё не создан. Если журнал создан,
+// но пуст, LoadLog возвращает пустой срез и nil. Ошибки чтения
+// и декодирования можно отличить от ErrLogNotFound с помощью errors.Is.
 var ErrLogNotFound = errors.New("raft: log not found")
+
+// ErrLegacyState означает, что хранилище содержит состояние в прежнем
+// формате. Для перехода на атомарное хранение данные нужно преобразовать.
+var ErrLegacyState = errors.New("legacy persistent state requires migration")

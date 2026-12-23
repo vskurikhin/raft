@@ -8,10 +8,8 @@ import (
 	"github.com/fortytw2/leaktest"
 )
 
-// newSyntheticHarness создаёт Harness без кластера: заполнены только
-// поля, читаемые предикатами ожидания (commits, connected, n, t).
-// Используется для юнит-тестов waitFor/committedOn, где нужен полный
-// контроль над содержимым h.commits.
+// newSyntheticHarness создаёт Harness без запуска узлов. Тесты сами
+// задают состояние узлов и содержимое h.commits.
 func newSyntheticHarness(t *testing.T, n int) *Harness {
 	t.Helper()
 	h := &Harness{
@@ -67,8 +65,8 @@ func TestWaitFor_ConditionBecomesTrue(t *testing.T) {
 }
 
 // TestWaitFor_TimeoutDiagnostics: условие никогда не истинно — waitFor
-// исчерпывает бюджет и возвращает структурированную диагностику
-// (§21 architecture.md: ожидание, бюджет, достигнутое состояние).
+// исчерпывает бюджет и возвращает структурированную диагностику:
+// ожидание, бюджет, достигнутое состояние.
 func TestWaitFor_TimeoutDiagnostics(t *testing.T) {
 	h := newSyntheticHarness(t, 3)
 	h.commits[0] = []CommitEntry{{Data: intCommandBytes(41), Index: 1, Term: 1}}
@@ -92,10 +90,9 @@ func TestWaitFor_TimeoutDiagnostics(t *testing.T) {
 	}
 }
 
-// TestCommittedOn_NotWeakerThanAssert — регрессионный тест:
-// предикат ожидания не слабее assert'а CheckCommitted.
-// Узел, «ушедший вперёд» по commits, обязан удерживать converged == false,
-// а wait — не возвращаться преждевременно.
+// TestCommittedOn_NotWeakerThanAssert проверяет, что committedOn
+// возвращает converged == false при разной длине списков
+// зафиксированных записей, даже если команда есть у всех узлов.
 func TestCommittedOn_NotWeakerThanAssert(t *testing.T) {
 	h := newSyntheticHarness(t, 3)
 
@@ -181,7 +178,7 @@ func TestCommittedOn_IgnoresDisconnected(t *testing.T) {
 }
 
 // TestWaitCond_Immediate: условие, истинное с самого начала, — возврат nil
-// без единой паузы опроса (элапс не превышает _pollInterval).
+// без единой паузы опроса (затраченное время не превышает _pollInterval).
 func TestWaitCond_Immediate(t *testing.T) {
 	start := time.Now()
 	err := waitCond("always true", time.Second, func() bool { return true }, nil)
@@ -219,7 +216,7 @@ func TestWaitCond_TimeoutWithDiag(t *testing.T) {
 	}
 }
 
-// TestWaitCond_NilDiag: diag == nil не приводит к панике при таймауте.
+// TestWaitCond_NilDiag: diag == nil не приводит к панике при исчерпании лимита.
 func TestWaitCond_NilDiag(t *testing.T) {
 	err := waitCond("never true", 2*_pollInterval, func() bool { return false }, nil)
 	if err == nil {
@@ -250,8 +247,8 @@ func newFollowerDouble(id, term int) *ConsensusModule {
 }
 
 // TestCheckSingleLeader_SameTermFails: два узла в состоянии Leader
-// с одинаковым термом — ошибка Election Safety возвращается немедленно,
-// без расходования бюджета.
+// с одинаковым термом — ошибка безопасности выборов возвращается
+// немедленно, без расходования бюджета.
 func TestCheckSingleLeader_SameTermFails(t *testing.T) {
 	h := newSyntheticHarness(t, 3)
 	h.cluster[0] = newLeaderDouble(0, 5)
@@ -331,10 +328,9 @@ func TestCheckSingleLeader_NoLeaderFails(t *testing.T) {
 	}
 }
 
-// TestRestartPeer_DoesNotReconnectDisconnected: инвариант связности
-// харнесса — рестарт не восстанавливает логически разорванную связь.
-// После DisconnectPeer(X) + CrashPeer(Y) + RestartPeer(Y) транспорт Y
-// остаётся отключённым от X.
+// TestRestartPeer_DoesNotReconnectDisconnected проверяет, что
+// повторный запуск узла не восстанавливает связь с соседом, ранее
+// отключённым через DisconnectPeer.
 func TestRestartPeer_DoesNotReconnectDisconnected(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -357,8 +353,9 @@ func TestRestartPeer_DoesNotReconnectDisconnected(t *testing.T) {
 	}
 }
 
-// TestWaitForApplyInflight: примитив не-commit ожидания дождается
-// появления inflight-future на лидере после Apply.
+// TestWaitForApplyInflight проверяет, что waitForApplyInflight
+// завершается, когда у изолированного лидера появляется новый запрос
+// Apply. Без кворума лидер не может зафиксировать запись.
 func TestWaitForApplyInflight(t *testing.T) {
 	h := NewHarness(t, 3)
 	defer h.Shutdown()

@@ -22,10 +22,14 @@ import (
 	"github.com/vskurikhin/raft/pkg/api"
 )
 
-// expectedBasis — базис b51e637, от которого собирается baseline A.
+// expectedBasis — идентификатор версии в Git, из которой собрана эталонная программа.
 const expectedBasis = "b51e6373f3fe8ecc2739f15f09dd8f092d3090ad"
 
-// baselineManifest — ожидаемая структура provenance для baseline A.
+// baselineManifest описывает сведения об эталонной сборке в формате JSON.
+// Поле basis содержит идентификатор версии в Git, executable_sha256 —
+// контрольную сумму SHA-256 исполняемого файла в шестнадцатеричном виде.
+// Поля go_version, goos, goarch и cgo задают версию Go, операционную
+// систему, архитектуру и режим CGO. Поле recipe описывает способ сборки.
 type baselineManifest struct {
 	Basis            string `json:"basis"`
 	ExecutableSHA256 string `json:"executable_sha256"`
@@ -47,11 +51,13 @@ type stage4Node struct {
 	cancel   context.CancelFunc
 }
 
-// TestStage4HTTPParity сравнивает HTTP-семантику baseline A (b51e637) и
-// текущей production-сборки на двух изолированных трёхузловых кластерах.
-// A берётся из RAFT_STAGE4_BASELINE_BIN, provenance — из
-// RAFT_STAGE4_BASELINE_MANIFEST. Без переменной тест пропускается; при
-// заданном неверном artifact/manifest — FAIL.
+// TestStage4HTTPParity проверяет ответы HTTP API и сравнивает итоговые
+// значения ключей в двух трёхузловых кластерах с эталонной и текущей сборками.
+//
+// RAFT_STAGE4_BASELINE_BIN задаёт путь к эталонному исполняемому файлу,
+// а RAFT_STAGE4_BASELINE_MANIFEST — к файлу JSON со сведениями о сборке.
+// Если хотя бы один путь пуст, тест пропускается. При ошибке чтения
+// или проверки файлов тест завершается с ошибкой.
 func TestStage4HTTPParity(t *testing.T) {
 	baselineBin := os.Getenv("RAFT_STAGE4_BASELINE_BIN")
 	manifestPath := os.Getenv("RAFT_STAGE4_BASELINE_MANIFEST")
@@ -94,7 +100,7 @@ func TestStage4HTTPParity(t *testing.T) {
 	compareFinalState(t, baseNodes, prodNodes)
 }
 
-// readBaselineManifest читает и разбирает JSON provenance.
+// readBaselineManifest читает сведения об эталонной сборке из файла JSON.
 func readBaselineManifest(t *testing.T, path string) baselineManifest {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -108,7 +114,9 @@ func readBaselineManifest(t *testing.T, path string) baselineManifest {
 	return m
 }
 
-// verifyManifest проверяет basis, SHA бинарника и совместимость окружения.
+// verifyManifest сверяет исходную версию и контрольную сумму SHA-256
+// исполняемого файла. Версию Go, операционную систему и архитектуру
+// сравнивает с текущими, если они указаны в файле.
 func verifyManifest(t *testing.T, m baselineManifest, binPath string) {
 	t.Helper()
 	if m.Basis != expectedBasis {
@@ -130,7 +138,7 @@ func verifyManifest(t *testing.T, m baselineManifest, binPath string) {
 	}
 }
 
-// sha256File возвращает SHA-256 файла в hex.
+// sha256File возвращает контрольную сумму SHA-256 файла в шестнадцатеричном виде.
 func sha256File(t *testing.T, path string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -141,7 +149,8 @@ func sha256File(t *testing.T, path string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// buildProductionBinary собирает текущий код ./cmd во временный бинарник.
+// buildProductionBinary собирает исполняемый файл raftkv из пакета ./cmd
+// во временном каталоге теста и возвращает путь к нему.
 func buildProductionBinary(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -155,7 +164,8 @@ func buildProductionBinary(t *testing.T) string {
 	return bin
 }
 
-// allocatePorts выделяет count свободных TCP-портов.
+// allocatePorts запрашивает у системы count свободных TCP-портов
+// на 127.0.0.1 и освобождает их перед возвратом номеров.
 func allocatePorts(t *testing.T, count int) []int {
 	t.Helper()
 	ports := make([]int, 0, count)
@@ -182,11 +192,9 @@ func allocatePorts(t *testing.T, count int) []int {
 	return ports
 }
 
-// stage4PeerList формирует список соседей для узла ownID по шести портам
-// кластера (HTTP и RPC каждого узла). Собственный узел исключается: иначе
-// начальная конфигурация получит дубликат сервера и кворум станет
-// недостижим при потере узла (см. setInitialConfiguration: сервер добавляет
-// себя поверх peerIds).
+// stage4PeerList формирует значение флага -peers для узла ownID.
+// Из каждой пары портов HTTP и RPC берётся порт RPC. Собственный узел
+// исключается, поскольку сервер сам добавляет себя в начальный состав.
 func stage4PeerList(ports []int, ownID int) string {
 	var sb strings.Builder
 	for j := 0; j < 3; j++ {
@@ -217,7 +225,9 @@ func stage4PeerListByAddr(rpcAddrs []string, ownID int) string {
 	return sb.String()
 }
 
-// startStage4Cluster поднимает три процесса raftkv с одинаковыми флагами.
+// startStage4Cluster запускает три процесса raftkv с одинаковыми
+// временными параметрами. Узлы различаются номером, адресами HTTP и RPC,
+// списком соседей и каталогом данных.
 func startStage4Cluster(t *testing.T, ctx context.Context, bin, baseDir string, ports []int, label string) []*stage4Node {
 	t.Helper()
 	if len(ports) != 6 {
@@ -291,7 +301,8 @@ func stopStage4Cluster(nodes []*stage4Node) {
 	}
 }
 
-// waitForStage4Leader ждёт, пока ровно один узел не вернёт /verifyleader/ StatusOK.
+// waitForStage4Leader ждёт, пока ровно один узел ответит на запрос
+// GET /verifyleader/ со статусом StatusOK, и возвращает его идентификатор.
 func waitForStage4Leader(t *testing.T, nodes []*stage4Node) int {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
@@ -318,7 +329,8 @@ func waitForStage4Leader(t *testing.T, nodes []*stage4Node) int {
 	return -1
 }
 
-// stage4NodeIsLeader возвращает true, если /verifyleader/ отвечает StatusOK.
+// stage4NodeIsLeader проверяет, что на запрос GET /verifyleader/
+// узел вернул HTTP 200 и статус StatusOK в теле ответа.
 func stage4NodeIsLeader(t *testing.T, client *http.Client, addr string) bool {
 	t.Helper()
 	resp, err := client.Get("http://" + addr + "/verifyleader/")
@@ -336,8 +348,8 @@ func stage4NodeIsLeader(t *testing.T, client *http.Client, addr string) bool {
 	return sr.RespStatus == api.StatusOK
 }
 
-// runDeterministicScenario выполняет фиксированный набор операций на кластере
-// и проверяет статусы/значения.
+// runDeterministicScenario проверяет ответы на операции с ключами,
+// в том числе после перезапуска ведомого и смены лидера.
 func runDeterministicScenario(t *testing.T, nodes []*stage4Node, leaderID int, label string) {
 	t.Helper()
 	leader := nodes[leaderID]
@@ -463,8 +475,8 @@ func withoutNode(nodes []*stage4Node, id int) []*stage4Node {
 	return out
 }
 
-// stage4NoProxyHTTPClient возвращает клиента без прокси: запросы к
-// 127.0.0.1 не должны уходить во внешний посредник окружения.
+// stage4NoProxyHTTPClient создаёт HTTP-клиент для прямых запросов
+// к локальным узлам с заданным ограничением времени.
 func stage4NoProxyHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout:   timeout,
@@ -472,7 +484,8 @@ func stage4NoProxyHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-// stage4NodeReady проверяет, что узел отвечает на /verifyleader/ (любой статус).
+// stage4NodeReady проверяет, что узел отвечает на /verifyleader/
+// кодом HTTP 200 (статус в теле ответа значения не имеет).
 func stage4NodeReady(t *testing.T, client *http.Client, addr string) bool {
 	t.Helper()
 	resp, err := client.Get("http://" + addr + "/verifyleader/")
@@ -483,9 +496,8 @@ func stage4NodeReady(t *testing.T, client *http.Client, addr string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-// compareFinalState сверяет конечные значения ключей на текущих лидерах
-// обоих кластеров. Сильное чтение /get/ обслуживается только лидером,
-// поэтому после смены лидера узел 0 может быть ведомым.
+// compareFinalState запрашивает у лидеров обоих кластеров значения ключей
+// через сильное чтение и сверяет ответы между собой и с ожидаемыми результатами.
 func compareFinalState(t *testing.T, baseNodes, prodNodes []*stage4Node) {
 	t.Helper()
 	baseLeader := waitForStage4Leader(t, baseNodes)
@@ -512,7 +524,8 @@ func compareFinalState(t *testing.T, baseNodes, prodNodes []*stage4Node) {
 	}
 }
 
-// stage4Get выполняет GET и возвращает структурированный ответ.
+// stage4Get отправляет запрос сильного чтения методом POST на /get/
+// и возвращает ответ, декодированный из JSON.
 func stage4Get(t *testing.T, addr, key string) api.GetResponse {
 	t.Helper()
 	body, _ := json.Marshal(api.GetRequest{Key: key})
@@ -527,7 +540,7 @@ func stage4Get(t *testing.T, addr, key string) api.GetResponse {
 	return gr
 }
 
-// stage4Client — HTTP-клиент для одного кластера stage4.
+// stage4Client отправляет HTTP-запросы одному кластеру и сверяет ответы с ожидаемыми.
 type stage4Client struct {
 	t     *testing.T
 	addr  string
@@ -597,9 +610,8 @@ func (c *stage4Client) decode(r io.ReadCloser, v any) {
 	}
 }
 
-// stage4HTTP выполняет HTTP-запрос и возвращает ответ.
-// Прокси отключён, чтобы запросы к 127.0.0.1 не уходили во внешний
-// посредник, настроенный в окружении CI/разработки.
+// stage4HTTP отправляет HTTP-запрос напрямую узлу кластера.
+// Вызывающий код отвечает за закрытие тела ответа.
 func stage4HTTP(t *testing.T, addr, method, path string, body []byte) *http.Response {
 	t.Helper()
 	client := &http.Client{
@@ -618,5 +630,6 @@ func stage4HTTP(t *testing.T, addr, method, path string, body []byte) *http.Resp
 	return resp
 }
 
-// compile-time check: stage4HTTP не игнорирует ошибки.
+// Объявление удерживает импорт errors: других ссылок на пакет в
+// файле нет.
 var _ = errors.New

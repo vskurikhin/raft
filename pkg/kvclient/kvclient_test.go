@@ -42,16 +42,14 @@ func hangingHandler(done <-chan struct{}) http.Handler {
 	})
 }
 
-// methodNotAllowedHandler отвечает 405 Method Not Allowed на любой
-// запрос — имитация рассинхрона версий: сервер отвергает метод.
+// methodNotAllowedHandler отвечает HTTP 405 на любой запрос.
 func methodNotAllowedHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	})
 }
 
-// notFoundHandler отвечает 404 Not Found на любой запрос — имитация
-// несовпадения маршрута (например, прокси без маршрута /weak-get/).
+// notFoundHandler отвечает HTTP 404 на любой запрос.
 func notFoundHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -102,8 +100,8 @@ func serverAddr(t *testing.T, srv *httptest.Server) string {
 	return addr
 }
 
-// TestClientConcurrentUse проверяет, что один экземпляр клиента безопасно
-// используется несколькими горутинами, в том числе при ротации адреса.
+// TestClientConcurrentUse проверяет выполнение операций из нескольких
+// горутин через общий клиент, когда первый сервер отвечает StatusNotLeader.
 func TestClientConcurrentUse(t *testing.T) {
 	okSrv := httptest.NewServer(okHandler(t))
 	defer okSrv.Close()
@@ -145,8 +143,7 @@ func TestClientConcurrentUse(t *testing.T) {
 }
 
 // TestWeakGetReturnsValueAndFound проверяет, что WeakGet возвращает
-// из ответа сервера ожидаемые value и found (семантика ветки
-// /weak-get/ тестового сервера).
+// значение и признак наличия ключа из ответа сервера.
 func TestWeakGetReturnsValueAndFound(t *testing.T) {
 	okSrv := httptest.NewServer(okHandler(t))
 	defer okSrv.Close()
@@ -164,10 +161,8 @@ func TestWeakGetReturnsValueAndFound(t *testing.T) {
 	}
 }
 
-// TestDeleteReturnsPrevAndFound проверяет, что Delete возвращает из
-// ответа сервера ожидаемые prev и found (семантика ветки /delete/
-// тестового сервера), а не только отсутствие ошибки: значение и признак
-// существования берутся из тела ответа DeleteResponse.
+// TestDeleteReturnsPrevAndFound проверяет, что Delete возвращает прежнее
+// значение и признак существования ключа из ответа сервера.
 func TestDeleteReturnsPrevAndFound(t *testing.T) {
 	okSrv := httptest.NewServer(okHandler(t))
 	defer okSrv.Close()
@@ -185,9 +180,9 @@ func TestDeleteReturnsPrevAndFound(t *testing.T) {
 	}
 }
 
-// TestNewUsesDefaultTimeout проверяет, что New даёт таймаут запроса
-// _defaultRequestTimeout: запрос к «висящему» адресу прерывается примерно
-// через это время, и клиент переключается на следующий адрес.
+// TestNewUsesDefaultTimeout проверяет, что клиент, созданный через New,
+// переходит ко второму адресу, если первый сервер не отвечает.
+// Общее время чтения должно быть от _defaultRequestTimeout/2 до 2*_defaultRequestTimeout.
 func TestNewUsesDefaultTimeout(t *testing.T) {
 	done := make(chan struct{})
 	hangSrv := httptest.NewServer(hangingHandler(done))
@@ -217,9 +212,9 @@ func TestNewUsesDefaultTimeout(t *testing.T) {
 	}
 }
 
-// TestNewWithTimeout проверяет, что заданный таймаут действительно
-// используется: ответ, приходящий позже таймаута по умолчанию, но раньше
-// заданного, успешно принимается.
+// TestNewWithTimeout проверяет чтение с задержкой ответа в 1,2 с.
+// Клиент с ограничением 5 с на запрос получает ответ, а клиент
+// с настройками по умолчанию завершает операцию с ошибкой.
 func TestNewWithTimeout(t *testing.T) {
 	const responseDelay = 1200 * time.Millisecond
 
@@ -248,9 +243,8 @@ func TestNewWithTimeout(t *testing.T) {
 	}
 }
 
-// TestWeakGetMethodNotAllowedFailsFast — 405 на GET-запрос слабого
-// чтения возвращает явную ошибку без ротации адресов: метод
-// одинаков для всех узлов кластера, повтор бессмыслен.
+// TestWeakGetMethodNotAllowedFailsFast проверяет, что при HTTP 405
+// WeakGet возвращает errMethodNotAllowed менее чем за две секунды.
 func TestWeakGetMethodNotAllowedFailsFast(t *testing.T) {
 	srv := httptest.NewServer(methodNotAllowedHandler())
 	defer srv.Close()
@@ -275,9 +269,8 @@ func TestWeakGetMethodNotAllowedFailsFast(t *testing.T) {
 	}
 }
 
-// TestWeakGetRouteMismatchFailsFast — 404 на GET-запрос слабого чтения
-// возвращает явную ошибку errRouteMismatch без ротации адресов: класс
-// «маршрут не совпал» детерминирован для всех узлов, повтор бессмыслен.
+// TestWeakGetRouteMismatchFailsFast проверяет, что при HTTP 404
+// WeakGet возвращает errRouteMismatch менее чем за две секунды.
 func TestWeakGetRouteMismatchFailsFast(t *testing.T) {
 	srv := httptest.NewServer(notFoundHandler())
 	defer srv.Close()
@@ -302,9 +295,9 @@ func TestWeakGetRouteMismatchFailsFast(t *testing.T) {
 	}
 }
 
-// TestVerifyLeaderMethodNotAllowedFailsFast — 405 на GET-запрос
-// проверки лидерства возвращает явную ошибку без ротации адресов:
-// метод одинаков для всех узлов кластера, повтор бессмыслен.
+// TestVerifyLeaderMethodNotAllowedFailsFast проверяет, что при HTTP 405
+// VerifyLeader возвращает errMethodNotAllowed менее чем за две секунды
+// и индекс адреса в списке клиента остаётся равным нулю.
 func TestVerifyLeaderMethodNotAllowedFailsFast(t *testing.T) {
 	srv := httptest.NewServer(methodNotAllowedHandler())
 	defer srv.Close()
@@ -332,8 +325,9 @@ func TestVerifyLeaderMethodNotAllowedFailsFast(t *testing.T) {
 	}
 }
 
-// TestVerifyLeaderRouteMismatchFailsFast — 404: тот же класс «маршрут
-// не совпал», детерминирован для всех узлов кластера.
+// TestVerifyLeaderRouteMismatchFailsFast проверяет, что при HTTP 404
+// VerifyLeader возвращает errRouteMismatch менее чем за две секунды
+// и индекс адреса в списке клиента остаётся равным нулю.
 func TestVerifyLeaderRouteMismatchFailsFast(t *testing.T) {
 	srv := httptest.NewServer(notFoundHandler())
 	defer srv.Close()

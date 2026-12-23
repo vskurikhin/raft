@@ -9,9 +9,10 @@ import (
 	"github.com/vskurikhin/raft/pkg/raft/contract"
 )
 
-// TestFileStorageLogCounters проверяет наблюдаемые байты и число записей:
-// обычное добавление учитывает только свой пакет, замена и усечение — размер
-// нового файла, логический no-op — нули.
+// TestFileStorageLogCounters проверяет число записей на диск и объём данных.
+// При добавлении учитывается размер пакета, при замене и усечении — размер
+// нового файла. Если за последней записью добавить пустой суффикс,
+// оба счётчика равны нулю.
 func TestFileStorageLogCounters(t *testing.T) {
 	dir := t.TempDir()
 	fs := NewFileStorage(dir)
@@ -72,9 +73,8 @@ func TestFileStorageRewriteEmptyJournal(t *testing.T) {
 	}
 }
 
-// TestFileStorageStoreLogEntriesMissingJournal проверяет, что запись суффикса
-// на отсутствующем журнале — ошибка контракта: первое сохранение выполняет
-// RewriteLog.
+// TestFileStorageStoreLogEntriesMissingJournal проверяет, что до создания
+// журнала методом RewriteLog попытка добавить записи возвращает errLogMissing.
 func TestFileStorageStoreLogEntriesMissingJournal(t *testing.T) {
 	fs := NewFileStorage(t.TempDir())
 	_, err := fs.storeLogEntriesLocked(0, []contract.LogEntry{contractEntry(0, 0, contract.LogNoop, nil)})
@@ -86,9 +86,8 @@ func TestFileStorageStoreLogEntriesMissingJournal(t *testing.T) {
 	}
 }
 
-// TestFileStorageLogBytesIndependence проверяет независимость владения
-// байтами: изменение входа после записи и результата LoadLog не затрагивает
-// хранилище.
+// TestFileStorageLogBytesIndependence проверяет, что изменение исходных
+// байтов после RewriteLog или байтов из LoadLog не меняет сохранённые данные.
 func TestFileStorageLogBytesIndependence(t *testing.T) {
 	fs := NewFileStorage(t.TempDir())
 
@@ -118,8 +117,8 @@ func TestFileStorageLogBytesIndependence(t *testing.T) {
 	}
 }
 
-// TestFileStorageLogConflictAndTruncateLoad проверяет логическое содержимое
-// после замены суффикса и чистого усечения.
+// TestFileStorageLogConflictAndTruncateLoad проверяет содержимое журнала
+// после замены суффикса и после усечения.
 func TestFileStorageLogConflictAndTruncateLoad(t *testing.T) {
 	fs := NewFileStorage(t.TempDir())
 	base := []contract.LogEntry{
@@ -149,9 +148,9 @@ func TestFileStorageLogConflictAndTruncateLoad(t *testing.T) {
 	requireSameEntries(t, got, base[:1])
 }
 
-// TestMapStorageLogResultZeroAndHasData проверяет семантику журнала в
-// реализации в памяти: те же логические эффекты, нулевой результат операций,
-// HasData учитывает пустой журнал.
+// TestMapStorageLogResultZeroAndHasData проверяет, что MapStorage сохраняет
+// записи журнала при нулевых Writes и BytesWritten, а HasData учитывает
+// даже пустой журнал.
 func TestMapStorageLogResultZeroAndHasData(t *testing.T) {
 	ms := NewMapStorage()
 	if ms.HasData() {
@@ -185,10 +184,9 @@ func TestMapStorageLogResultZeroAndHasData(t *testing.T) {
 	}
 }
 
-// TestFileStorageLogConcurrentAccess проверяет, что операции журнала
-// сериализуются мьютексом: параллельные чтения, проверки наличия данных и
-// замены не дают гонок и не возвращают ошибок. Прогон под -race ловит
-// разделяемое изменяемое состояние.
+// TestFileStorageLogConcurrentAccess проверяет, что LoadLog не возвращает
+// ошибок при параллельных вызовах LoadLog, HasData и RewriteLog.
+// Запуск с -race позволяет обнаружить гонки данных.
 func TestFileStorageLogConcurrentAccess(t *testing.T) {
 	fs := NewFileStorage(t.TempDir())
 	base := []contract.LogEntry{contractEntry(0, 0, contract.LogNoop, nil)}

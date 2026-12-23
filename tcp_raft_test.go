@@ -78,9 +78,9 @@ func newTCPHarness(t *testing.T, n int) *tcpHarness {
 		}
 
 		storage[i] = store.NewMapStorage()
-		cluster[i] = NewConsensusModule(
+		cluster[i] = newAtomicTestCM(t,
 			i, peerIds, transports[i],
-			storage[i], NoOpFSM{}, ready,
+			storage[i], NoOpFSM{}, ready, store.NewInmemSnapshot(),
 		)
 		alive[i] = true
 	}
@@ -108,7 +108,7 @@ func (h *tcpHarness) Close() {
 	}
 }
 
-// stopPeer останавливает указанный узел.
+// stopPeer останавливает указанный узел и закрывает его транспорт.
 func (h *tcpHarness) stopPeer(id int) {
 	if h.alive[id] {
 		h.cluster[id].Stop()
@@ -129,7 +129,8 @@ func (h *tcpHarness) getLeaderState() int {
 	return -1
 }
 
-// checkSingleLeader проверяет, что ровно один лидер выбран.
+// checkSingleLeader проверяет, что ровно один узел считает себя
+// лидером и его терм ненулевой, и возвращает идентификатор лидера.
 func (h *tcpHarness) checkSingleLeader() int {
 	h.t.Helper()
 	leaders := make(map[int]int)

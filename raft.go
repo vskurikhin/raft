@@ -10,108 +10,85 @@ import (
 )
 
 const (
-	// DefaultApplyBatchInterval — интервал, с которым цикл лидера проверяет
-	// необходимость применения записей к FSM. Накопление уведомлений канала
-	// фиксации за этот интервал позволяет объединять несколько мелких
-	// фиксаций в один батч.
+	// DefaultApplyBatchInterval задаёт, как часто лидер по умолчанию
+	// проверяет, остались ли зафиксированные записи для применения.
+	// Эта проверка дополняет обработку уведомлений из commitCh.
 	DefaultApplyBatchInterval = 50 * time.Millisecond
 
 	// DefaultHeartbeatTimeout — период пульса лидера по умолчанию.
 	DefaultHeartbeatTimeout = 33 * time.Millisecond
 
-	// DefaultReelectionTimeout — опорная длительность для тайм‑аута выборов по умолчанию.
-	// Фактический тайм‑аут выбирается случайно из диапазона [значение; 2·значение).
-	// Значение должно превышать окно проверки кворума (2 × TCPRPCTimeout).
-	// При настройках по умолчанию ведомый начинает выборы не раньше чем через
-	// значение после потери контакта с лидером; это диапазон таймера, а не
-	// гарантия завершения выборов за один интервал.
+	// DefaultReelectionTimeout задаёт базовое время ожидания выборов.
+	// Узел выбирает лимит от базового до удвоенного базового значения
+	// с шагом 1 мс, исключая верхнюю границу. По умолчанию это 750–1499 мс,
+	// что больше интервала проверки кворума (400 мс).
 	DefaultReelectionTimeout = 750 * time.Millisecond
 
-	// DefaultTickerTimeout — такт тикера выборов по умолчанию.
+	// DefaultTickerTimeout — интервал проверки таймера выборов по умолчанию.
 	DefaultTickerTimeout = 20 * time.Millisecond
 
-	// LeaktestBudget — единый бюджет leaktest:
-	// max(_inmemRPCTimeout, TCPRPCTimeout) + 100ms = 600ms.
+	// LeaktestBudget задаёт время ожидания завершения горутин в тестах.
+	// Оно на 100 мс больше максимального из лимитов времени RPC
+	// для TCP и транспорта в памяти.
 	LeaktestBudget = 600 * time.Millisecond
 
-	// _batchApplyBuffer — ёмкость fsmMutateCh для burst-устойчивости.
-	// Выбрана как 1024: при массовой фиксации processLogs не блокируется.
+	// _batchApplyBuffer задаёт вместимость канала fsmMutateCh в группах
+	// записей. Если канал заполнен, отправитель ждёт свободного места
+	// или остановки узла.
 	_batchApplyBuffer = 1024
 
-	// _defaultCheckQuorumTimeout — предельный срок без ответов от
-	// кворума голосующих, после которого лидер шагает вниз, в ведомые.
-	// Значение 2 × TCPRPCTimeout: отметка контакта по соседу обновляется
-	// не чаще, чем завершается один RPC (AppendEntries к одному соседу
-	// сериализованы флагом inflightAE); окно одного RPC на новом
-	// соединении складывается из установки соединения и дедлайна обмена
-	// (DialTimeout + SetDeadline), при повторном использовании — только
-	// дедлайн обмена; двукратный запас покрывает один полный тайм-аут
-	// RPC.
-	// Соотношение с базой перевыборов: обнаружение потери кворума
-	// приходится на [CQ; CQ+HB) (проверка выполняется по тику пульса),
-	// а ведомый начинает выборы на [RE; 2·RE). На умолчаниях интервалы
-	// не пересекаются: CQ+HB = 433 мс < RE = 750 мс, поэтому лидер
-	// успевает шагнуть вниз до старта выборов ведомого.
+	// _defaultCheckQuorumTimeout задаёт срок, в течение которого лидер
+	// учитывает ответы голосующих узлов. Если при очередной проверке
+	// кворума нет, лидер становится ведомым.
+	//
+	// Лидер проверяет кворум по сигналу таймера пульса. При настройках
+	// по умолчанию потерю кворума можно обнаружить за 400 мс плюс один
+	// период пульса (33 мс). Задержка обработки сигнала может увеличить
+	// это расчётное время (433 мс).
 	_defaultCheckQuorumTimeout = 2 * _defaultTCPRPCTimeout
 
-	// DefaultSnapshotInterval — интервал проверки необходимости снимка.
-	// Каждые 3 секунды runSnapshots проверяет, не превышен ли порог
-	// DefaultSnapshotThreshold.
+	// DefaultSnapshotInterval задаёт, как часто узел по умолчанию
+	// проверяет, нужен ли снимок. Сигнал из snapshotCh позволяет
+	// выполнить проверку раньше.
 	DefaultSnapshotInterval = 3 * time.Second
 
-	// DefaultSnapshotThreshold — минимальное количество записей после
-	// последнего снимка, при котором создаётся новый снимок.
-	// Значение 1024 выбрано как компромисс: частые снимки создают
-	// нагрузку на FSM.Snapshot(), редкие — увеличивают время восстановления
-	// и объём журнала, который нужно передавать отстающим узлам.
+	// DefaultSnapshotThreshold — порог для запроса нового снимка по умолчанию.
+	// Узел запрашивает снимок, если разность индексов последней записи журнала
+	// и последнего снимка не меньше порога.
 	DefaultSnapshotThreshold = 1024
 
-	// _defaultTakeSnapshotTimeout — тайм-аут отправки запроса на снимок
-	// в fsmSnapshotCh. Если runFSM не принимает запрос за это время,
-	// takeSnapshot возвращает ошибку вместо вечной блокировки.
-	// Значение 30 секунд выбрано как разумный максимум для создания
-	// снимка в production (запись состояния + persist на диск).
+	// _defaultTakeSnapshotTimeout ограничивает ожидание отправки запроса
+	// в fsmSnapshotCh. После приёма запроса этот лимит не распространяется
+	// на создание и сохранение снимка.
 	_defaultTakeSnapshotTimeout = 30 * time.Second
 
-	// _defaultTrailingLogs — количество записей журнала, сохраняемых
-	// после самого свежего снимка. Нужно для поддержки репликации
-	// без отправки полного снимка каждому новому follower.
-	// Значение 128 — разумный минимум для большинства сценариев.
+	// _defaultTrailingLogs задаёт число записей перед индексом снимка,
+	// которые по умолчанию сохраняются при сжатии журнала. По ним
+	// отстающий ведомый может догнать лидера без передачи снимка.
 	_defaultTrailingLogs = 128
 
-	// _leaderBatchSize — количество записей, которые лидер собирает из applyCh
-	// перед одним вызовом dispatchLogs. Компромисс между latency (одиночные
-	// записи) и throughput (групповой commit, Raft §5.1).
+	// _leaderBatchSize ограничивает число команд, которые лидер забирает
+	// из applyCh перед одним вызовом dispatchLogs.
 	_leaderBatchSize = 256
 
-	// _maxApplyBatchSize — максимальное количество записей в одном батче,
-	// отправляемом в fsmMutateCh. Если commitIndex - lastApplied превышает
-	// этот порог, processLogs делит диапазон на под-батчи.
+	// _maxApplyBatchSize ограничивает число записей в одной группе,
+	// которую processLogs передаёт через fsmMutateCh.
 	_maxApplyBatchSize = 512
 
-	// _maxSnapshotDataSize — максимальный допустимый размер данных снимка
-	// в байтах. Значение 1 ГБ выбрано как разумный предел для production
-	// (больше типичного размера состояния, но достаточно для обнаружения
-	// некорректного DataSize в запросе InstallSnapshot).
-	// Установлено в 1 << 30 для согласованности.
-	// Защита от паники io.Copy при повреждённом DataSize.
+	// _maxSnapshotDataSize ограничивает размер данных снимка
+	// в запросе InstallSnapshot. Допустимы размеры от 1 байта до 1 ГиБ
+	// включительно.
 	_maxSnapshotDataSize = 1 << 30
 
-	// _maxUncommittedEntries — предел незафиксированного хвоста журнала,
-	// при котором лидер перестаёт принимать новые команды клиентов.
-	// Это не протокольная гарантия, а ограничение ущерба: лидер, потерявший
-	// кворум, не должен наращивать журнал неограниченно. Предел действует
-	// только на клиентском пути; служебные записи (noop вступления в
-	// лидерство и записи конфигурации) им не проверяются, иначе кластер
-	// с накопленным хвостом не смог бы ни избрать лидера, ни изменить
-	// состав.
+	// _maxUncommittedEntries ограничивает число незафиксированных записей
+	// при приёме команд клиентов. Команды сверх предела отклоняются
+	// с ошибкой ErrTooManyUncommittedEntries. Служебные записи LogNoop
+	// и изменения конфигурации добавляются без этой проверки.
 	_maxUncommittedEntries = 4096
 
-	// _verifyChBuffer — ёмкость verifyCh, канала запросов проверки
-	// лидера от клиентов. Читает единственный цикл лидера (по одному
-	// запросу за такт), буфер сглаживает пачки запросов между
-	// тактами; при заполнении VerifyLeader ожидает места или
-	// остановки узла, не блокируя горутины модуля.
+	// _verifyChBuffer — вместимость очереди запросов VerifyLeader.
+	// Запросы обрабатывает цикл лидера. Если очередь заполнена,
+	// VerifyLeader ждёт свободного места или остановки узла.
 	_verifyChBuffer = 64
 )
 
@@ -120,39 +97,35 @@ const (
 const (
 	// MinHeartbeatTimeout — минимальный период пульса лидера.
 	MinHeartbeatTimeout = 5 * time.Millisecond
-	// MaxHeartbeatTimeout — максимальный период пульса лидера. Верхняя
-	// граница выводится из фиксированного check-quorum тайм-аута
-	// (400 мс): в окне проверки кворума лидер должен успеть не менее
-	// четырёх раз связаться с соседями. Целочисленное выражение
-	// ⌊400/4⌋ = 100 мс сохраняет требование целого числа миллисекунд.
+	// MaxHeartbeatTimeout — максимальный период пульса лидера.
+	// За время проверки кворума должно укладываться не менее четырёх
+	// периодов пульса.
 	//nolint:durationcheck // целочисленное округление вниз до целых мс (⌊400/4⌋ = 100)
 	MaxHeartbeatTimeout = _defaultCheckQuorumTimeout / 4 / time.Millisecond * time.Millisecond
 
-	// MinTickerTimeout — минимальный такт тикера выборов.
+	// MinTickerTimeout — минимальный интервал проверки таймера выборов.
 	MinTickerTimeout = 1 * time.Millisecond
-	// MaxTickerTimeout — максимальный такт тикера выборов. Санитарный
-	// предел: такт задаёт ошибку квантования тайм-аута выборов.
+	// MaxTickerTimeout — максимальный интервал проверки таймера выборов.
 	MaxTickerTimeout = 1000 * time.Millisecond
 
-	// MinReelectionTimeout — минимальная база тайм-аута выборов. Нижняя
-	// граница связана с джиттером pre-vote (50 мс): джиттер не должен быть
-	// сопоставим с тайм-аутом, 4 × 50 = 200 мс.
+	// MinReelectionTimeout — минимальное базовое время ожидания выборов.
+	// Оно вчетверо больше верхней границы случайной задержки PreVote.
 	MinReelectionTimeout = 4 * _preVoteJitterMs * time.Millisecond
-	// MaxReelectionTimeout — максимальная база тайм-аута выборов.
-	// Санитарный предел: цикл перевыборов до 2 × 30 с, и окно подавления
-	// pre-vote на получателе также до 2 × 30 с.
+	// MaxReelectionTimeout — максимальное базовое время ожидания выборов.
+	// При базе 30 с выбранный случайным образом лимит меньше 60 с.
 	MaxReelectionTimeout = 30000 * time.Millisecond
 
-	// MinApplyBatchInterval — минимальный интервал батча применения.
+	// MinApplyBatchInterval — минимальный интервал между дополнительными
+	// проверками наличия записей для применения.
 	MinApplyBatchInterval = 1 * time.Millisecond
-	// MaxApplyBatchInterval — максимальный интервал батча применения.
-	// Санитарный предел страховочного тика лидера.
+	// MaxApplyBatchInterval — максимальный интервал между дополнительными
+	// проверками наличия записей для применения.
 	MaxApplyBatchInterval = 5000 * time.Millisecond
 )
 
-// TimerConfig — набор временных параметров узла Raft. Все значения —
-// time.Duration; нулевое или отрицательное значение означает умолчание
-// соответствующей константы Default*.
+// TimerConfig задаёт временные параметры узла Raft.
+// Перед вызовом ValidateTiming метод Server.Serve заменяет
+// неположительные значения из Config значениями по умолчанию.
 type TimerConfig struct {
 	// ApplyBatch — интервал батча применения записей к FSM.
 	ApplyBatch time.Duration
@@ -164,10 +137,12 @@ type TimerConfig struct {
 	Ticker time.Duration
 }
 
-// ValidateTiming проверяет временные параметры узла: индивидуальные
-// границы каждого параметра (диапазон и целое число миллисекунд).
-// Функция чистая, без побочных эффектов; все нарушения собираются
-// в одну ошибку (errors.Join).
+// ValidateTiming проверяет, что каждый интервал выражен целым числом
+// миллисекунд и входит в допустимый диапазон. Значение Reelection должно
+// быть не меньше 10 × Heartbeat, Ticker — не больше Reelection / 10,
+// а ApplyBatch — не больше Reelection.
+// Функция объединяет все нарушения в одну ошибку. Значения по умолчанию
+// не подставляются.
 func ValidateTiming(tc TimerConfig) error {
 	var errs []error
 	check := func(ok bool, format string, args ...any) {
@@ -212,13 +187,12 @@ func ValidateTiming(tc TimerConfig) error {
 	return errors.Join(errs...)
 }
 
-// CommitEntry — это данные, которые Raft отправляет в канал фиксации.
-// Каждая запись фиксации уведомляет клиента о том, что консенсус по команде
-// был достигнут и эта команда может быть применена к машине состояний клиента.
+// CommitEntry содержит данные, индекс и терм зафиксированной команды.
+// При её применении CommitChannelFSM передаёт эту запись в канал фиксации.
 type CommitEntry struct {
-	// Data — готовые байты зафиксированной команды клиента. Байты
-	// неизменяемы: потребитель может удерживать их, а для изменения
-	// обязан создать собственную копию.
+	// Data — готовые байты зафиксированной команды клиента.
+	// Байты неизменяемы: потребитель может удерживать их,
+	// а для изменения обязан создать собственную копию.
 	Data []byte
 
 	// Index — это индекс журнала, по которому была зафиксирована команда клиента.
@@ -255,18 +229,21 @@ func (s CMState) String() string {
 	}
 }
 
-// commitTuple связывает запись журнала с future для отправки в FSM.
+// commitTuple объединяет запись журнала и связанный с ней объект
+// logFuture, если он есть.
 type commitTuple struct {
 	log    *LogEntry
 	future *logFuture
 }
 
-// configurationChangeFuture — future для изменения конфигурации кластера.
+// configurationChangeFuture хранит запрос на изменение конфигурации
+// кластера и позволяет дождаться результата и узнать индекс записи.
 type configurationChangeFuture struct {
 	deferError
 
-	req   configurationChangeRequest
-	index int
+	req      configurationChangeRequest
+	index    int
+	recovery *recoveryAdmission
 }
 
 var _ IndexFuture = (*configurationChangeFuture)(nil)
@@ -275,18 +252,20 @@ func (f *configurationChangeFuture) Index() int {
 	return f.index
 }
 
-// cmConfig — внутренние параметры создания ConsensusModule, не входящие
-// в публичную сигнатуру конструктора. Нулевое значение сохраняет прежнее
-// поведение: периодическая статистика выводится.
+// cmConfig задаёт внутренние параметры создания ConsensusModule.
+// При нулевом значении включён вывод периодической статистики
+// и допускается хранилище без поддержки атомарного сохранения.
 type cmConfig struct {
+	requireAtomicStorage bool
 	// disableStatsOutput отключает публикацию периодического отчёта,
 	// не прекращая секундный сбор метрик.
 	disableStatsOutput bool
 }
 
-// _statsProcessBase — базовое значение ряда экземпляров CM в процессе:
-// наносекунды старта процесса. Вместе с порядковым номером даёт
-// различающиеся Instance как в одном процессе, так и после перезапуска.
+// _statsProcessBase хранит время инициализации пакета в наносекундах
+// с начала эпохи Unix. Для идентификации экземпляра ConsensusModule
+// в статистике к этому времени прибавляется его порядковый номер
+// в процессе.
 var _statsProcessBase = uint64(time.Now().UnixNano())
 
 // _statsInstanceSeq — счётчик созданных в процессе экземпляров CM.
@@ -297,36 +276,34 @@ func nextStatsInstance() uint64 {
 	return _statsProcessBase + _statsInstanceSeq.Add(1)
 }
 
-// markConsensusModuleCreated фиксирует факт создания CM для трассировки
-// (set-once) и кэширует переменную окружения хука форсирования выборов:
-// единственное чтение переменной выполняется при старте процесса.
+// markConsensusModuleCreated отмечает создание модуля для трассировки.
+// При каждом вызове заново читает RAFT_FORCE_MORE_REELECTION
+// и обновляет признак принудительных перевыборов.
 func markConsensusModuleCreated() {
 	_traceCMCreated.Store(true)
 	_forcedReelectionHook.Store(os.Getenv(forcedReelectionEnv) != "")
 }
 
-// initStatsConfig фиксирует выбор вывода периодической статистики и начало
-// ряда отчёта: выбор неизменяем после запуска первой горутины, момент
-// создания задаёт монотонный возраст, счётчик — идентификатор экземпляра.
-// Вызывается конструктором до первого goSpawn.
+// initStatsConfig задаёт режим вывода статистики, время начала отсчёта
+// и идентификатор экземпляра до запуска первой горутины.
 func (cm *ConsensusModule) initStatsConfig(disableStatsOutput bool) {
 	cm.disableStatsOutput = disableStatsOutput
 	cm.statsStartedAt = time.Now()
 	cm.statsInstance = nextStatsInstance()
 }
 
-// snapshotFrom выбирает необязательное хранилище снимков: единственный
-// вариадический элемент, если он не nil.
+// snapshotFrom возвращает первое хранилище из списка или nil,
+// если список пуст либо первый элемент содержит nil.
 func snapshotFrom(snapshots []SnapshotStore) SnapshotStore {
-	if len(snapshots) == 0 {
+	if len(snapshots) == 0 || IsNilInterface(snapshots[0]) {
 		return nil
 	}
 	return snapshots[0]
 }
 
-// initSnapshotConfig инициализирует поля снимков: границы снимка всегда
-// начинаются с -1, при наличии хранилища применяются умолчания конструктора.
-// Вызывается конструктором до запуска горутин.
+// initSnapshotConfig устанавливает начальные индекс и терм снимка в −1.
+// При наличии хранилища задаёт параметры по умолчанию и создаёт каналы
+// для запросов снимка. Вызывается до запуска горутин.
 func (cm *ConsensusModule) initSnapshotConfig(snapshotStore SnapshotStore) {
 	cm.cmState.lastSnapshotIndex = -1
 	cm.cmState.lastSnapshotTerm = -1
@@ -341,16 +318,18 @@ func (cm *ConsensusModule) initSnapshotConfig(snapshotStore SnapshotStore) {
 	cm.fsmSnapshotCh = make(chan *reqSnapshotFuture)
 }
 
-// NewConsensusModule создаёт новый экземпляр ConsensusModule.
+// NewConsensusModule создаёт узел Raft и запускает его горутины.
+// Узел ждёт сигнала из ready перед запуском таймера выборов.
+// Для снимков используется только первое переданное хранилище.
 //
-// Предусловие: аргумент transport не должен быть nil.
-// При нарушении предусловия функция немедленно завершается с паникой (fail‑fast).
-// Это единственная валидация, выполняемая до запуска горутин.
-// Проверка корректно обрабатывает все виды nil: как пустой интерфейс,
-// так и типизированный nil‑указатель.
+// Если transport равен nil или содержит типизированный nil, конструктор
+// завершает процесс с сообщением об ошибке. То же происходит при ошибке
+// инициализации хранилища.
 //
-// Существующие вызовы получают включённый вывод периодической статистики:
-// публичная сигнатура сохраняется, а выбор вывода приходит из Server.
+// Вывод периодической статистики включён. Для пустого хранилища
+// и данных прежнего формата сохраняется режим совместимости.
+// Потребовать атомарного сохранения можно через Config.RequireAtomicStorage
+// при создании сервера.
 func NewConsensusModule(
 	id int,
 	peerIds []int,
@@ -363,9 +342,8 @@ func NewConsensusModule(
 	return newConsensusModule(cmConfig{}, id, peerIds, transport, storage, fsm, ready, snapshots...)
 }
 
-// newConsensusModule — общая внутренняя реализация создания CM для
-// публичного конструктора и Server: выбор вывода фиксируется здесь,
-// до запуска первой горутины, и далее неизменен.
+// newConsensusModule создаёт модуль для NewConsensusModule и Server.Serve.
+// Параметры хранилища и вывода статистики задаются до запуска горутин.
 func newConsensusModule(
 	cfg cmConfig,
 	id int,
@@ -382,7 +360,7 @@ func newConsensusModule(
 	markConsensusModuleCreated()
 	cm := new(ConsensusModule)
 	cm.id = id
-	cm.peerIds = peerIds
+	cm.peerIds = append([]int(nil), peerIds...)
 	cm.transport = transport
 	cm.storage = storage
 	cm.fsm = fsm
@@ -393,6 +371,7 @@ func newConsensusModule(
 	// Ёмкость _batchApplyBuffer обеспечивает устойчивость к всплескам:
 	// при массовой фиксации processLogs отправляет записи батчем без блокировки.
 	cm.fsmMutateCh = make(chan []*commitTuple, _batchApplyBuffer)
+	cm.fsmRestoreCh = make(chan *fsmRestoreRequest)
 	cm.shutdownCh = make(chan struct{})
 	cm.applyCh = make(chan *logFuture)
 	// Канал для ReadIndex‑подтверждения лидерства.
@@ -431,9 +410,12 @@ func newConsensusModule(
 	// Инициализация полей для снимков.
 	cm.initSnapshotConfig(snapshotFrom(snapshots))
 
-	// Восстановление состояния из хранилища.
-	if cm.storage.HasData() {
-		restoreData(cm)
+	cm.setInitialConfiguration()
+	cm.cmState.initialConfiguration = copySnapshotConfiguration(cm.cmState.configurations.latest)
+
+	// Выбор режима и восстановление завершаются до запуска горутин.
+	if err := cm.initStorage(cfg.requireAtomicStorage); err != nil {
+		log.Fatalf("raft: storage initialization failed: %v", err)
 	}
 	// Установка начальной конфигурации, если она отсутствует
 	// (первый запуск либо хранилище не содержит конфигурации).
@@ -476,8 +458,8 @@ func restoreData(cm *ConsensusModule) {
 	}
 }
 
-// checkRPCHeader проверяет, что RPC-сообщение использует поддерживаемую
-// версию протокола. Для v3-only возвращает nil только при ProtocolVersion == 3.
+// checkRPCHeader возвращает ErrUnsupportedProtocol, если версия протокола
+// в заголовке RPC отличается от ProtocolVersion.
 func checkRPCHeader(rpc WithRPCHeader) error {
 	header := rpc.GetRPCHeader()
 	if header.ProtocolVersion != ProtocolVersion {

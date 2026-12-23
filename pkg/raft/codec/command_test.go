@@ -46,9 +46,9 @@ func TestCommandRoundTrip(t *testing.T) {
 	}
 }
 
-// TestCommandLayoutGolden: побайтовое представление команды со всеми
-// заполненными полями — заголовок 40 байт, big-endian длины, строки
-// подряд. Вектор зафиксирован независимо от реализации формата.
+// TestCommandLayoutGolden сверяет все 44 байта закодированной команды
+// с эталоном. Первые 40 байт содержат заголовок с числами, записанными
+// в формате big-endian. За ним идут байты строк "K", "VV" и "C".
 func TestCommandLayoutGolden(t *testing.T) {
 	encoded, err := EncodeCommand(Command{
 		Kind: KindPut, ID: 7, Key: "K", Value: "VV", CompareValue: "C",
@@ -73,9 +73,9 @@ func TestCommandLayoutGolden(t *testing.T) {
 	}
 }
 
-// TestDecodeCommandRejects: короткий вход, неверная магическая метка,
-// версия, вид, резерв, непомещающийся ID, длины больше остатка и лишние
-// байты — ошибка без паники и выделения по ложной длине.
+// TestDecodeCommandRejects проверяет через errors.Is, что DecodeCommand
+// возвращает ошибку с признаком errCommandEncoding для неполного или
+// некорректного заголовка, завышенной длины строки и лишних байтов.
 func TestDecodeCommandRejects(t *testing.T) {
 	valid, err := EncodeCommand(Command{Kind: KindGet, ID: 1, Key: "abc"})
 	if err != nil {
@@ -138,7 +138,8 @@ func TestEncodeCommandRejectsKind(t *testing.T) {
 	}
 }
 
-// TestDecodeCommandIDRange: ID представим в int платформы.
+// TestDecodeCommandIDRange проверяет успешное декодирование math.MaxInt64
+// в поле ID. Тест рассчитан на платформы с 64-разрядным int.
 func TestDecodeCommandIDRange(t *testing.T) {
 	encoded, err := EncodeCommand(Command{Kind: KindGet, ID: 1})
 	if err != nil {

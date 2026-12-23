@@ -16,18 +16,15 @@ import (
 	"github.com/fortytw2/leaktest"
 )
 
-// traceTestTimeout — предельное время всех ожиданий в тестах писателя.
-// Ни одно ожидание не бесконечно: зависший сценарий падает, а не висит.
+// traceTestTimeout ограничивает время ожидания событий в каналах
+// и завершения вызовов Flush и Shutdown в тестах.
 const traceTestTimeout = 2 * time.Second
 
-// leaktestBudget — единый бюджет проверки утечек для тестов пакета;
-// значение совпадает с бюджетом корневого пакета raft.
+// leaktestBudget — время, отведённое на проверку завершения горутин.
 const leaktestBudget = 600 * time.Millisecond
 
-// traceTestClock — управляемые часы писателя. Каждый вызов Now
-// возвращает текущее значение и сдвигает его на заданный шаг; нулевой
-// шаг фиксирует часы. Доступ синхронизирован, поэтому часы пригодны для
-// конкурентных постановок.
+// traceTestClock — управляемые часы для тестов. Несколько горутин
+// могут одновременно вызывать Now и Set.
 type traceTestClock struct {
 	mu   sync.Mutex
 	now  time.Time
@@ -55,9 +52,8 @@ func (c *traceTestClock) Set(at time.Time) {
 	c.now = at
 }
 
-// traceTestSink — управляемый приёмник полных строк. Если задан hook, он
-// выполняет запись (блокировка, ошибка, короткая запись); иначе строка
-// добавляется в буфер под мьютексом.
+// traceTestSink сохраняет строки в памяти. Поле hook позволяет тесту
+// подменить запись, например задержать её или вернуть ошибку.
 type traceTestSink struct {
 	mu    sync.Mutex
 	lines []string
@@ -73,7 +69,7 @@ func (s *traceTestSink) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// appendLine добавляет строку в буфер; используется hook-сценариями.
+// appendLine добавляет строку в буфер под защитой мьютекса.
 func (s *traceTestSink) appendLine(p []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -87,12 +83,9 @@ func (s *traceTestSink) Lines() []string {
 	return slices.Clone(s.lines)
 }
 
-// newTraceBlockingSink создаёт приёмник, который блокирует первую запись
-// до вызова unblock. started закрывается при входе в первую запись, что
-// позволяет тесту детерминированно узнать: писатель взял writeMu и
-// выполняет ввод-вывод. Разблокирование дополнительно регистрируется в
-// Cleanup, поэтому даже после Fatal теста управляемый приёмник будет
-// освобождён и проверка утечек не зависнет.
+// newTraceBlockingSink создаёт приёмник, который при первой записи
+// закрывает канал started и ждёт вызова unblock. При завершении теста
+// unblock вызывается автоматически.
 func newTraceBlockingSink(t *testing.T) (sink *traceTestSink, started <-chan struct{}, unblock func()) {
 	t.Helper()
 	sink = &traceTestSink{}
@@ -111,18 +104,16 @@ func newTraceBlockingSink(t *testing.T) (sink *traceTestSink, started <-chan str
 	return sink, startedCh, unblock
 }
 
-// startTraceTestWriter создаёт отдельный писатель с внедрёнными
-// приёмником, ёмкостью и часами. Порядок Cleanup: сначала leaktest, затем
-// остановка писателя, поэтому LIFO-исполнение — остановка, затем
-// проверка отсутствия утечек.
+// startTraceTestWriter создаёт Writer с заданными приёмником, ёмкостью
+// очереди и часами. После теста сначала вызывается Shutdown, затем
+// проверяется завершение горутин.
 func startTraceTestWriter(t *testing.T, sink io.Writer, capacity int, clock func() time.Time) *Writer {
 	t.Helper()
 	return startTraceTestWriterAllowing(t, sink, capacity, clock, nil)
 }
 
-// startTraceTestWriterAllowing — вариант startTraceTestWriter для
-// сценариев с намеренно внедрённой ошибкой записи: ожидаемая sticky-
-// ошибка не считается нарушением Cleanup, любая иная — считается.
+// startTraceTestWriterAllowing позволяет задать ожидаемую ошибку записи.
+// При завершении теста эта ошибка допустима в результате Shutdown.
 func startTraceTestWriterAllowing(
 	t *testing.T, sink io.Writer, capacity int, clock func() time.Time, allowed error,
 ) *Writer {
@@ -139,8 +130,8 @@ func startTraceTestWriterAllowing(
 	return w
 }
 
-// waitTraceTestChan ожидает закрытия или события канала с предельным
-// временем теста.
+// waitTraceTestChan ждёт значения или закрытия канала. Если время
+// ожидания истекло, завершает тест с ошибкой.
 func waitTraceTestChan(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
 	select {
@@ -150,8 +141,8 @@ func waitTraceTestChan(t *testing.T, ch <-chan struct{}, what string) {
 	}
 }
 
-// waitTraceTestErr ожидает результат горутинной операции с предельным
-// временем теста.
+// waitTraceTestErr ждёт результата операции из канала errCh.
+// Если время ожидания истекло, завершает тест с ошибкой.
 func waitTraceTestErr(t *testing.T, errCh <-chan error, what string) error {
 	t.Helper()
 	select {
@@ -163,7 +154,7 @@ func waitTraceTestErr(t *testing.T, errCh <-chan error, what string) error {
 	}
 }
 
-// flushTraceTest ставит Flush-маркер и возвращает записанные строки.
+// flushTraceTest вызывает Flush и при успехе возвращает копию записанных строк.
 func flushTraceTest(t *testing.T, w *Writer, sink *traceTestSink) []string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), traceTestTimeout)
@@ -174,9 +165,8 @@ func flushTraceTest(t *testing.T, w *Writer, sink *traceTestSink) []string {
 	return sink.Lines()
 }
 
-// drainTraceTestWake опустошает coalescing-сигнал писателя. Вызывается,
-// когда горутина писателя детерминированно заблокирована в приёмнике:
-// состояние канала в этот момент стабильно.
+// drainTraceTestWake удаляет ожидающие уведомления из канала wake,
+// пока фоновая горутина заблокирована в приёмнике.
 func drainTraceTestWake(w *Writer) {
 	for {
 		select {
@@ -187,9 +177,8 @@ func drainTraceTestWake(w *Writer) {
 	}
 }
 
-// splitTraceTestLine разделяет строку трассировки на метку события и
-// остаток (префикс и тело). Метка разбирается в UTC: тестовые часы
-// используют UTC, поэтому обратное преобразование точно.
+// splitTraceTestLine разбирает метку времени в UTC и возвращает её
+// вместе с оставшейся частью строки без разделительного пробела.
 func splitTraceTestLine(t *testing.T, line string) (time.Time, string) {
 	t.Helper()
 	if len(line) <= len(traceTimeLayout)+1 {
@@ -202,9 +191,10 @@ func splitTraceTestLine(t *testing.T, line string) (time.Time, string) {
 	return at, line[len(traceTimeLayout)+1:]
 }
 
-// TestTraceWriterLabelAtEnqueue доказывает, что метка события снимается в
-// момент приёма сообщения, а не в момент вывода: первая строка записана
-// уже после перевода часов на час вперёд, но обязана несть прежнее время.
+// TestTraceWriterLabelAtEnqueue проверяет метки двух сообщений.
+// Пока приёмник задерживает запись первой строки, тест переводит часы
+// на час вперёд и отправляет второе сообщение. Первая строка должна
+// сохранить прежнее время, а вторая — получить новое.
 func TestTraceWriterLabelAtEnqueue(t *testing.T) {
 	sink, started, unblock := newTraceBlockingSink(t)
 	first := time.Date(2026, 9, 15, 11, 19, 37, 7000, time.FixedZone("test+03", 3*60*60))
@@ -231,9 +221,8 @@ func TestTraceWriterLabelAtEnqueue(t *testing.T) {
 	}
 }
 
-// TestTraceWriterSequentialFIFO проверяет 10 000 последовательных
-// постановок: число, уникальность и порядок номеров, а также строго
-// возрастающие метки при монотонных часах.
+// TestTraceWriterSequentialFIFO сверяет порядок, содержимое и метки
+// времени 10 000 последовательно отправленных сообщений.
 func TestTraceWriterSequentialFIFO(t *testing.T) {
 	const total = 10000
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -257,10 +246,10 @@ func TestTraceWriterSequentialFIFO(t *testing.T) {
 	}
 }
 
-// TestTraceWriterConcurrentFIFO проверяет 8×1000 конкурентных сообщений
-// под общей блокировкой-моделью cm.mu: полноту (все номера ровно один
-// раз), отсутствие обгона и дублей, возрастание меток. Часть сообщений
-// проходит резервный путь переполнения, при этом порядок сохраняется.
+// TestTraceWriterConcurrentFIFO проверяет, что сообщения восьми горутин
+// записываются в порядке присвоения номеров, без пропусков и повторов.
+// Нумерация и отправка защищены общим мьютексом. Метки времени
+// должны строго возрастать.
 func TestTraceWriterConcurrentFIFO(t *testing.T) {
 	const (
 		senders      = 8
@@ -321,10 +310,9 @@ func TestTraceWriterConcurrentFIFO(t *testing.T) {
 	}
 }
 
-// TestTraceWriterOverflowKeepsOrder проверяет резервный путь
-// переполнения на малых ёмкостях 2 и 4: заполненная очередь и уже
-// изъятая писателем строка не обгоняются строкой переполнения, порядок
-// постановки сохраняется полностью.
+// TestTraceWriterOverflowKeepsOrder проверяет порядок записи при заполнении
+// очереди ёмкостью 2 или 4. Отправка следующего сообщения должна ждать,
+// пока приёмник не возобновит работу.
 func TestTraceWriterOverflowKeepsOrder(t *testing.T) {
 	for _, capacity := range []int{2, 4} {
 		t.Run(fmt.Sprintf("capacity=%d", capacity), func(t *testing.T) {
@@ -389,9 +377,8 @@ func TestTraceWriterOverflowKeepsOrder(t *testing.T) {
 	}
 }
 
-// TestTraceWriterCapacityWithoutSaturation прогоняет число сообщений
-// меньшее ёмкости очереди: резервный путь не запускается, порядок и
-// полнота сохраняются.
+// TestTraceWriterCapacityWithoutSaturation проверяет полноту и порядок
+// записи, когда число сообщений меньше ёмкости очереди.
 func TestTraceWriterCapacityWithoutSaturation(t *testing.T) {
 	const total = traceQueueCapacity - 96
 	start := time.Date(2026, 3, 3, 0, 0, 0, 0, time.UTC)
@@ -415,10 +402,10 @@ func TestTraceWriterCapacityWithoutSaturation(t *testing.T) {
 	}
 }
 
-// TestTraceWriterFlushUnderContinuousSenders проверяет границу Flush при
-// непрерывных отправителях: успешный возврат маркера гарантирует запись
-// всех сообщений, принятых до вызова. После остановки отправителей
-// итоговый Flush покрывает весь журнал без потерь и дублей.
+// TestTraceWriterFlushUnderContinuousSenders проверяет, что к возврату
+// из Flush записаны все сообщения, принятые до вызова, даже если
+// отправка продолжается. После остановки отправителей тест сверяет
+// число и порядок строк.
 func TestTraceWriterFlushUnderContinuousSenders(t *testing.T) {
 	const senders = 4
 	start := time.Date(2026, 4, 4, 0, 0, 0, 0, time.UTC)
@@ -482,10 +469,10 @@ func TestTraceWriterFlushUnderContinuousSenders(t *testing.T) {
 	}
 }
 
-// TestTraceWriterFlushFullQueue проверяет Flush при полной очереди:
-// отменённый до освобождения писателя маркер возвращает ошибку
-// контекста, последующий успешный маркер дожидается места и всех
-// принятых строк; сам маркер в приёмник не пишется.
+// TestTraceWriterFlushFullQueue проверяет, что при заполненной очереди
+// и заблокированном приёмнике Flush возвращает context.DeadlineExceeded.
+// После освобождения приёмника повторный Flush завершается успешно,
+// а в выводе остаются только принятые сообщения в исходном порядке.
 func TestTraceWriterFlushFullQueue(t *testing.T) {
 	const capacity = 4
 	start := time.Date(2026, 5, 5, 0, 0, 0, 0, time.UTC)
@@ -527,11 +514,9 @@ func TestTraceWriterFlushFullQueue(t *testing.T) {
 	}
 }
 
-// TestTraceWriterFlushCancelBeforeMarker удерживает токен admit и
-// отменяет контекст Flush: маркер поставить невозможно, очередь
-// остаётся пустой, писатель не получает работы. Аргументы ранее
-// поставленных сообщений это не освобождает — их обработку подтверждает
-// только последующий успешный Flush.
+// TestTraceWriterFlushCancelBeforeMarker проверяет отмену Flush до
+// постановки маркера. Повторный вызов завершается успешно, приёмник
+// остаётся пустым.
 func TestTraceWriterFlushCancelBeforeMarker(t *testing.T) {
 	sink := &traceTestSink{}
 	start := time.Date(2026, 6, 6, 0, 0, 0, 0, time.UTC)
@@ -554,10 +539,9 @@ func TestTraceWriterFlushCancelBeforeMarker(t *testing.T) {
 	}
 }
 
-// TestTraceWriterFlushCancelAfterMarker отменяет Flush после постановки
-// маркера: отмена не удаляет маркер, он обрабатывается, а последующий
-// успешный Flush завершается и подтверждает обработку сообщений,
-// поставленных до маркера.
+// TestTraceWriterFlushCancelAfterMarker проверяет отмену Flush после
+// постановки маркера. После повторного вызова в выводе должна быть
+// ровно одна строка с исходным сообщением.
 func TestTraceWriterFlushCancelAfterMarker(t *testing.T) {
 	sink, started, unblock := newTraceBlockingSink(t)
 	start := time.Date(2026, 7, 7, 0, 0, 0, 0, time.UTC)
@@ -590,11 +574,10 @@ func TestTraceWriterFlushCancelAfterMarker(t *testing.T) {
 	}
 }
 
-// TestTraceWriterShutdownCancelAfterMarker проверяет идемпотентность
-// Shutdown по состоянию режима: отменённый после постановки stop-маркера
-// вызов возвращает ошибку контекста, повторный Shutdown ждёт ту же
-// остановку и завершается успешно; синхронная постановка после
-// остановки записывается.
+// TestTraceWriterShutdownCancelAfterMarker проверяет, что отмена
+// ожидания после постановки маркера остановки сохраняет синхронный режим.
+// Повторный Shutdown завершается успешно, а следующая строка записывается
+// после всех ранее принятых сообщений.
 func TestTraceWriterShutdownCancelAfterMarker(t *testing.T) {
 	sink, started, unblock := newTraceBlockingSink(t)
 	start := time.Date(2026, 8, 8, 0, 0, 0, 0, time.UTC)
@@ -638,12 +621,9 @@ func TestTraceWriterShutdownCancelAfterMarker(t *testing.T) {
 	}
 }
 
-// TestTraceWriterShutdownCancelBeforeMarker доказывает семантику
-// отмены до постановки stop-маркера: состояние не меняется, повторный
-// Shutdown после освобождения токена успешно останавливает писателя,
-// синхронные постановки записываются. Отмена ожидания аргументы ранее
-// принятых сообщений не освобождает: их обработку подтверждает только
-// повторный успешный Shutdown.
+// TestTraceWriterShutdownCancelBeforeMarker проверяет, что отмена
+// Shutdown до постановки маркера сохраняет асинхронный режим.
+// После успешного повторного Shutdown запись выполняется синхронно.
 func TestTraceWriterShutdownCancelBeforeMarker(t *testing.T) {
 	sink := &traceTestSink{}
 	start := time.Date(2026, 9, 9, 0, 0, 0, 0, time.UTC)
@@ -676,9 +656,10 @@ func TestTraceWriterShutdownCancelBeforeMarker(t *testing.T) {
 	}
 }
 
-// TestTraceWriterTwoShutdownsWithLiveSenders запускает два конкурентных
-// Shutdown при живых отправителях: оба завершаются успешно, потерь и
-// дублей нет, синхронная постановка после остановки записывается.
+// TestTraceWriterTwoShutdownsWithLiveSenders проверяет, что два параллельных
+// вызова Shutdown завершаются успешно при продолжающейся отправке.
+// Каждое сообщение должно появиться один раз, а строка, отправленная
+// после остановки, — последней.
 func TestTraceWriterTwoShutdownsWithLiveSenders(t *testing.T) {
 	const (
 		senders    = 4
@@ -772,10 +753,9 @@ func TestTraceWriterTwoShutdownsWithLiveSenders(t *testing.T) {
 	}
 }
 
-// TestTraceWriterWriteErrorAndShortWrite проверяет sticky-ошибку и
-// короткую запись: первая ошибка запоминается и возвращается Flush,
-// последующие сообщения обрабатываются, частичная строка не
-// переписывается.
+// TestTraceWriterWriteErrorAndShortWrite проверяет, что Flush возвращает
+// ошибку приёмника или io.ErrShortWrite при неполной записи без ошибки.
+// В обоих случаях следующая строка записывается без повторной отправки первой.
 func TestTraceWriterWriteErrorAndShortWrite(t *testing.T) {
 	errSink := errors.New("test sink failure")
 	start := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
@@ -845,9 +825,8 @@ func TestTraceWriterWriteErrorAndShortWrite(t *testing.T) {
 	})
 }
 
-// fullTraceTestLine собирает ожидаемую полную строку по тем же правилам
-// контракта: метка события, пробел, префикс, тело и перевод строки
-// только при его отсутствии.
+// fullTraceTestLine формирует ожидаемую строку из метки времени, пробела,
+// префикса и текста. Если в конце нет перевода строки, добавляет его.
 func fullTraceTestLine(at time.Time, letter rune, id, term int, body string) string {
 	line := at.Format(traceTimeLayout) + " " + FormatPrefix(Prefix{Letter: letter, ID: id, Term: term}) + body
 	if !strings.HasSuffix(line, "\n") {

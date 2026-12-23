@@ -86,11 +86,9 @@ func TestNewServer(t *testing.T) {
 	}
 }
 
-// TestDefaultTCPRPCTimeoutBarrier закрепляет контракт дефолтов тайм-аута
-// (AC-1): алиас TCPRPCTimeout несёт то же значение, что и каноническое
-// внутреннее имя _defaultTCPRPCTimeout (200 мс), а производная константа
-// проверки кворума остаётся ровно двукратной (инвариант 2×RPC на уровне
-// дефолтов, 400 мс).
+// TestDefaultTCPRPCTimeoutBarrier проверяет, что TCPRPCTimeout
+// и _defaultTCPRPCTimeout равны 200 мс, а интервал проверки кворума
+// вдвое больше и составляет 400 мс.
 func TestDefaultTCPRPCTimeoutBarrier(t *testing.T) {
 	if TCPRPCTimeout != _defaultTCPRPCTimeout {
 		t.Fatalf("TCPRPCTimeout = %v, want %v", TCPRPCTimeout, _defaultTCPRPCTimeout)
@@ -107,12 +105,10 @@ func TestDefaultTCPRPCTimeoutBarrier(t *testing.T) {
 	}
 }
 
-// TestDefaultTimingBarrier закрепляет контракт дефолтов тайминговых
-// параметров: Default* равны 33/20/750/50 мс, формула verify-перерассылки
-// на умолчании даёт ровно 24 мс, а задержка повторов репликации на умолчании
-// совпадает с историческими числами (66 мс и ровно 1000 мс). Выборка
-// electionTimeout() на CM с умолчанием лежит в [750; 1500) мс и кратна
-// миллисекунде.
+// TestDefaultTimingBarrier проверяет временные параметры по умолчанию,
+// включая интервал повторной отправки для подтверждения лидерства (24 мс)
+// и задержки репликации после одной и пяти ошибок (66 и 1000 мс).
+// В выборке electionTimeout допустимы только целые значения от 750 до 1499 мс.
 func TestDefaultTimingBarrier(t *testing.T) {
 	if DefaultHeartbeatTimeout != 33*time.Millisecond {
 		t.Fatalf("DefaultHeartbeatTimeout = %v, want 33ms", DefaultHeartbeatTimeout)
@@ -155,12 +151,9 @@ func TestDefaultTimingBarrier(t *testing.T) {
 	}
 }
 
-// TestServeReelectionTimeoutNormalization проверяет маршрут нормализации
-// временных полей (AC): нулевой конфиг Server после Serve и созданный
-// обычным конструктором CM фактически получают DefaultReelectionTimeout
-// (750 мс), а явное допустимое значение 430 мс сохраняется. Проверки не
-// используют Harness с тестовым профилем и освобождают ресурсы по штатному
-// жизненному циклу (Shutdown).
+// TestServeReelectionTimeoutNormalization проверяет, что Serve заменяет
+// нулевое значение ReelectionTimeout на 750 мс и сохраняет явно заданное
+// значение 430 мс.
 func TestServeReelectionTimeoutNormalization(t *testing.T) {
 	newServer := func(t *testing.T, reelection time.Duration) *Server {
 		t.Helper()
@@ -214,8 +207,7 @@ func TestServeReelectionTimeoutNormalization(t *testing.T) {
 }
 
 // TestNewConsensusModuleReelectionTimeoutNormalization проверяет, что
-// обычный конструктор ConsensusModule инициализирует временные поля
-// продуктовым умолчанием (750 мс) без какого-либо тестового профиля.
+// NewConsensusModule задаёт базовое время ожидания выборов 750 мс.
 func TestNewConsensusModuleReelectionTimeoutNormalization(t *testing.T) {
 	transport, err := transp.NewTCPTransport("127.0.0.1:0", transp.TCPTimeouts{}, 0)
 	if err != nil {
@@ -240,10 +232,8 @@ func TestNewConsensusModuleReelectionTimeoutNormalization(t *testing.T) {
 	}
 }
 
-// TestDefaultSnapshotBarrier закрепляет экспортированные дефолты снимков
-// (AC-1): DefaultSnapshotInterval == 3 с и DefaultSnapshotThreshold == 1024.
-// Контрольная проверка отсутствия неэкспортированных имён выполняется
-// командным grep (см. отчёт задачи).
+// TestDefaultSnapshotBarrier проверяет параметры снимков по умолчанию.
+// Интервал проверки равен 3 с, порог создания снимка — 1024 записи.
 func TestDefaultSnapshotBarrier(t *testing.T) {
 	if DefaultSnapshotInterval != 3*time.Second {
 		t.Fatalf("DefaultSnapshotInterval = %v, want 3s", DefaultSnapshotInterval)
@@ -253,10 +243,9 @@ func TestDefaultSnapshotBarrier(t *testing.T) {
 	}
 }
 
-// TestServeStatsOutputConfig проверяет маршрут выбора вывода периодической
-// статистики: DisableStatsOutput из Config доезжает до CM при создании,
-// нулевое значение оставляет вывод включённым, а выбор зафиксирован
-// конструктором до запуска горутин (сеттера для него нет).
+// TestServeStatsOutputConfig проверяет передачу DisableStatsOutput
+// из Config в Server и ConsensusModule. При обоих значениях параметра
+// модуль получает идентификатор экземпляра и время начала сбора статистики.
 func TestServeStatsOutputConfig(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -313,10 +302,9 @@ func TestServeStatsOutputConfig(t *testing.T) {
 	}
 }
 
-// TestServeSnapshotConfig проверяет маршрут параметров снимков (AC-2):
-// значения SnapshotInterval/SnapshotThreshold из конфигурации доезжают
-// до ConsensusModule через сеттер в Serve, а trailingLogs не изменяется
-// (остаётся дефолтом конструктора).
+// TestServeSnapshotConfig проверяет, что Serve применяет заданные
+// SnapshotInterval и SnapshotThreshold, сохраняя значение trailingLogs
+// по умолчанию.
 func TestServeSnapshotConfig(t *testing.T) {
 	commitChan := make(chan CommitEntry)
 	readerDone := make(chan any)
@@ -360,8 +348,9 @@ func TestServeSnapshotConfig(t *testing.T) {
 	}
 }
 
-// TestServeSnapshotConfigZeros проверяет контракт нулевых значений (AC-3):
-// нулевые поля снимков конфигурации заменяются дефолтами конструктора.
+// TestServeSnapshotConfigZeros проверяет, что при нулевых значениях
+// SnapshotInterval и SnapshotThreshold метод Serve использует
+// DefaultSnapshotInterval и DefaultSnapshotThreshold.
 func TestServeSnapshotConfigZeros(t *testing.T) {
 	commitChan := make(chan CommitEntry)
 	readerDone := make(chan any)
@@ -400,9 +389,9 @@ func TestServeSnapshotConfigZeros(t *testing.T) {
 	}
 }
 
-// TestServeSnapshotConfigDisabled проверяет, что при выключенных снимках
-// (SnapshotStore == nil) сеттер не вызывается (AC-4): поля CM остаются
-// нулевыми, как и до введения маршрута.
+// TestServeSnapshotConfigDisabled проверяет, что без SnapshotStore
+// интервал и порог создания снимков в ConsensusModule остаются нулевыми,
+// даже если в Config заданы положительные значения.
 func TestServeSnapshotConfigDisabled(t *testing.T) {
 	commitChan := make(chan CommitEntry)
 	readerDone := make(chan any)
