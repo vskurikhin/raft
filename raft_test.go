@@ -23,11 +23,11 @@ func TestElectionBasic(t *testing.T) {
 	h.CheckSingleLeader()
 }
 
-// TestHarnessTestTimingProfile закрепляет, что узлы Harness создаются и
-// перезапускаются с тестовым профилем (база 430 мс) независимо от
-// продуктового умолчания DefaultReelectionTimeout. Проверяются поля
-// таймеров под cm.mu и выборка electionTimeout в [430; 860) мс до и
-// после RestartPeer.
+// TestHarnessTestTimingProfile закрепляет, что узлы стенда Harness
+// создаются и перезапускаются с тестовым профилем (база 430 мс)
+// независимо от стандартного значения DefaultReelectionTimeout.
+// Проверяются поля таймеров под cm.mu и выборка electionTimeout
+// в [430; 860) мс до и после RestartPeer.
 func TestHarnessTestTimingProfile(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -765,8 +765,9 @@ func TestDisconnectAfterSubmit(t *testing.T) {
 	h.CheckCommittedN(6, 3)
 }
 
-// getPersistedTerm считывает значение currentTerm из указанного хранилища
-// (используя тот же формат кодирования, что и persistToStorage).
+// getPersistedTerm декодирует значение currentTerm, полученное через
+// MapStorage.Get. Если ключ отсутствует или декодирование не удалось,
+// функция возвращает 0.
 func getPersistedTerm(storage *store.MapStorage) int {
 	data, found := storage.Get("currentTerm")
 	if !found {
@@ -780,8 +781,9 @@ func getPersistedTerm(storage *store.MapStorage) int {
 	return term
 }
 
-// startElectionLockedPersistIncrements — число наблюдаемых инкрементов term,
-// после каждого из которых проверяется persist-путь startElectionLocked.
+// startElectionLockedPersistIncrements задаёт число наблюдаемых
+// увеличений терма. После каждого из них тест проверяет, что терм в
+// хранилище не отстаёт от терма в памяти узла.
 const startElectionLockedPersistIncrements = 2
 
 func TestBug_StartElectionMissingPersist(t *testing.T) {
@@ -846,15 +848,9 @@ func TestBug_StartElectionMissingPersist(t *testing.T) {
 	}
 }
 
-// waitForNewLeaderExcept опрашивает все подключённые серверы до тех пор, пока
-// один из них не станет лидером, исключая сервер excludedID (в момент вызова
-// он изолирован и физически не может выиграть выборы).
-//
-// Возвращает (leaderID, term). В отличие от Harness.CheckSingleLeader, ждёт
-// появление лидера столько, сколько нужно, а не фиксированное окно: PreVote
-// (§4) может отклоняться получателем в течение нескольких раундов выборов,
-// поэтому длительность выборов недетерминирована и может превышать один
-// election timeout. При достижении timeout вызывает t.Fatalf.
+// waitForNewLeaderExcept возвращает идентификатор и терм первого
+// найденного лидера среди подключённых узлов, кроме excludedID. Если за
+// отведённое время лидер не найден, функция вызывает t.Fatalf.
 func waitForNewLeaderExcept(t *testing.T, h *Harness, excludedID int, timeout time.Duration) (int, int) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -878,13 +874,10 @@ func waitForNewLeaderExcept(t *testing.T, h *Harness, excludedID int, timeout ti
 	return -1, -1
 }
 
-// waitForStepDown опрашивает сервер id до тех пор, пока он не откажется от
-// лидерства и не перейдёт в терм wantTerm. Так как Report() захватывает
-// cm.mu, а becomeFollowerLocked (и startElectionLocked) сохраняют новый терм под той же
-// блокировкой, факт наблюдения терма wantTerm гарантирует, что терм уже
-// записан в постоянное хранилище. Это критично для проверки persist-бага:
-// сразу после возврата из функции сервер можно безопасно аварийно завершать
-// и перезапускать. При достижении timeout вызывает t.Fatalf.
+// waitForStepDown ждёт, пока узел id не сообщит, что он больше не лидер
+// и его текущий терм равен wantTerm. Метод Report читает терм под той же
+// блокировкой cm.mu, которую узел удерживает до завершения сохранения
+// терма. Если время ожидания истекло, функция вызывает t.Fatalf.
 func waitForStepDown(t *testing.T, h *Harness, id, wantTerm int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -898,28 +891,10 @@ func waitForStepDown(t *testing.T, h *Harness, id, wantTerm int, timeout time.Du
 	t.Fatalf("server %d did not step down to term %d within %v", id, wantTerm, timeout)
 }
 
-// TestBug_BecomeFollowerMissingPersist проверяет, что отказ старого лидера от
-// лидерства (becomeFollowerLocked) в более высокий терм переживает перезапуск.
-//
-// Сценарий:
-//  1. Выбираем лидера и изолируем его от двух остальных серверов.
-//  2. Два оставшихся сервера выбирают нового лидера в более высоком терме
-//     (newTerm > origTerm). Выборы ждём через опрос, а не фиксированным сном:
-//     PreVote (§4) может отклоняться в течение нескольких раундов, поэтому
-//     длительность выборов недетерминирована.
-//  3. Переподключаем старого лидера. Он узнаёт о более высоком терме либо из
-//     RPC-ответа AppendEntries на собственные записи, либо из входящего
-//     heartbeat нового лидера — оба пути ведут в becomeFollowerLocked(newTerm),
-//     который сохраняет терм в постоянное хранилище. Ждём, пока сервер не
-//     откажется от лидерства и не перейдёт в терм newTerm.
-//  4. Аварийно завершаем и перезапускаем старого лидера: если изменение терма
-//     хранилось только в памяти, после перезапуска терм был бы потерян.
-//
-// Раньше тест полагался на PeerDropCallsAfterN/PeerDontDropCalls, чтобы старый
-// лидер узнавал новый терм только через RPC-ответ, но RPCProxy был удалён, и
-// эти методы стали no-op. Проверка остаётся корректной и без них: в кластере
-// терм нового лидера — максимальный, поэтому старый лидер не может перейти в
-// терм выше newTerm, а любой способ достижения терма newTerm сохраняет его на диск.
+// TestBug_BecomeFollowerMissingPersist проверяет, что прежний лидер
+// после восстановления связи с кластером принимает более высокий терм
+// нового лидера. После аварийной остановки и повторного запуска узел
+// должен восстановить этот терм из MapStorage.
 func TestBug_BecomeFollowerMissingPersist(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -956,11 +931,9 @@ func TestBug_BecomeFollowerMissingPersist(t *testing.T) {
 	}
 }
 
-// Ведомый узел, получающий вызов becomeFollowerLocked с тем же термом, в котором он
-// уже находится, должен сохранить значение votedFor. Сброс votedFor при
-// переходе в состояние ведомого в пределах того же терма позволил бы узлу
-// проголосовать дважды в одном терме, нарушив гарантию безопасности Raft,
-// согласно которой в каждом терме узел может голосовать только один раз.
+// TestBecomeFollowerSameTermPreservesVotedFor проверяет, что повторный
+// переход в состояние ведомого в том же терме сохраняет значение
+// votedFor. Так узел помнит, за кого уже проголосовал.
 func TestBecomeFollowerSameTermPreservesVotedFor(t *testing.T) {
 	h := NewHarness(t, 3)
 	defer h.Shutdown()
@@ -988,10 +961,9 @@ func TestBecomeFollowerSameTermPreservesVotedFor(t *testing.T) {
 	t.Fatal("no follower with votedFor >= 0 found")
 }
 
-// Ведомый узел, переходящий в более высокий терм, должен сбросить значение
-// votedFor в -1, чтобы иметь возможность проголосовать в новом терме.
-// Без этого сброса узел будет отклонять все запросы RequestVote в новом
-// терме, что может помешать выбору лидера.
+// TestBecomeFollowerHigherTermResetsVotedFor проверяет, что при переходе
+// в более высокий терм ведомый узел сбрасывает votedFor в -1 и снова
+// может голосовать.
 func TestBecomeFollowerHigherTermResetsVotedFor(t *testing.T) {
 	h := NewHarness(t, 3)
 	defer h.Shutdown()
@@ -1018,11 +990,9 @@ func TestBecomeFollowerHigherTermResetsVotedFor(t *testing.T) {
 	t.Fatal("no follower with votedFor >= 0 found")
 }
 
-// После нескольких смен лидера повторно подключившиеся узлы с устаревшими
-// термами не должны нарушать работу кластера. Этот тест проверяет, что ранее
-// изолированный лидер и второй лидер могут снова присоединиться к кластеру,
-// не вызывая появления двух лидеров одновременно (split-brain) или
-// бесконечного цикла выборов.
+// TestStaleVoteReplyIgnored проверяет, что после двух смен лидера и
+// восстановления связи с обоими прежними лидерами в кластере снова
+// остаётся один лидер.
 func TestStaleVoteReplyIgnored(t *testing.T) {
 	h := NewHarness(t, 5)
 	defer h.Shutdown()
@@ -1047,10 +1017,9 @@ func TestStaleVoteReplyIgnored(t *testing.T) {
 	h.WaitForSingleLeader(_leaderElectionBudget)
 }
 
-// Ведомый узел, который уже проголосовал за лидера в текущем терме, должен
-// отклонить запрос RequestVote от другого кандидата в том же терме.
-// Предоставление второго голоса позволило бы выбрать двух лидеров
-// в одном и том же терме.
+// TestSameTermDoubleVotePrevented проверяет, что ведомый узел, уже
+// проголосовавший за лидера, отклоняет запрос RequestVote другого
+// кандидата в том же терме.
 func TestSameTermDoubleVotePrevented(t *testing.T) {
 	h := NewHarness(t, 3)
 	defer h.Shutdown()
@@ -1106,8 +1075,9 @@ func TestSameTermDoubleVotePrevented(t *testing.T) {
 	}
 }
 
-// TestBecomeFollowerDoubleClose проверяет, что двойной вызов becomeFollowerLocked
-// не вызывает панику при повторном close(electionTimerDone) (проблема 10).
+// TestBecomeFollowerDoubleClose проверяет, что повторный вызов
+// becomeFollowerLocked не вызывает панику: закрытие канала
+// electionTimerDone защищено от двойного закрытия.
 func TestBecomeFollowerDoubleClose(t *testing.T) {
 	cm := &ConsensusModule{
 		leaderState: leaderState{
@@ -1147,8 +1117,9 @@ func TestBecomeFollowerDoubleClose(t *testing.T) {
 	cm.mu.Unlock()
 }
 
-// Стресс-тест: многократно изолирует текущего лидера и проверяет, что после
-// каждого нарушения связности кластер всегда сходится ровно к одному лидеру.
+// TestElectionSafetyStress восемь раз изолирует текущего лидера. В
+// каждом цикле тест проверяет, что среди подключённых узлов есть ровно
+// один лидер как после изоляции, так и после восстановления связи.
 func TestElectionSafetyStress(t *testing.T) {
 	h := NewHarness(t, 5)
 	defer h.Shutdown()
@@ -1170,9 +1141,9 @@ func TestElectionSafetyStress(t *testing.T) {
 
 // --- Интеграционные тесты leaderLoop ---
 
-// TestLeader_StepDown_AppendEntriesHigherTerm проверяет, что leaderLoop
-// завершается при получении AppendEntries с более высоким term.
-// Изолируем лидера от followers, чтобы Apply() блокировался в inflight.
+// TestLeader_StepDown_AppendEntriesHigherTerm проверяет, что
+// изолированный лидер возвращает ErrLeadershipLost для незавершённой
+// операции Apply при получении AppendEntries с более высоким термом.
 func TestLeader_StepDown_AppendEntriesHigherTerm(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1216,9 +1187,9 @@ func TestLeader_StepDown_AppendEntriesHigherTerm(t *testing.T) {
 	}
 }
 
-// TestLeader_StepDown_RequestVoteHigherTerm проверяет, что leaderLoop
-// завершается при получении RequestVote с более высоким term.
-// Изолируем лидера от followers, чтобы Apply() блокировался в inflight.
+// TestLeader_StepDown_RequestVoteHigherTerm проверяет, что изолированный
+// лидер возвращает ErrLeadershipLost для незавершённой операции Apply
+// при получении RequestVote с более высоким термом.
 func TestLeader_StepDown_RequestVoteHigherTerm(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1259,8 +1230,9 @@ func TestLeader_StepDown_RequestVoteHigherTerm(t *testing.T) {
 	}
 }
 
-// TestLeader_StepDown_NoInflight проверяет, что leaderLoop выходит без ошибок,
-// если inflight пуст.
+// TestLeader_StepDown_NoInflight проверяет, что после обработки лидером
+// AppendEntries с более высоким термом в кластере снова есть ровно один
+// лидер. Тест не отправляет команд через Apply.
 func TestLeader_StepDown_NoInflight(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1289,8 +1261,9 @@ func TestLeader_StepDown_NoInflight(t *testing.T) {
 	h.CheckSingleLeader()
 }
 
-// TestLeader_StepDown_ReElection проверяет, что после stepDown проводятся
-// новые выборы и избирается лидер (старый лидер может быть переизбран).
+// TestLeader_StepDown_ReElection проверяет, что после получения лидером
+// AppendEntries с более высоким термом кластер снова выбирает одного
+// лидера. Им может стать прежний лидер.
 func TestLeader_StepDown_ReElection(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1319,8 +1292,10 @@ func TestLeader_StepDown_ReElection(t *testing.T) {
 	h.CheckSingleLeader()
 }
 
-// TestLeader_Heartbeat_StopsAfterStepDown проверяет, что после stepDown
-// heartbeat прекращается (нет утечек).
+// TestLeader_Heartbeat_StopsAfterStepDown проверяет, что после получения
+// лидером AppendEntries с более высоким термом в кластере снова есть
+// ровно один лидер. После остановки кластера leaktest проверяет
+// отсутствие утечек горутин.
 func TestLeader_Heartbeat_StopsAfterStepDown(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1347,7 +1322,8 @@ func TestLeader_Heartbeat_StopsAfterStepDown(t *testing.T) {
 	h.CheckSingleLeader()
 }
 
-// TestLeader_AddVoter_Basic проверяет добавление нового голосующего через API.
+// TestLeader_AddVoter_Basic проверяет добавление нового голосующего
+// методом AddVoter.
 func TestLeader_AddVoter_Basic(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 2)
@@ -1383,7 +1359,9 @@ func TestLeader_AddVoter_Basic(t *testing.T) {
 	}
 }
 
-// TestConfiguration_RemoveServer проверяет удаление сервера из конфигурации.
+// TestConfiguration_RemoveServer проверяет, что после RemoveServer узел
+// с идентификатором 2 исчезает из конфигурации. Тест повторно вызывает
+// GetConfiguration, чтобы дождаться обновления.
 func TestConfiguration_RemoveServer(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1424,8 +1402,8 @@ func TestConfiguration_RemoveServer(t *testing.T) {
 	}
 }
 
-// TestConfiguration_GetConfigurationOnFollower проверяет, что follower
-// может прочитать конфигурацию.
+// TestConfiguration_GetConfigurationOnFollower проверяет, что ведомый
+// узел может прочитать конфигурацию.
 func TestConfiguration_GetConfigurationOnFollower(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1447,8 +1425,8 @@ func TestConfiguration_GetConfigurationOnFollower(t *testing.T) {
 }
 
 // TestGetConfiguration_ReturnsCopy проверяет, что срез ConfigServers,
-// полученный через публичный API, является защитной копией: его изменение
-// не влияет на следующую конфигурацию, возвращаемую GetConfiguration.
+// возвращаемый GetConfiguration, является копией: его изменение не влияет
+// на конфигурацию, полученную повторным вызовом.
 func TestGetConfiguration_ReturnsCopy(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	cm := testServerWithFSM(t, &CaptureFSM{})
@@ -1469,8 +1447,8 @@ func TestGetConfiguration_ReturnsCopy(t *testing.T) {
 	}
 }
 
-// TestConfiguration_RejectNotLeader проверяет, что запрос к не-лидеру
-// возвращает ошибку.
+// TestConfiguration_RejectNotLeader проверяет, что вызов AddVoter на
+// ведомом узле завершается ошибкой ErrNotLeader.
 func TestConfiguration_RejectNotLeader(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1485,8 +1463,9 @@ func TestConfiguration_RejectNotLeader(t *testing.T) {
 	}
 }
 
-// TestConfiguration_RejectDemoteLastVoter проверяет, что последний голосующий
-// не может быть демотирован.
+// TestConfiguration_RejectDemoteLastVoter проверяет, что вызов
+// DemoteVoter с идентификатором самого лидера в кластере из трёх
+// голосующих узлов завершается ошибкой.
 func TestConfiguration_RejectDemoteLastVoter(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1502,8 +1481,9 @@ func TestConfiguration_RejectDemoteLastVoter(t *testing.T) {
 	}
 }
 
-// TestConfiguration_RejectAddNonvoterEmptyAddress проверяет валидацию
-// пустого адреса при добавлении сервера.
+// TestConfiguration_RejectAddNonvoterEmptyAddress проверяет, что
+// AddNonvoter с пустым адресом завершается ошибкой: пустые адреса
+// недопустимы в конфигурации.
 func TestConfiguration_RejectAddNonvoterEmptyAddress(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 1)
@@ -1517,17 +1497,11 @@ func TestConfiguration_RejectAddNonvoterEmptyAddress(t *testing.T) {
 	}
 }
 
-// TestConfiguration_SequentialChanges проверяет два последовательных
-// изменения конфигурации.
-//
-// Принцип: каждая промежуточная конфигурация должна иметь
-// кворум, достижимый физически существующими узлами. Прежняя версия на
-// harness(2) после AddVoter(несуществующий узел 2) и DemoteVoter(otherID)
-// формировала набор голосующих {лидер, узел-призрак} с кворумом 2/2,
-// недостижимым реальными узлами — f2.Error() вис до test timeout
-// (корректное поведение Raft при недостижимом кворуме, дефект теста).
-// Оба шага имеют нулевой запас отказоустойчивости: ожидания futures —
-// только через дедлайн-обёртку waitFuture, не голый Error().
+// TestConfiguration_SequentialChanges проверяет последовательное
+// добавление голосующего узла и лишение другого узла права голоса.
+// Добавленный узел не запущен. Для кворума нужны сначала три голоса из
+// четырёх, затем два из трёх. На обоих этапах кворум достижим. Результат
+// каждого изменения тест ждёт до трёх секунд.
 func TestConfiguration_SequentialChanges(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1566,7 +1540,8 @@ func TestConfiguration_SequentialChanges(t *testing.T) {
 	}
 }
 
-// TestConfiguration_HasVote проверяет hasVote utility.
+// TestConfiguration_HasVote проверяет hasVote: голосующий — true,
+// неголосующий и отсутствующий сервер — false.
 func TestConfiguration_HasVote(t *testing.T) {
 	cfg := Configuration{
 		ConfigServers: []ConfigServer{
@@ -1586,7 +1561,8 @@ func TestConfiguration_HasVote(t *testing.T) {
 	}
 }
 
-// TestConfiguration_VoterIDs проверяет voterIDs utility.
+// TestConfiguration_VoterIDs проверяет, что voterIDs возвращает
+// идентификаторы голосующих в порядке конфигурации.
 func TestConfiguration_VoterIDs(t *testing.T) {
 	cfg := Configuration{
 		ConfigServers: []ConfigServer{
@@ -1601,7 +1577,8 @@ func TestConfiguration_VoterIDs(t *testing.T) {
 	}
 }
 
-// TestConfiguration_NextAddVoter проверяет nextConfiguration с AddVoter.
+// TestConfiguration_NextAddVoter проверяет, что nextConfiguration с
+// AddVoter добавляет новый сервер в качестве голосующего.
 func TestConfiguration_NextAddVoter(t *testing.T) {
 	cfg := Configuration{
 		ConfigServers: []ConfigServer{
@@ -1626,7 +1603,8 @@ func TestConfiguration_NextAddVoter(t *testing.T) {
 	}
 }
 
-// TestConfiguration_NextRemoveServer проверяет nextConfiguration с RemoveServer.
+// TestConfiguration_NextRemoveServer проверяет, что nextConfiguration
+// с RemoveServer убирает сервер из конфигурации.
 func TestConfiguration_NextRemoveServer(t *testing.T) {
 	cfg := Configuration{
 		ConfigServers: []ConfigServer{
@@ -1667,8 +1645,8 @@ func TestConfiguration_NextRemoveLastVoter(t *testing.T) {
 	}
 }
 
-// TestConfiguration_NextDemoteLastVoter проверяет, что демотирование
-// последнего голосующего запрещено.
+// TestConfiguration_NextDemoteLastVoter проверяет, что последнего
+// голосующего нельзя лишить права голоса.
 func TestConfiguration_NextDemoteLastVoter(t *testing.T) {
 	cfg := Configuration{
 		ConfigServers: []ConfigServer{
@@ -1726,7 +1704,8 @@ func TestConfiguration_CheckEmptyAddress(t *testing.T) {
 	}
 }
 
-// TestConfiguration_EncodeDecode проверяет round-trip кодирования.
+// TestConfiguration_EncodeDecode проверяет цикл кодирования и
+// декодирования: количество серверов сохраняется.
 func TestConfiguration_EncodeDecode(t *testing.T) {
 	cfg := Configuration{
 		ConfigServers: []ConfigServer{
@@ -1747,7 +1726,8 @@ func TestConfiguration_EncodeDecode(t *testing.T) {
 	}
 }
 
-// TestLeader_Shutdown_NoInflight проверяет, что shutdown без inflight чист.
+// TestLeader_Shutdown_NoInflight проверяет, что остановка кластера без
+// незавершённых Apply не оставляет утечек горутин (проверяет leaktest).
 func TestLeader_Shutdown_NoInflight(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1756,16 +1736,14 @@ func TestLeader_Shutdown_NoInflight(t *testing.T) {
 	// Просто shutdown — leaktest проверит утечки
 }
 
-// TestLeader_Shutdown_DuringApply проверяет остановку кластера при
-// незавершённом Apply. Гарантия: остановка не оставляет клиентское
-// обещание неразрешённым — ответ обязан прийти по каналу ErrorCh в
-// пределах бюджета. Ожидание идёт через ErrorCh, а не через Error:
-// после остановки Error возвращает contract.ErrRaftShutdown по запасному
-// исходу даже для неотвеченного обещания. Из-за гонки между Apply и
-// остановкой законны исходы: nil (запись успела зафиксироваться и
-// примениться), ErrLeadershipLost, contract.ErrRaftShutdown, ErrNotLeader;
-// иная ошибка — отказ. При nil у записи обязан быть присвоенный
-// индекс журнала.
+// TestLeader_Shutdown_DuringApply проверяет результат Apply при
+// остановке кластера. При успехе индекс записи должен быть
+// положительным. Допустимы ошибки ErrLeadershipLost,
+// contract.ErrRaftShutdown и ErrNotLeader.
+//
+// Тест ждёт результат через ErrorCh. После закрытия shutdownCh метод
+// Error может вернуть contract.ErrRaftShutdown, даже если результат
+// команды уже готов.
 func TestLeader_Shutdown_DuringApply(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1789,9 +1767,9 @@ func TestLeader_Shutdown_DuringApply(t *testing.T) {
 	}
 }
 
-// TestLeader_DispatchLogs_IndexSequence проверяет последовательность индексов
-// при применении нескольких команд. Индексы доступны только после завершения
-// future (через Error()).
+// TestLeader_DispatchLogs_IndexSequence проверяет, что индексы трёх
+// записей строго возрастают в порядке отправки команд. Тест читает
+// индексы после успешного завершения всех трёх операций Apply.
 func TestLeader_DispatchLogs_IndexSequence(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1821,8 +1799,8 @@ func TestLeader_DispatchLogs_IndexSequence(t *testing.T) {
 	// выполняет h.Shutdown().
 }
 
-// TestCommitmentInteg_CommitOnMajority проверяет, что commit происходит
-// при репликации на большинство узлов.
+// TestCommitmentInteg_CommitOnMajority проверяет, что команда
+// фиксируется при репликации на большинство узлов.
 func TestCommitmentInteg_CommitOnMajority(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1840,9 +1818,9 @@ func TestCommitmentInteg_CommitOnMajority(t *testing.T) {
 	h.CheckCommitted(42)
 }
 
-// TestCommitmentInteg_NoCommitWithoutMajority проверяет, что commit не
-// происходит без кворума. Изолируем лидера от обоих followers — кворума нет,
-// команда не фиксируется. Ожидаем, что future блокируется, а не возвращает nil.
+// TestCommitmentInteg_NoCommitWithoutMajority проверяет, что после
+// изоляции лидера от обоих ведомых команда Apply не завершается успешно
+// в течение секунды. Допустимы ошибка и отсутствие ответа.
 func TestCommitmentInteg_NoCommitWithoutMajority(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1877,8 +1855,11 @@ func TestCommitmentInteg_NoCommitWithoutMajority(t *testing.T) {
 	}
 }
 
-// TestCommitmentInteg_CommitAfterReconnect проверяет, что после реконнекта
-// отключённого узла фиксация происходит.
+// TestCommitmentInteg_CommitAfterReconnect проверяет результат
+// команды Apply после восстановления связи изолированного лидера с
+// одним ведомым. При успехе тест проверяет фиксацию команды на обоих
+// подключённых узлах. При ошибке Apply тест ограничивается
+// сообщением через t.Logf.
 func TestCommitmentInteg_CommitAfterReconnect(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1920,7 +1901,8 @@ func TestCommitmentInteg_CommitAfterReconnect(t *testing.T) {
 	}
 }
 
-// TestCommitmentInteg_SingleNode проверяет single-node акселератор.
+// TestCommitmentInteg_SingleNode проверяет фиксацию команды в
+// одноузловом кластере.
 func TestCommitmentInteg_SingleNode(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 1)
@@ -1938,8 +1920,9 @@ func TestCommitmentInteg_SingleNode(t *testing.T) {
 	h.CheckCommitted(42)
 }
 
-// TestRaftSafety_NewLeaderCommitNoop проверяет, что после выборов
-// лидер фиксирует noop запись.
+// TestRaftSafety_NewLeaderCommitNoop проверяет, что команда Apply,
+// отправленная только что избранному лидеру, успешно завершается и
+// фиксируется на всех трёх узлах.
 func TestRaftSafety_NewLeaderCommitNoop(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -1959,8 +1942,10 @@ func TestRaftSafety_NewLeaderCommitNoop(t *testing.T) {
 	h.CheckCommitted(42)
 }
 
-// TestRace_ApplyAndStepDown проверяет, что нет гонок между Apply
-// и stepDown.
+// TestRace_ApplyAndStepDown проверяет, что ожидание результата Apply в
+// отдельной горутине завершается не позднее чем через секунду после
+// обработки AppendEntries с более высоким термом. Для поиска гонок
+// данных тест запускают с флагом -race.
 func TestRace_ApplyAndStepDown(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -2005,7 +1990,8 @@ func TestRace_ApplyAndStepDown(t *testing.T) {
 	}
 }
 
-// TestCommitmentInteg_FiveNodes проверяет 5-node кластер.
+// TestCommitmentInteg_FiveNodes проверяет фиксацию команды в кластере
+// из пяти узлов.
 func TestCommitmentInteg_FiveNodes(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 5)
@@ -2054,8 +2040,9 @@ func TestCommitmentInteg_FiveNodesDisconnectTwo(t *testing.T) {
 	h.CheckCommittedN(42, 3)
 }
 
-// TestCommitmentInteg_FiveNodesDisconnectThree проверяет, что при отключении
-// 3 из 5 узлов кворум теряется (future блокируется).
+// TestCommitmentInteg_FiveNodesDisconnectThree проверяет, что после
+// отключения трёх из пяти узлов команда Apply не завершается успешно за
+// 1,5 секунды. За это время возможны ошибка или отсутствие ответа.
 func TestCommitmentInteg_FiveNodesDisconnectThree(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 5)
@@ -2093,7 +2080,8 @@ func TestCommitmentInteg_FiveNodesDisconnectThree(t *testing.T) {
 	}
 }
 
-// TestStability_1kCommands проверяет стабильность при 100 Apply на 3 узлах.
+// TestStability_1kCommands проверяет стабильность: 100 последовательных
+// команд Apply фиксируются на трёх узлах.
 func TestStability_1kCommands(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping 1k commands stability test in short mode")
@@ -2118,7 +2106,9 @@ func TestStability_1kCommands(t *testing.T) {
 	}
 }
 
-// TestStability_ConcurrentClients проверяет параллельные Apply.
+// TestStability_ConcurrentClients проверяет успешное завершение десяти
+// параллельных вызовов Apply. Для команд 0 и 9 тест дополнительно
+// проверяет фиксацию на всех трёх узлах.
 func TestStability_ConcurrentClients(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping concurrent clients test in short mode")
@@ -2153,9 +2143,10 @@ func TestStability_ConcurrentClients(t *testing.T) {
 
 // --- Тесты Batching (Feature 8) ---
 
-// RecordingBatchingFSM записывает все вызовы ApplyBatch для проверки
-// в тестах. Реализует BatchingFSM: ApplyBatch сохраняет полученные
-// записи, Apply возвращает nil (не должен вызываться для LogCommand).
+// RecordingBatchingFSM — машина состояний для тестов: сохраняет все
+// записи, полученные вызовами ApplyBatch. Реализует BatchingFSM; Apply
+// возвращает nil, так как для записей LogCommand вызывается только
+// ApplyBatch.
 type RecordingBatchingFSM struct {
 	mu      sync.Mutex
 	batches []batchRecord
@@ -2222,10 +2213,10 @@ func (f *RecordingBatchingFSM) MaxBatchSize() int {
 	return maxl
 }
 
-// TestNonBatchingFSM_ProcessLogsSubBatching проверяет, что sub-batching
-// в processLogs не ломает обычный FSM. Отправляет _maxApplyBatchSize*2+5
-// команд на одноузловой кластер — этого достаточно, чтобы processLogs
-// создал более одного под-батча при обработке зафиксированных записей.
+// TestNonBatchingFSM_ProcessLogsSubBatching проверяет фиксацию всех
+// команд на одном узле с машиной состояний без поддержки BatchingFSM.
+// Тест отправляет _maxApplyBatchSize*2+5 команд по одной и ждёт
+// результата каждой.
 func TestNonBatchingFSM_ProcessLogsSubBatching(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 1)
@@ -2252,10 +2243,9 @@ func TestNonBatchingFSM_ProcessLogsSubBatching(t *testing.T) {
 	}
 }
 
-// TestNonBatchingFSM_UnchangedBehavior проверяет, что обычный FSM
-// (не реализующий BatchingFSM) продолжает работать как раньше после
-// внедрения sub-batching и type assertion в runFSM. Отправляет 10 команд
-// и проверяет, что все future получают корректные ответы.
+// TestNonBatchingFSM_UnchangedBehavior проверяет, что на узле с машиной
+// состояний без поддержки BatchingFSM все десять операций Apply
+// завершаются без ошибок.
 func TestNonBatchingFSM_UnchangedBehavior(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -2279,8 +2269,9 @@ func TestNonBatchingFSM_UnchangedBehavior(t *testing.T) {
 }
 
 // TestBatchingFSM_Basic проверяет, что FSM, реализующий BatchingFSM,
-// получает записи через ApplyBatch, а Apply не вызывается для LogCommand.
-// Использует RecordingBatchingFSM на одноузловом кластере.
+// получает команды через ApplyBatch: после пяти вызовов Apply все
+// пять записей числятся в полученных группах. Использует
+// RecordingBatchingFSM на одноузловом кластере.
 func TestBatchingFSM_Basic(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	fsm := NewRecordingBatchingFSM()
@@ -2334,10 +2325,9 @@ func TestBatchingFSM_BatchBoundary(t *testing.T) {
 	}
 }
 
-// TestBatchingFSM_ApplyBatchResponseMatching проверяет, что future'ы
-// получают правильные ответы при использовании BatchingFSM.
-// RecordingBatchingFSM возвращает индекс записи в качестве ответа;
-// проверяем, что future.Response() возвращает ожидаемый индекс.
+// TestBatchingFSM_ApplyBatchResponseMatching проверяет, что каждая
+// команда получает свой ответ. Для каждой записи ApplyBatch возвращает
+// её индекс, поэтому Response() и Index() должны совпадать.
 func TestBatchingFSM_ApplyBatchResponseMatching(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	fsm := NewRecordingBatchingFSM()
@@ -2389,7 +2379,7 @@ func (f *mismatchBatchingFSM) Snapshot() (FSMSnapshot, error) {
 	return f.inner.Snapshot()
 }
 
-// ApplyBatch возвращает срез ответов без последнего элемента. Для батча
+// ApplyBatch возвращает срез ответов без последнего элемента. Для группы
 // из одной записи возвращает пустой срез — длина всё равно не совпадает
 // с числом записей, и applyBatch отвечает ошибкой.
 func (f *mismatchBatchingFSM) ApplyBatch(logs []*LogEntry) []any {
@@ -2400,26 +2390,14 @@ func (f *mismatchBatchingFSM) ApplyBatch(logs []*LogEntry) []any {
 	return resp
 }
 
-// TestBatchingFSM_ApplyBatchResponseMismatch проверяет, что нарушение
-// контракта BatchingFSM (неверное число ответов) НЕ роняет процесс и
-// НЕ паникует: все future батча получают ошибку ErrBatchFSMResponseMismatch,
-// а горутина runFSM продолжает работать.
+// TestBatchingFSM_ApplyBatchResponseMismatch проверяет обработку
+// неполного набора ответов ApplyBatch. Каждая из первых трёх команд
+// должна получить ошибку ErrBatchFSMResponseMismatch независимо от
+// разбиения на группы.
 //
-// Сценарий:
-//  1. FSM, у которого ApplyBatch возвращает срез ответов неверной длины
-//     (обёртка над RecordingBatchingFSM).
-//  2. Отправить несколько команд cm.Apply(...).
-//  3. Проверить, что каждый future возвращает ErrBatchFSMResponseMismatch
-//     (через errors.Is), а не успешный ответ.
-//  4. Проверить, что узел жив: следующая команда снова обрабатывается —
-//     ошибка ErrBatchFSMResponseMismatch доставляется через future
-//     немедленно. Если бы runFSM упала при первом нарушении контракта,
-//     этот future остался бы без ответа (таймаут) или завершился бы
-//     contract.ErrRaftShutdown только при Stop().
-//
-// Примечание: часть записей могла уйти отдельными батчами, поэтому на
-// ошибку проверяется каждый future из первоначальной пачки команд;
-// последующая команда после ошибки подтверждает живучесть runFSM.
+// Чтобы убедиться, что runFSM продолжает обрабатывать команды, тест
+// отправляет ещё одну команду. В течение пяти секунд должен поступить
+// ответ с той же ошибкой или без ошибки.
 func TestBatchingFSM_ApplyBatchResponseMismatch(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -2464,10 +2442,9 @@ func TestBatchingFSM_ApplyBatchResponseMismatch(t *testing.T) {
 
 // --- Nonvoter (Feature 3) ---
 
-// TestNonvoter_DoesNotStartElection проверяет, что неголосующий не переходит
-// в Candidate при потере лидера. Кластер из 4 серверов; сервер 3
-// демотируется в неголосующего, затем лидер отключается. Nonvoter остаётся
-// Follower, кластер избирает нового лидера из оставшихся голосующих.
+// TestNonvoter_DoesNotStartElection проверяет, что после отключения
+// лидера неголосующий узел не становится лидером. Кластер выбирает
+// нового лидера из оставшихся голосующих узлов.
 func TestNonvoter_DoesNotStartElection(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 4)
@@ -2510,10 +2487,9 @@ func TestNonvoter_DoesNotStartElection(t *testing.T) {
 	}
 }
 
-// TestNonvoter_DoesNotAffectCommitIndex проверяет, что неголосующий не влияет
-// на commitIndex. Кластер из 4 серверов; сервер 3 демотируется в неголосующего.
-// Отключаем одного голосующего и неголосующего — кворум (2 из 3 голосующих) сохраняется,
-// команда фиксируется.
+// TestNonvoter_DoesNotAffectCommitIndex проверяет, что два из трёх
+// голосующих узлов могут зафиксировать команду, когда третий голосующий
+// и неголосующий узлы отключены.
 func TestNonvoter_DoesNotAffectCommitIndex(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 4)
@@ -2561,9 +2537,8 @@ func TestNonvoter_DoesNotAffectCommitIndex(t *testing.T) {
 	h.WaitForCommit(42, 2)
 }
 
-// TestNonvoter_AppliesLogs проверяет, что неголосующий получает и применяет
-// все зафиксированные записи к FSM. Кластер из 4 серверов; сервер 3 —
-// неголосующий. Отправляем 3 команды — неголосующий должен иметь те же записи.
+// TestNonvoter_AppliesLogs проверяет, что неголосующий узел применяет те
+// же три команды, что и голосующие узлы.
 func TestNonvoter_AppliesLogs(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 4)
@@ -2599,9 +2574,9 @@ func TestNonvoter_AppliesLogs(t *testing.T) {
 }
 
 // TestNonvoter_DemotedVoterDoesNotStartElection проверяет, что после
-// DemoteVoter сервер перестаёт быть кандидатом. Кластер из 4 голосующих.
-// Лидер демотирует один сервер, затем отключается — демотированный сервер
-// не начинает выборы, кластер избирает нового лидера из оставшихся голосующих.
+// DemoteVoter узел остаётся в конфигурации как Nonvoter. После
+// отключения лидера новым лидером становится один из оставшихся
+// голосующих узлов.
 func TestNonvoter_DemotedVoterDoesNotStartElection(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 4)
@@ -2656,9 +2631,8 @@ func TestNonvoter_DemotedVoterDoesNotStartElection(t *testing.T) {
 	}
 }
 
-// TestNonvoter_RejectsRequestVote проверяет, что RequestVote handler
-// отклоняет запрос от кандидата-неголосующего. Nonvoter отправляет RequestVote
-// голосующему — VoteGranted должен быть false.
+// TestNonvoter_RejectsRequestVote проверяет, что голосующий узел
+// отклоняет запрос RequestVote от неголосующего узла.
 func TestNonvoter_RejectsRequestVote(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 4)
@@ -2700,9 +2674,10 @@ func TestNonvoter_RejectsRequestVote(t *testing.T) {
 	}
 }
 
-// TestNonvoter_TimeoutNowDoesNotStartElection проверяет, что неголосующий,
-// получивший TimeoutNow, не начинает выборы. TimeoutNow отправляется
-// от лидера неголосующему — неголосующий остаётся Follower.
+// TestNonvoter_TimeoutNowDoesNotStartElection проверяет, что сразу после
+// обработки TimeoutNow неголосующий узел не считает себя лидером.
+// Обработчик может перевести ведомый узел в состояние кандидата, но
+// голосующие узлы отклоняют его запросы RequestVote.
 func TestNonvoter_TimeoutNowDoesNotStartElection(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 4)
@@ -2766,8 +2741,9 @@ func TestNonvoter_NoGoroutineLeak(t *testing.T) {
 	h.WaitForCommit(42, 4)
 }
 
-// TestVerifyLeader_SingleNode проверяет, что VerifyLeader на одноузловом
-// кластере немедленно завершается успехом (собственный голос = кворум).
+// TestVerifyLeader_SingleNode проверяет, что VerifyLeader на
+// одноузловом кластере завершается успехом: собственный голос
+// узла образует кворум.
 func TestVerifyLeader_SingleNode(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 1)
@@ -2781,8 +2757,8 @@ func TestVerifyLeader_SingleNode(t *testing.T) {
 	}
 }
 
-// TestVerifyLeader_LeaderSucceeds проверяет, что лидер multi-node кластера
-// успешно подтверждает своё лидерство через VerifyLeader.
+// TestVerifyLeader_LeaderSucceeds проверяет, что лидер кластера из
+// нескольких узлов подтверждает своё лидерство через VerifyLeader.
 func TestVerifyLeader_LeaderSucceeds(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -2797,8 +2773,8 @@ func TestVerifyLeader_LeaderSucceeds(t *testing.T) {
 	}
 }
 
-// TestVerifyLeader_NonLeaderFails проверяет, что VerifyLeader на non-leader
-// немедленно возвращает ErrNotLeader без блокировки.
+// TestVerifyLeader_NonLeaderFails проверяет, что вызов VerifyLeader на
+// ведомом узле завершается ошибкой ErrNotLeader.
 func TestVerifyLeader_NonLeaderFails(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -2815,9 +2791,9 @@ func TestVerifyLeader_NonLeaderFails(t *testing.T) {
 	}
 }
 
-// TestVerifyLeader_AfterLeadershipLossFails проверяет, что VerifyLeader
-// блокируется (или возвращает ошибку) после потери лидерства и разрыва
-// связи с кворумом.
+// TestVerifyLeader_AfterLeadershipLossFails проверяет, что изолированный
+// лидер не получает подтверждения лидерства за 150 мс. Допускаются
+// ошибка VerifyLeader или отсутствие ответа за это время.
 func TestVerifyLeader_AfterLeadershipLossFails(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -2845,8 +2821,9 @@ func TestVerifyLeader_AfterLeadershipLossFails(t *testing.T) {
 	}
 }
 
-// TestVerifyLeader_Concurrent проверяет, что несколько concurrent вызовов
-// VerifyLeader работают корректно. Использует ErrorCh для select-стиля.
+// TestVerifyLeader_Concurrent проверяет, что все пять запросов
+// VerifyLeader к одному лидеру завершаются успешно. Тест отправляет
+// запросы последовательно и только затем ожидает их результаты.
 func TestVerifyLeader_Concurrent(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -2867,7 +2844,8 @@ func TestVerifyLeader_Concurrent(t *testing.T) {
 	}
 }
 
-// TestVerifyLeader_Timeout проверяет ErrorCh для VerifyLeader.
+// TestVerifyLeader_Timeout проверяет результат VerifyLeader через
+// Error() на одноузловом кластере.
 func TestVerifyLeader_Timeout(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 1)
@@ -2881,8 +2859,10 @@ func TestVerifyLeader_Timeout(t *testing.T) {
 	}
 }
 
-// TestApply_Timeout проверяет, что Apply с ненулевым таймаутом возвращает
-// contract.ErrEnqueueTimeout при недоступности лидера.
+// TestApply_Timeout вызывает Apply с лимитом 10 мс, не дожидаясь
+// избрания лидера. Допустимы ErrNotLeader, если узел ещё не лидер, и
+// contract.ErrEnqueueTimeout, если время передачи команды через канал
+// applyCh истекло.
 func TestApply_Timeout(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 1)
@@ -2894,8 +2874,9 @@ func TestApply_Timeout(t *testing.T) {
 	}
 }
 
-// TestApply_TimeoutDoesNotBlock проверяет, что Apply с timeout=0
-// не блокируется навсегда при закрытии shutdownCh.
+// TestApply_TimeoutDoesNotBlock проверяет, что вызов Apply с нулевым
+// лимитом времени после остановки узла завершается ошибкой
+// contract.ErrRaftShutdown.
 func TestApply_TimeoutDoesNotBlock(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 1)
@@ -2910,16 +2891,9 @@ func TestApply_TimeoutDoesNotBlock(t *testing.T) {
 // Bottleneck2: Дедупликация репликации (inflightAE atomic bool)
 // =============================================================================
 
-// TestDedup_NoStaleResponseRace — стресс-тест репликации.
-// Проверяет, что при высокой частоте команд не возникает гонок.
-//
-// Сценарий:
-//  1. Создать кластер из 3 серверов.
-//  2. Дождаться единственного лидера.
-//  3. Отправить 100 команд с высокой частотой, чтобы спровоцировать
-//     множественные вызовы leaderSendAEs.
-//  4. Проверить, что все команды зафиксированы.
-//  5. Проверить, что нет утечек горутин (leaktest в defer).
+// TestDedup_NoStaleResponseRace проверяет фиксацию ста последовательно
+// отправленных команд на трёх узлах. Запуск с флагом -race позволяет
+// обнаружить гонки данных при репликации.
 func TestDedup_NoStaleResponseRace(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 	h := NewHarness(t, 3)
@@ -2950,16 +2924,10 @@ func TestDedup_NoStaleResponseRace(t *testing.T) {
 	}
 }
 
-// TestDedup_LeaderStepDownClearsFlags проверяет, что при потере лидерства
-// inflightAE очищаются, и новый лидер начинает с "чистого листа".
-//
-// Сценарий:
-//  1. Создать кластер из 3 серверов. Дождаться лидера (S1).
-//  2. Отправить несколько команд, чтобы заполнить лог.
-//  3. Изолировать S1 от S2 и S3.
-//  4. Дождаться нового лидера (S2 или S3).
-//  5. Переподключить S1.
-//  6. Проверить, что кластер восстанавливается и новые команды фиксируются.
+// TestDedup_LeaderStepDownClearsFlags проверяет, что новый лидер
+// фиксирует команду на двух узлах, пока прежний лидер изолирован. После
+// восстановления связи тест проверяет фиксацию следующей команды на
+// всех трёх узлах.
 func TestDedup_LeaderStepDownClearsFlags(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -3009,15 +2977,10 @@ func TestDedup_LeaderStepDownClearsFlags(t *testing.T) {
 	h.CheckCommitted(40)
 }
 
-// TestDedup_ConcurrentHeartbeatAndDispatch проверяет, что дедупликация
-// работает при пересечении heartbeatTicker и dispatchLogs.
-//
-// Сценарий:
-//  1. Создать кластер из 3 серверов.
-//  2. Отправить команды с частотой, чтобы dispatchLogs + heartbeatTicker
-//     вызывали leaderSendAEs не менее 50 раз/с.
-//  3. Работать 5 секунд.
-//  4. Проверить, что кластер жив и все команды зафиксированы.
+// TestDedup_ConcurrentHeartbeatAndDispatch проверяет, что на фоне
+// периодической отправки пульсов кластер фиксирует все 50 команд и
+// сохраняет единственного лидера. Между успешными отправками тест
+// делает паузу в 5 мс.
 func TestDedup_ConcurrentHeartbeatAndDispatch(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -3055,17 +3018,10 @@ func TestDedup_ConcurrentHeartbeatAndDispatch(t *testing.T) {
 	}
 }
 
-// TestDedup_AllServersConsistentAfterCrash проверяет, что после сбоя
-// и перезапуска сервера консистентность логов сохраняется.
-//
-// Сценарий:
-//  1. Создать кластер из 3 серверов.
-//  2. Отправить 30 команд.
-//  3. CrashPeer(follower) — убить follower.
-//  4. Отправить ещё 30 команд (без сервера).
-//  5. RestartPeer(follower) — перезапустить.
-//  6. Дождаться, пока сервер догонит лог.
-//  7. Проверить, что все серверы имеют одинаковые committed-записи.
+// TestDedup_AllServersConsistentAfterCrash проверяет, что после
+// повторного запуска ведомого узла на всех трёх узлах зафиксированы 60
+// команд. Половину команд тест отправляет до остановки ведомого,
+// остальные — пока он недоступен.
 func TestDedup_AllServersConsistentAfterCrash(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -3110,14 +3066,11 @@ func TestDedup_AllServersConsistentAfterCrash(t *testing.T) {
 	}
 }
 
-// TestDedup_RapidLeadershipChange проверяет, что многократная смена
-// лидерства не оставляет "зависших" inflightAE флагов.
-//
-// Сценарий:
-//  1. Создать кластер из 3 серверов.
-//  2. В цикле 5 раз: CrashPeer(leader), дождаться нового лидера.
-//  3. После каждого цикла отправить 10 команд и проверить фиксацию.
-//  4. После всех циклов проверить целостность.
+// TestDedup_RapidLeadershipChange пять раз останавливает лидера и
+// отправляет новому лидеру десять команд. В каждом цикле тест ждёт
+// фиксации последней команды на двух узлах, затем запускает
+// прежнего лидера. В конце тест проверяет фиксацию команды 409 на
+// всех трёх узлах.
 func TestDedup_RapidLeadershipChange(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -3163,17 +3116,11 @@ func TestDedup_RapidLeadershipChange(t *testing.T) {
 	h.CheckCommitted(409)
 }
 
-// TestRace_ReplicateLoopLeadershipChange проверяет отсутствие data race
-// при смене лидерства во время выполнения leaderSendAEsToPeer.
-//
-// Сценарий:
-//  1. ConsensusModule в состоянии Leader, транспорт с задержкой.
-//  2. Запустить leaderSendAEsToPeer в горутине.
-//  3. Пока горутина выполняется, вызвать becomeFollowerLocked.
-//  4. Вызвать startLeaderLocked.
-//  5. Проверить, что новый лидер может запускать репликацию.
-//
-// Запуск: только с -race флагом.
+// TestRace_ReplicateLoopLeadershipChange проверяет, что после обработки
+// AppendEntries с более высоким термом ожидание результата Apply на
+// изолированном лидере завершается в течение секунды. После
+// восстановления связи тест ждёт единственного лидера. Для поиска гонок
+// данных используют флаг -race.
 func TestRace_ReplicateLoopLeadershipChange(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -3234,13 +3181,9 @@ func TestRace_ReplicateLoopLeadershipChange(t *testing.T) {
 	h.WaitForSingleLeader(_leaderElectionBudget)
 }
 
-// TestRace_ConcurrentLeaderSendAEs проверяет отсутствие data race
-// при конкурентных вызовах leaderSendAEs из нескольких горутин.
-//
-// Сценарий:
-//  1. Создать кластер из 3 серверов.
-//  2. Вызвать leaderSendAEs из 10 параллельных горутин.
-//  3. Проверить, что нет panic и data race.
+// TestRace_ConcurrentLeaderSendAEs вызывает leaderSendAEs из десяти
+// горутин и после их завершения проверяет, что в кластере есть ровно
+// один лидер. Для поиска гонок данных используют флаг -race.
 func TestRace_ConcurrentLeaderSendAEs(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -3264,15 +3207,8 @@ func TestRace_ConcurrentLeaderSendAEs(t *testing.T) {
 }
 
 // TestIntegration_TermIndexConsistency проверяет, что termIndexMap
-// консистентен с cm.cmState.log после отправки команд и смены лидера.
-//
-// Сценарий:
-//  1. Создать кластер из 3 серверов, отправить 3 команды.
-//  2. Проверить termIndexMap на лидере.
-//  3. Сменить лидера (отключить, дождаться выборов среди оставшихся).
-//  4. Проверить termIndexMap на новом лидере.
-//
-// Ожидание: для каждой записи в cm.cmState.log termIndexMap содержит её терм.
+// содержит каждый терм из журнала лидера. После отключения лидера тест
+// повторяет проверку на новом лидере.
 func TestIntegration_TermIndexConsistency(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -3321,17 +3257,10 @@ func TestIntegration_TermIndexConsistency(t *testing.T) {
 	h.ReconnectPeer(lid)
 }
 
-// TestIntegration_TermIndexAfterLogTruncation проверяет termIndexMap
-// после обрезки лога на follower из-за конфликта термов.
-//
-// Сценарий:
-//  1. Кластер из 3 серверов, отправить 3 команды.
-//  2. Отключить follower.
-//  3. Сменить лидера (отключить/подключить), отправить 3 команды.
-//  4. Подключить follower — репликация с конфликтом.
-//  5. Дождаться синхронизации лога, проверить termIndexMap.
-//
-// Ожидание: termIndexMap содержит все термы из обновлённого лога.
+// TestIntegration_TermIndexAfterLogTruncation проверяет, что после
+// восстановления связи termIndexMap ведомого узла содержит все термы его
+// журнала. Тест начинает проверку, когда последний индекс журнала
+// ведомого узла не меньше индекса, полученного у лидера.
 func TestIntegration_TermIndexAfterLogTruncation(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -3417,17 +3346,11 @@ func TestIntegration_TermIndexAfterLogTruncation(t *testing.T) {
 	}
 }
 
-// TestRace_TermIndexMapDispatchAndConflict проверяет, что конкурентное
-// инкрементальное обновление termIndexMap (dispatchLogsLocked) и
-// чтение (leaderSendAEsToPeer с ConflictTerm) не вызывают data race.
-//
-// Сценарий:
-//  1. Создать CM-лидер.
-//  2. Запустить горутину dispatch, вызывающую dispatchLogsLocked.
-//  3. Запустить горутину conflict, вызывающую leaderSendAEsToPeer.
-//  4. Остановить через shutdownCh.
-//
-// Ожидание: -race не обнаруживает data race.
+// TestRace_TermIndexMapDispatchAndConflict добавляет записи через
+// dispatchLogsLocked в одной горутине. Вторая горутина вызывает
+// leaderSendAEsToPeer и получает ответы с ConflictTerm. Обе горутины
+// должны выполнить хотя бы одну итерацию. Для поиска гонок при доступе к
+// termIndexMap используют флаг -race.
 func TestRace_TermIndexMapDispatchAndConflict(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
@@ -3528,17 +3451,10 @@ func TestRace_TermIndexMapDispatchAndConflict(t *testing.T) {
 	}
 }
 
-// TestRace_TermIndexMapCompactAndRead проверяет, что конкурентное
-// сжатие (compactLogsLocked, перестраивает termIndexMap) и
-// чтение termIndexMap не вызывают data race.
-//
-// Сценарий:
-//  1. Создать CM с логом из 10 записей.
-//  2. Запустить горутину compact, вызывающую compactLogsLocked.
-//  3. Запустить горутину reader, читающую termIndexMap.
-//  4. Остановить через shutdownCh.
-//
-// Ожидание: -race не обнаруживает data race.
+// TestRace_TermIndexMapCompactAndRead запускает две горутины. Одна
+// уплотняет журнал с помощью compactLogsLocked, другая читает
+// termIndexMap. Обе горутины должны выполнить хотя бы одну итерацию. Для
+// поиска гонок данных используют флаг -race.
 func TestRace_TermIndexMapCompactAndRead(t *testing.T) {
 	defer leaktest.CheckTimeout(t, LeaktestBudget)()
 
